@@ -88,6 +88,16 @@ public class TestPlayitTunnelParsing {
             assertTrue(foundBin.contains("bin"), "Discovered path should point to bin/");
             assertTrue(foundBin.endsWith(exeName), "Discovered path should match exeName");
 
+            // --- TEST 5: Repeated tunnel status output is filtered, diagnostics are retained ---
+            ServerLauncher.PlayitOutputFilter outputFilter = new ServerLauncher.PlayitOutputFilter();
+            String tunnelStatus = "[playit] Tunnels: jensen.play.gg";
+            assertTrue(outputFilter.shouldLog(tunnelStatus), "The initial tunnel status should be logged");
+            assertTrue(!outputFilter.shouldLog(tunnelStatus), "Repeated tunnel status should be suppressed");
+            assertTrue(!outputFilter.shouldLog("[playit] Active tunnel: jensen.play.gg"),
+                    "Repeated reporting of the same tunnel address should be suppressed");
+            assertTrue(outputFilter.shouldLog("[playit] Tunnel disconnected: jensen.play.gg"),
+                    "Tunnel errors and connection changes must remain visible");
+
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 
         } catch (Throwable t) {

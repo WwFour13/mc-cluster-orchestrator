@@ -67,7 +67,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 4: Automatic purge and deactivation when flag is expired
-            ServerLauncher.emergencyModeActive.set(false); // Reset in-memory cache to force disk evaluation
+            ServerLauncher.clearEmergencyMode(tempDir);
             String expiredJson = "{\"host\":\"OldHost\",\"local_generation\":25,\"expires_at\":\"2020-01-01T00:00:00Z\"}";
             Files.writeString(flagFile, expiredJson);
 
@@ -86,13 +86,44 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
+            Files.writeString(flagFile, "{\"host\":\"OldHost\",\"local_generation\":25}");
+            if (!ServerLauncher.isEmergencyModeActive(tempDir)) {
+                System.out.println("  ✓ PASS: Incomplete emergency marker did not enable emergency mode");
+            } else {
+                System.err.println("  ✗ FAIL: Incomplete emergency marker enabled emergency mode");
+                failures++;
+            }
+
             // Assertion 5: Manual clearing
             ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED");
             ServerLauncher.clearEmergencyMode(tempDir);
             if (!Files.exists(flagFile) && !ServerLauncher.isEmergencyModeActive(tempDir)) {
-                System.out.println("  ✓ PASS: clearEmergencyMode() cleanly deletes file and resets atomic state");
+                System.out.println("  ✓ PASS: clearEmergencyMode() cleanly deletes the workspace marker");
             } else {
                 System.err.println("  ✗ FAIL: clearEmergencyMode() did not clean up properly");
+                failures++;
+            }
+
+            // String fields containing quotes, slashes, and control characters must remain valid JSON.
+            ServerLauncher.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"");
+            MiniJson.JsonObject escapedFlag = MiniJson.parseObjectStrict(Files.readString(flagFile));
+            if ("Tester\"Host".equals(escapedFlag.getString("host"))
+                    && "quota\\limit\n\"reason\"".equals(escapedFlag.getString("reason"))) {
+                System.out.println("  ✓ PASS: Emergency marker correctly escapes JSON string values");
+            } else {
+                System.err.println("  ✗ FAIL: Emergency marker did not preserve escaped string values");
+                failures++;
+            }
+
+            ServerLauncher.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED");
+            MiniJson.JsonObject fallbackHostMarker = MiniJson.parseObjectStrict(Files.readString(flagFile));
+            String expectedHost = ServerLauncher.getHostName();
+            if (expectedHost == null || expectedHost.trim().isEmpty()) expectedHost = "UnknownHost";
+            if (expectedHost.equals(fallbackHostMarker.getString("host"))
+                    && ServerLauncher.isEmergencyModeActive(tempDir)) {
+                System.out.println("  ✓ PASS: Empty host uses a valid local-host fallback");
+            } else {
+                System.err.println("  ✗ FAIL: Empty host produced an invalid emergency marker");
                 failures++;
             }
 
@@ -118,7 +149,7 @@ public class TestEmergencyModeLifecycle {
 
         System.out.println("--------------------------------------------------------------------------------");
         if (failures == 0) {
-            System.out.println("[RESULT] ALL 7 EMERGENCY MODE ASSERTIONS PASSED.\n");
+            System.out.println("[RESULT] ALL 9 EMERGENCY MODE ASSERTIONS PASSED.\n");
             System.exit(0);
         } else {
             System.err.printf("[RESULT] %d ASSERTIONS FAILED.\n\n", failures);

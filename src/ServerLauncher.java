@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.ListIterator;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.*;
@@ -37,12 +38,181 @@ public class ServerLauncher {
     private static BufferedWriter activeMcStdin = null;
     static final AtomicBoolean remoteStopTriggered = new AtomicBoolean(false);
     static final AtomicLong lastStopSignalCheckMs = new AtomicLong(0);
-    public static final AtomicBoolean emergencyModeActive = new AtomicBoolean(false);
     private static final AtomicBoolean isPushActive = new AtomicBoolean(false);
     private static volatile CompletableFuture<?> activeIncrementalPush = null;
     private static volatile String activeLockId = null;
     private static final Set<Process> activeRcloneProcesses =
             ConcurrentHashMap.newKeySet();
+    private static final Pattern PLAYIT_TUNNEL_ADDRESS_PATTERN =
+            Pattern.compile("\\b[a-zA-Z0-9.-]+\\.(?:play\\.gg|playit\\.gg|ply\\.gg|duckdns\\.org)\\b",
+                    Pattern.CASE_INSENSITIVE);
+    private static final Object HOSTER_MOTD_TRANSFER_LOCK = new Object();
+    private static final String HOSTER_MOTD_LINE_PREFIX = "Currently hosted by: ";
+    private static TemporaryHosterMotdOverride activeHosterMotdOverride;
+
+    public static final class PlayitOutputFilter {
+        private final Set<String> reportedRoutineStatus = new HashSet<>();
+
+        public boolean shouldLog(String line) {
+            if (line == null || line.isBlank()) return true;
+            String normalized = line.trim().toLowerCase(Locale.ROOT);
+            if (normalized.contains("error") || normalized.contains("warn")
+                    || normalized.contains("failed") || normalized.contains("failure")
+                    || normalized.contains("disconnect") || normalized.contains("offline")
+                    || normalized.contains("fatal") || normalized.contains("panic")) {
+                return true;
+            }
+
+            Matcher addressMatcher = PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(normalized);
+            if (addressMatcher.find()) {
+                return reportedRoutineStatus.add("address:" + addressMatcher.group());
+            }
+            if (normalized.contains("tunnels")) {
+                return reportedRoutineStatus.add("status:" + normalized);
+            }
+            return true;
+        }
+    }
+
+    private static final class TemporaryHosterMotdOverride {
+        private final Path propertiesPath;
+        private final byte[] originalBytes;
+        private final boolean originalFileExisted;
+
+        private TemporaryHosterMotdOverride(Path propertiesPath, byte[] originalBytes, boolean originalFileExisted) {
+            this.propertiesPath = propertiesPath;
+            this.originalBytes = originalBytes;
+            this.originalFileExisted = originalFileExisted;
+        }
+
+        private void restore() throws IOException {
+            if (originalFileExisted) {
+                Files.write(propertiesPath, originalBytes, StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            } else {
+                Files.deleteIfExists(propertiesPath);
+            }
+        }
+    }
+
+    public static void applyHosterMotd(Path rootDir, String host) throws IOException {
+        if (rootDir == null) throw new IOException("Cannot set hoster MOTD without a workspace directory.");
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (activeHosterMotdOverride != null) {
+                throw new IOException("A temporary hoster MOTD override is already active.");
+            }
+            recoverStaleHosterMotd(rootDir);
+            Path propertiesPath = rootDir.resolve("server.properties").toAbsolutePath().normalize();
+            boolean existed = Files.exists(propertiesPath);
+            byte[] originalBytes = existed ? Files.readAllBytes(propertiesPath) : new byte[0];
+            Properties properties = loadServerProperties(propertiesPath);
+            String originalMotd = properties.getProperty("motd", "A Minecraft Server");
+            String displayHost = host != null ? host.trim() : "";
+            if (displayHost.isEmpty()) displayHost = getHostName();
+            displayHost = displayHost == null ? "" : displayHost.replaceAll("\\p{Cntrl}", "").trim();
+            if (displayHost.isEmpty()) displayHost = "UnknownHost";
+
+            properties.setProperty("motd", originalMotd + "\n" + HOSTER_MOTD_LINE_PREFIX + displayHost);
+            TemporaryHosterMotdOverride override =
+                    new TemporaryHosterMotdOverride(propertiesPath, originalBytes, existed);
+            activeHosterMotdOverride = override;
+            try {
+                writeServerProperties(propertiesPath, properties);
+            } catch (IOException e) {
+                try {
+                    override.restore();
+                    activeHosterMotdOverride = null;
+                } catch (IOException restoreError) {
+                    e.addSuppressed(restoreError);
+                }
+                throw e;
+            }
+        }
+    }
+
+    public static void restoreHosterMotdAfterServerReady(Path rootDir) throws IOException {
+        restoreHosterMotd(rootDir);
+    }
+
+    private static void restoreHosterMotdAfterServerExit(Path rootDir) throws IOException {
+        restoreHosterMotd(rootDir);
+    }
+
+    private static void restoreHosterMotd(Path rootDir) throws IOException {
+        if (rootDir == null) return;
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (activeHosterMotdOverride != null) {
+                if (!activeHosterMotdOverride.propertiesPath.equals(
+                        rootDir.resolve("server.properties").toAbsolutePath().normalize())) {
+                    throw new IOException("A temporary hoster MOTD override belongs to a different workspace.");
+                }
+                activeHosterMotdOverride.restore();
+                activeHosterMotdOverride = null;
+            } else {
+                recoverStaleHosterMotd(rootDir);
+            }
+        }
+    }
+
+    private static boolean ensureHosterMotdSafeForTransfer(Path rootDir, String operation) {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (activeHosterMotdOverride != null) {
+                System.err.println("[HOSTER MOTD GUARD] Refusing " + operation
+                        + " while the temporary local hoster MOTD is active.");
+                return false;
+            }
+            try {
+                recoverStaleHosterMotd(rootDir);
+                return true;
+            } catch (IOException e) {
+                System.err.println("[HOSTER MOTD GUARD] Refusing " + operation
+                        + " because the local MOTD could not be restored: " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    private static Properties loadServerProperties(Path propertiesPath) throws IOException {
+        Properties properties = new Properties();
+        if (Files.exists(propertiesPath)) {
+            try (Reader reader = Files.newBufferedReader(propertiesPath, StandardCharsets.UTF_8)) {
+                properties.load(reader);
+            }
+        }
+        return properties;
+    }
+
+    private static void writeServerProperties(Path propertiesPath, Properties properties) throws IOException {
+        StringWriter writer = new StringWriter();
+        properties.store(writer, null);
+        Files.writeString(propertiesPath, writer.toString(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+    }
+
+    private static void recoverStaleHosterMotd(Path rootDir) throws IOException {
+        if (rootDir == null) return;
+        Path propertiesPath = rootDir.resolve("server.properties");
+        if (!Files.exists(propertiesPath)) return;
+        Properties properties = loadServerProperties(propertiesPath);
+        String motd = properties.getProperty("motd");
+        if (motd == null || motd.isEmpty()) return;
+
+        String[] lines = motd.split("\n", -1);
+        List<String> cleanedLines = new ArrayList<>();
+        boolean removed = false;
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0 && lines[i].startsWith(HOSTER_MOTD_LINE_PREFIX)) {
+                removed = true;
+                continue;
+            }
+            cleanedLines.add(lines[i]);
+        }
+        if (removed) {
+            properties.setProperty("motd", String.join("\n", cleanedLines));
+            writeServerProperties(propertiesPath, properties);
+            System.out.println("[HOSTER MOTD] Removed a leftover local hoster line.");
+        }
+    }
 
     public static String getActiveLockId() {
         return activeLockId;
@@ -72,14 +242,7 @@ public class ServerLauncher {
             this.lockId = lockId;
             this.host = host;
             this.staleTimeoutMinutes = staleTimeoutMinutes;
-
-            long staleSec = Math.max(1, (long) staleTimeoutMinutes * 60L);
-
-            // The local deadline must be strictly INSIDE the remote reclaim threshold.
-            // Never lengthen the remote timeout to compensate for a short stale setting.
-            long effectiveLeaseSeconds = Math.max(10, (long) (staleSec * 0.75));
-            effectiveLeaseSeconds = Math.min(effectiveLeaseSeconds, staleSec - 1);
-            this.leaseDurationNanos = effectiveLeaseSeconds * 1_000_000_000L;
+            this.leaseDurationNanos = calculateLeaseDurationSeconds(staleTimeoutMinutes) * 1_000_000_000L;
 
             long now = System.nanoTime();
             this.leaseDeadlineNanos = now + this.leaseDurationNanos;
@@ -150,6 +313,17 @@ public class ServerLauncher {
     private static volatile HostingSession currentSession = null;
     private static final Object heartbeatExecutionLock = new Object();
 
+    private static long calculateLeaseDurationSeconds(int staleTimeoutMinutes) {
+        long staleSeconds = Math.max(2, (long) staleTimeoutMinutes * 60L);
+        long leaseSeconds = Math.max(10, (long) (staleSeconds * 0.75));
+        return Math.min(leaseSeconds, staleSeconds - 1);
+    }
+
+    public static int getEffectiveHeartbeatSeconds(int staleTimeoutMinutes, int configuredHeartbeatSeconds) {
+        long maxInterval = Math.max(1, calculateLeaseDurationSeconds(staleTimeoutMinutes) / 2);
+        return (int) Math.max(1, Math.min(Math.max(1, configuredHeartbeatSeconds), maxInterval));
+    }
+
     public static HostingSession getCurrentSession() {
         return currentSession;
     }
@@ -167,6 +341,30 @@ public class ServerLauncher {
     // -------------------------------------------------------------------------
     public static final String DIVERGENT_MARKER_FILE = ".lost_host_recovery.json";
 
+    private static String escapeJsonString(String value) {
+        StringBuilder escaped = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> escaped.append("\\\"");
+                case '\\' -> escaped.append("\\\\");
+                case '\b' -> escaped.append("\\b");
+                case '\f' -> escaped.append("\\f");
+                case '\n' -> escaped.append("\\n");
+                case '\r' -> escaped.append("\\r");
+                case '\t' -> escaped.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        escaped.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        escaped.append(c);
+                    }
+                }
+            }
+        }
+        return escaped.toString();
+    }
+
     public static boolean hasDivergentMarker(Path rootDir) {
         if (rootDir == null) return false;
         return Files.exists(rootDir.resolve(DIVERGENT_MARKER_FILE));
@@ -178,8 +376,8 @@ public class ServerLauncher {
             Path marker = rootDir.resolve(DIVERGENT_MARKER_FILE);
             String json = String.format("{\"lost_at\":\"%s\",\"reason\":\"%s\",\"lock_id\":\"%s\",\"base_generation\":%d}",
                     DateTimeFormatter.ISO_INSTANT.format(Instant.now()),
-                    reason != null ? reason.replace("\"", "\\\"") : "Lease expired or superseded",
-                    lockId != null ? lockId : "",
+                    escapeJsonString(reason != null ? reason : "Lease expired or superseded"),
+                    escapeJsonString(lockId != null ? lockId : ""),
                     readLocalGeneration(rootDir));
             Files.writeString(marker, json, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             System.err.println("[RECOVERY] Marked local world as non-authoritative divergent copy in " + DIVERGENT_MARKER_FILE);
@@ -200,9 +398,9 @@ public class ServerLauncher {
         Path worldDir = rootDir.resolve("world");
         if (!Files.exists(worldDir) || isWorldEmpty(rootDir)) return null;
 
-        String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(ZoneOffset.UTC).format(Instant.now());
+        String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS").withZone(ZoneOffset.UTC).format(Instant.now());
         Path backupsDir = rootDir.resolve("backups");
-        Path recoveryDir = backupsDir.resolve("recovery-world-" + timestamp);
+        Path recoveryDir = backupsDir.resolve("recovery-world-" + timestamp + "-" + UUID.randomUUID().toString().substring(0, 8));
         try {
             Files.createDirectories(backupsDir);
             copyDirectoryRecursively(worldDir, recoveryDir);
@@ -423,7 +621,12 @@ public class ServerLauncher {
             if (javaMemory == null || javaMemory.isEmpty()) javaMemory = "6G";
 
             int staleMin = extractJsonInt(configJson, "stale_timeout_minutes", 12);
-            int heartbeatSec = extractJsonInt(configJson, "heartbeat_seconds", 300);
+            int configuredHeartbeatSec = extractJsonInt(configJson, "heartbeat_seconds", 300);
+            int heartbeatSec = getEffectiveHeartbeatSeconds(staleMin, configuredHeartbeatSec);
+            if (heartbeatSec != configuredHeartbeatSec) {
+                System.err.printf("[CONFIG] heartbeat_seconds=%d exceeds the safe lease interval; using %d seconds.%n",
+                        configuredHeartbeatSec, heartbeatSec);
+            }
             int saveIntervalMin = extractJsonInt(configJson, "save_interval_minutes", 60);
             String b2BandwidthLimit = extractJsonString(configJson, "b2_bandwidth_limit");
             if (b2BandwidthLimit == null || b2BandwidthLimit.isEmpty()) b2BandwidthLimit = "10M";
@@ -809,9 +1012,27 @@ public class ServerLauncher {
                 try {
                     ProcessBuilder playitPb = new ProcessBuilder(playitBin, "start");
                     playitPb.directory(rootDir.toFile());
-                    playitPb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
-                    playitPb.redirectError(ProcessBuilder.Redirect.INHERIT);
+                    playitPb.redirectErrorStream(true);
                     activePlayitProcess = playitPb.start();
+                    Process startedPlayitProcess = activePlayitProcess;
+                    Thread playitOutputReader = new Thread(() -> {
+                        PlayitOutputFilter outputFilter = new PlayitOutputFilter();
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                                startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) {
+                                if (outputFilter.shouldLog(line)) {
+                                    System.out.println("[PlayIt] " + line);
+                                }
+                            }
+                        } catch (IOException e) {
+                            if (startedPlayitProcess.isAlive()) {
+                                System.err.println("[WARN] PlayIt output reader failed: " + e.getMessage());
+                            }
+                        }
+                    }, "playit-output-reader");
+                    playitOutputReader.setDaemon(true);
+                    playitOutputReader.start();
                     System.out.println("[Playit Sidecar] Standalone tunnel agent active.");
                 } catch (Exception e) {
                     System.err.println("[WARN] Failed to launch Playit sidecar: " + e.getMessage());
@@ -856,7 +1077,17 @@ public class ServerLauncher {
             pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
             pb.redirectError(ProcessBuilder.Redirect.INHERIT);
 
-            activeMcProcess = pb.start();
+            applyHosterMotd(rootDir, localHost);
+            try {
+                activeMcProcess = pb.start();
+            } catch (IOException startError) {
+                try {
+                    restoreHosterMotdAfterServerExit(rootDir);
+                } catch (IOException restoreError) {
+                    startError.addSuppressed(restoreError);
+                }
+                throw startError;
+            }
             activeMcStdin = new BufferedWriter(new OutputStreamWriter(activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
 
             // Forward user keyboard input to Minecraft console
@@ -875,6 +1106,7 @@ public class ServerLauncher {
             consoleForwarder.setDaemon(true);
             consoleForwarder.start();
 
+            awaitLocalServerReadyAndRestoreHosterMotd(activeMcProcess, rootDir);
             activeMcProcess.waitFor();
 
             // 7. Normal Teardown
@@ -939,6 +1171,14 @@ public class ServerLauncher {
             }
         }
 
+        boolean hosterMotdRestored = true;
+        try {
+            restoreHosterMotdAfterServerExit(rootDir);
+        } catch (IOException e) {
+            hosterMotdRestored = false;
+            System.err.println("[HOSTER MOTD GUARD] Could not restore server.properties before shutdown sync: " + e.getMessage());
+        }
+
         // Push final world state to Backblaze B2 with generation progression
         if (b2Target != null && !b2Target.isEmpty()) {
             HostingSession session = currentSession;
@@ -950,6 +1190,8 @@ public class ServerLauncher {
                 System.err.println("  Local world is preserved non-authoritatively for administrative recovery.");
                 System.err.println("========================================================\n");
                 preserveLocalWorldAsRecovery(rootDir);
+            } else if (shouldPushWorld && !hosterMotdRestored) {
+                System.err.println("[HOSTER MOTD GUARD] Final cloud push skipped; lock retained because server.properties could not be restored.");
             } else if (shouldPushWorld) {
                 System.out.println("[B2 Sync] Pushing final world and server state to Backblaze B2...");
                 boolean pushed = pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, true);
@@ -1054,7 +1296,9 @@ public class ServerLauncher {
 
     public static void dispatchRemoteStop(Path rootDir, String rclone, String b2Target, String host, String reason) {
         String json = String.format("{\"requested_by\":\"%s\",\"reason\":\"%s\",\"timestamp\":\"%s\"}",
-                host, reason.replace("\"", "\\\""), DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
+                escapeJsonString(host != null ? host : "Admin"),
+                escapeJsonString(reason != null ? reason : "Admin requested server stop"),
+                DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
         runCommandWithInput(json, rootDir, rclone, "rcat", b2Target + "/remote_stop.signal", "--s3-no-head", "--s3-no-head-object");
         System.out.println("\n========================================================");
         System.out.println("[SUCCESS] Remote stop signal dispatched to Backblaze B2!");
@@ -1074,6 +1318,14 @@ public class ServerLauncher {
     }
 
     public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force, int knownCloudGen, double knownEstMb) {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (!ensureHosterMotdSafeForTransfer(rootDir, "cloud pull")) return false;
+            return pullFromB2Locked(rootDir, rclone, b2Target, staleMin, force, knownCloudGen, knownEstMb);
+        }
+    }
+
+    private static boolean pullFromB2Locked(Path rootDir, String rclone, String b2Target, int staleMin,
+                                            boolean force, int knownCloudGen, double knownEstMb) {
         if (!force && isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
             return false;
         }
@@ -1218,6 +1470,14 @@ public class ServerLauncher {
     }
 
     public static boolean pushToB2(Path rootDir, String rclone, String b2Target, String host, int staleMin, String bwLimit, boolean isNormalTeardown) {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (!ensureHosterMotdSafeForTransfer(rootDir, "cloud push")) return false;
+            return pushToB2Locked(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown);
+        }
+    }
+
+    private static boolean pushToB2Locked(Path rootDir, String rclone, String b2Target, String host,
+                                          int staleMin, String bwLimit, boolean isNormalTeardown) {
         if (isEmergencyModeActive(rootDir)) {
             System.err.println("[EMERGENCY MODE] Outbound cloud push blocked to keep emergency mode non-authoritative.");
             return false;
@@ -1569,10 +1829,25 @@ public class ServerLauncher {
             return false;
         }
 
+        if (!vObj.has("released") || !vObj.has("host") || !vObj.has("lock_id") || !vObj.has("timestamp")) {
+            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back lacks mandatory lock fields.");
+            return false;
+        }
+        boolean confirmedReleased;
+        try {
+            confirmedReleased = vObj.getStrictBoolean("released");
+            Instant.parse(vObj.getString("timestamp"));
+        } catch (Exception e) {
+            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back contains malformed lock fields.");
+            return false;
+        }
+
         String confirmedHost = vObj.getString("host");
         String confirmedLockId = vObj.getString("lock_id");
 
-        boolean won = candidateLockId.equals(confirmedLockId) || (confirmedLockId == null && host.equals(confirmedHost));
+        boolean won = !confirmedReleased
+                && candidateLockId.equals(confirmedLockId)
+                && host.equals(confirmedHost);
         if (!won) {
             System.err.println("\n========================================================");
             System.err.println("[SPLIT-BRAIN GUARD] CONCURRENCY COLLISION DETECTED!");
@@ -1643,8 +1918,23 @@ public class ServerLauncher {
                 return false;
             }
             if (released) {
-                activeLockId = null;
-                return true;
+                String releasedLockId = obj.getString("lock_id");
+                String releasedHost = obj.getString("host");
+                String releasedTimestamp = obj.getString("timestamp");
+                boolean validReleasedTimestamp;
+                try {
+                    Instant.parse(releasedTimestamp);
+                    validReleasedTimestamp = true;
+                } catch (Exception e) {
+                    validReleasedTimestamp = false;
+                }
+                if (lockToCheck != null && lockToCheck.equals(releasedLockId)
+                        && "".equals(releasedHost) && validReleasedTimestamp) {
+                    activeLockId = null;
+                    return true;
+                }
+                System.err.println("[SAFETY GUARD] Remote tombstone is malformed or its identity does not match the requested release.");
+                return false;
             }
 
             String cloudLockId = obj.getString("lock_id");
@@ -1657,13 +1947,11 @@ public class ServerLauncher {
                         System.err.printf("[SAFETY GUARD] Refusing to release foreign cloud lock! (Our lock: %s, Cloud lock: %s)%n",
                                 lockToCheck.length() > 8 ? lockToCheck.substring(0, 8) : lockToCheck,
                                 cloudLockId.length() > 8 ? cloudLockId.substring(0, 8) : cloudLockId);
-                        activeLockId = null;
                         return false;
                     }
                 } else if (cloudHost != null && !cloudHost.trim().isEmpty()) {
                     if (!cloudHost.equalsIgnoreCase(getHostName())) {
                         System.err.printf("[SAFETY GUARD] Refusing to release legacy foreign cloud lock held by '%s'!%n", cloudHost);
-                        activeLockId = null;
                         return false;
                     }
                 } else {
@@ -1685,7 +1973,6 @@ public class ServerLauncher {
                     if (elapsedMinutes >= staleMin) {
                         System.err.printf("[SAFETY GUARD] Local lease has expired (%d min >= %d min threshold). Withholding tombstone release to protect successor hosts.%n",
                                 elapsedMinutes, staleMin);
-                        activeLockId = null;
                         return false;
                     }
                 } catch (Exception e) {
@@ -1733,24 +2020,28 @@ public class ServerLauncher {
             System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock JSON is unparseable (" + e.getMessage() + ").");
             return false;
         }
-        if (!vObj.has("released")) {
-            System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock missing 'released' attribute.");
+        if (!vObj.has("released") || !vObj.has("host") || !vObj.has("lock_id") || !vObj.has("timestamp")) {
+            System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock lacks mandatory tombstone fields.");
             return false;
         }
         boolean vReleased;
         try {
             vReleased = vObj.getStrictBoolean("released");
+            Instant.parse(vObj.getString("timestamp"));
         } catch (MiniJson.ParseException pe) {
             System.err.println("[SAFETY GUARD] Post-release verification found malformed 'released' field.");
             return false;
+        } catch (Exception e) {
+            System.err.println("[SAFETY GUARD] Post-release verification found malformed timestamp.");
+            return false;
         }
         String vLockId = vObj.getString("lock_id");
-        if (!vReleased) {
+        if (!vReleased || !"".equals(vObj.getString("host"))) {
             System.err.printf("[SAFETY GUARD] Post-release verification failed: remote lock is not released (held by: %s, ID: %s).%n",
                     vObj.getString("host"), vLockId);
             return false;
         }
-        if (!tombstoneId.isEmpty() && vLockId != null && !vLockId.isEmpty() && !tombstoneId.equals(vLockId)) {
+        if (!tombstoneId.equals(vLockId)) {
             System.err.printf("[SAFETY GUARD] Post-release verification failed: tombstone lock ID '%s' was overwritten by competing ID '%s'.%n",
                     tombstoneId, vLockId);
             return false;
@@ -2474,6 +2765,13 @@ public class ServerLauncher {
     }
 
     public static boolean publishAdminUpdate(Path rootDir, String rclone, String b2Target) {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (!ensureHosterMotdSafeForTransfer(rootDir, "administrative cloud publish")) return false;
+            return publishAdminUpdateLocked(rootDir, rclone, b2Target);
+        }
+    }
+
+    private static boolean publishAdminUpdateLocked(Path rootDir, String rclone, String b2Target) {
         HostingSession session = currentSession;
         if (session != null && session.getState() == SessionState.LOST) {
             System.err.println("[STALE-HOST GUARD] Administrative update publish rejected: Hosting session is permanently LOST.");
@@ -2567,6 +2865,13 @@ public class ServerLauncher {
     }
 
     public static void syncAdminDistribution(Path rootDir, String rclone, String b2Target) {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (!ensureHosterMotdSafeForTransfer(rootDir, "administrative cloud pull")) return;
+            syncAdminDistributionLocked(rootDir, rclone, b2Target);
+        }
+    }
+
+    private static void syncAdminDistributionLocked(Path rootDir, String rclone, String b2Target) {
         Path filterPath = rootDir.resolve("admin-dist-filter.txt");
         String[] cmd;
         if (Files.exists(filterPath)) {
@@ -2983,6 +3288,37 @@ public class ServerLauncher {
         }
     }
 
+    private static void awaitLocalServerReadyAndRestoreHosterMotd(Process mcProcess, Path rootDir)
+            throws InterruptedException {
+        int port = 25565;
+        if (rootDir != null) {
+            try {
+                Properties properties = loadServerProperties(rootDir.resolve("server.properties"));
+                String portStr = properties.getProperty("server-port");
+                if (portStr != null && !portStr.trim().isEmpty()) {
+                    int parsed = Integer.parseInt(portStr.trim());
+                    if (parsed > 0 && parsed <= 65535) {
+                        port = parsed;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        String targetAddr = "127.0.0.1:" + port;
+
+        while (mcProcess.isAlive()) {
+            if (pingMinecraftServer(targetAddr).isOnline) {
+                try {
+                    restoreHosterMotdAfterServerReady(rootDir);
+                    System.out.println("[HOSTER MOTD] Server loaded the host-specific MOTD; original server.properties restored locally.");
+                    return;
+                } catch (IOException e) {
+                    System.err.println("[HOSTER MOTD GUARD] Could not restore server.properties yet: " + e.getMessage());
+                }
+            }
+            Thread.sleep(1000);
+        }
+    }
+
     private static void writeVarInt(OutputStream out, int value) throws IOException {
         while ((value & 0xFFFFFF80) != 0) {
             out.write((value & 0x7F) | 0x80);
@@ -3102,38 +3438,49 @@ public class ServerLauncher {
     }
 
     public static boolean isEmergencyModeActive(Path rootDir) {
-        if (emergencyModeActive.get()) return true;
+        if (rootDir == null) return false;
         Path p = rootDir.resolve(".emergency_host.json");
         if (!Files.exists(p)) return false;
         try {
-            String content = Files.readString(p);
-            String expStr = extractJsonString(content, "expires_at");
-            if (expStr != null && !expStr.isEmpty()) {
-                Instant exp = Instant.parse(expStr);
-                if (Instant.now().isAfter(exp)) {
-                    Files.deleteIfExists(p);
-                    return false;
-                }
+            MiniJson.JsonObject marker = MiniJson.parseObjectStrict(Files.readString(p));
+            if (!marker.has("host") || !marker.has("local_generation") || !marker.has("expires_at")
+                    || marker.getString("host").trim().isEmpty()) {
+                return false;
             }
-            emergencyModeActive.set(true);
+            marker.getStrictInt("local_generation");
+            Instant exp = Instant.parse(marker.getString("expires_at"));
+            if (Instant.now().isAfter(exp)) {
+                Files.deleteIfExists(p);
+                return false;
+            }
             return true;
         } catch (Exception e) {
+            System.err.println("[EMERGENCY MODE] Ignoring invalid workspace marker: " + e.getMessage());
             return false;
         }
     }
 
     public static void activateEmergencyMode(Path rootDir, String host, int localGen, String reason) {
-        emergencyModeActive.set(true);
+        if (rootDir == null) {
+            System.err.println("[EMERGENCY MODE] Cannot activate without a workspace directory.");
+            return;
+        }
         Instant now = Instant.now();
         Instant midnightUtc = now.atZone(ZoneOffset.UTC)
                 .toLocalDate()
                 .plusDays(1)
                 .atStartOfDay(ZoneOffset.UTC)
                 .toInstant();
+        String emergencyHost = host != null && !host.trim().isEmpty() ? host.trim() : getHostName();
+        if (emergencyHost == null || emergencyHost.trim().isEmpty()) {
+            emergencyHost = "UnknownHost";
+        }
         String json = String.format("{\"host\":\"%s\",\"local_generation\":%d,\"activated_at\":\"%s\",\"expires_at\":\"%s\",\"reason\":\"%s\"}",
-                host, localGen, DateTimeFormatter.ISO_INSTANT.format(now), DateTimeFormatter.ISO_INSTANT.format(midnightUtc),
-                reason != null ? reason.replace("\"", "\\\"") : "QUOTA_EXCEEDED");
+                escapeJsonString(emergencyHost), localGen, DateTimeFormatter.ISO_INSTANT.format(now),
+                DateTimeFormatter.ISO_INSTANT.format(midnightUtc),
+                escapeJsonString(reason != null ? reason : "QUOTA_EXCEEDED"));
         try {
+            Files.createDirectories(rootDir);
             Files.writeString(rootDir.resolve(".emergency_host.json"), json);
             System.out.println("[EMERGENCY MODE] Activated locally. Server will boot from local world without cloud pull.");
             System.out.printf("[EMERGENCY MODE] Automatically expires at 00:00 UTC (in %s).%n", getTimeUntilUtcMidnightFormatted());
@@ -3143,7 +3490,7 @@ public class ServerLauncher {
     }
 
     public static void clearEmergencyMode(Path rootDir) {
-        emergencyModeActive.set(false);
+        if (rootDir == null) return;
         try {
             Files.deleteIfExists(rootDir.resolve(".emergency_host.json"));
         } catch (IOException ignored) {}
@@ -3238,6 +3585,15 @@ public class ServerLauncher {
     }
 
     public static void exportStarterPack(Path rootDir, Path destZipPath, java.util.function.Consumer<String> logger) throws IOException {
+        synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
+            if (!ensureHosterMotdSafeForTransfer(rootDir, "co-host export")) {
+                throw new IOException("Co-host export blocked because the temporary hoster MOTD is active or could not be restored.");
+            }
+            exportStarterPackLocked(rootDir, destZipPath, logger);
+        }
+    }
+
+    private static void exportStarterPackLocked(Path rootDir, Path destZipPath, java.util.function.Consumer<String> logger) throws IOException {
         if (logger == null) logger = System.out::println;
         logger.accept("[Co-host Sync] Initializing package export from " + rootDir + "...");
 

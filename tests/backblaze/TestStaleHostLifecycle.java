@@ -30,6 +30,14 @@ public class TestStaleHostLifecycle {
                 System.err.println("  ✗ FAIL: Fresh HostingSession was not ACTIVE or valid!");
                 failures++;
             }
+            if (ServerLauncher.getEffectiveHeartbeatSeconds(12, 3600) == 270
+                    && ServerLauncher.getEffectiveHeartbeatSeconds(12, 30) == 30
+                    && ServerLauncher.getEffectiveHeartbeatSeconds(12, 0) == 1) {
+                System.out.println("  ✓ PASS: Heartbeat intervals are capped within the local lease and invalid values are normalized");
+            } else {
+                System.err.println("  ✗ FAIL: Heartbeat interval was not safely bounded by the local lease");
+                failures++;
+            }
 
             // Case 1b: Successful lock acquisition must not clear stale-host recovery state.
             MockRcloneHarness.reset();

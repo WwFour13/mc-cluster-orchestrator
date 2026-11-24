@@ -7,7 +7,7 @@ if /i "%~1"=="--no-pause" set "DO_PAUSE=0"
 if /i "%~2"=="--no-pause" set "DO_PAUSE=0"
 
 echo ================================================================================
-echo           MC CLUSTER ORCHESTRATOR - v2.1.13 FULL UNIT TEST SUITE
+echo           MC CLUSTER ORCHESTRATOR - FULL UNIT TEST SUITE
 echo ================================================================================
 echo.
 
@@ -62,7 +62,7 @@ call :run_test TestPlayitTunnelParsing "Playit Anycast Tunnel SRV and Binary Res
 
 echo.
 echo ================================================================================
-echo                          v2.1.13 TEST SCOREBOARD
+echo                            TEST SCOREBOARD
 echo ================================================================================
 echo Total Test Suites Executed : 17
 echo Passed                     : !PASSED_COUNT!

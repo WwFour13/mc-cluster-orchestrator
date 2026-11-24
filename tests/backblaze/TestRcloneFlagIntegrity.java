@@ -22,6 +22,10 @@ public class TestRcloneFlagIntegrity {
 
         // 1. Inspect pullFromB2 block
         String pullMethod = extractMethodBody(code, "public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force, int knownCloudGen, double knownEstMb)");
+        String pullImplementation = extractMethodBody(code, "private static boolean pullFromB2Locked");
+        if (pullMethod != null && pullImplementation != null) {
+            pullMethod += pullImplementation;
+        }
         if (pullMethod != null) {
             if (!pullMethod.contains("\"--update\"")) {
                 System.out.println("  ✓ PASS: pullFromB2 strictly excludes '--update' (Authoritative cloud sync)");
@@ -88,6 +92,10 @@ public class TestRcloneFlagIntegrity {
 
         // 4. Inspect pushToB2 block
         String pushMethod = extractMethodBody(code, "public static boolean pushToB2");
+        String pushImplementation = extractMethodBody(code, "private static boolean pushToB2Locked");
+        if (pushMethod != null && pushImplementation != null) {
+            pushMethod += pushImplementation;
+        }
         if (pushMethod != null) {
             if (pushMethod.contains("\"--update\"")) {
                 System.out.println("  ✓ PASS: pushToB2 retains '--update' to skip unchanged local chunks");

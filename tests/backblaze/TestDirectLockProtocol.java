@@ -111,17 +111,22 @@ public class TestDirectLockProtocol {
             }
 
             // Case 6: Fenced Foreign Lock Protection
-            // When another host ('ForeignHost') holds an active lock with 'foreign-lock-id'
-            // and our session has no lock ownership, releaseCloudLock() MUST refuse to overwrite!
+            // When another host ('ForeignHost') holds an active lock, our ownership ID must be retained.
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            boolean establishedOwnership = ServerLauncher.acquireCloudLock(
+                    null, mockRclone, b2Target, "TestHost", 12);
+            String heldBeforeForeignRelease = ServerLauncher.getActiveLockId();
             MockRcloneHarness.reset();
             String foreignLockJson = String.format("{\"host\":\"ForeignHost\",\"lock_id\":\"foreign-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", nowIso);
             MockRcloneHarness.setLockJson(foreignLockJson);
 
-            boolean foreignReleased = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
-            if (!foreignReleased) {
-                System.out.println("  ✓ PASS: releaseCloudLock() REFUSED to release foreign lock held by 'ForeignHost'");
+            boolean foreignReleased = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, heldBeforeForeignRelease);
+            if (establishedOwnership && heldBeforeForeignRelease != null && !foreignReleased
+                    && heldBeforeForeignRelease.equals(ServerLauncher.getActiveLockId())) {
+                System.out.println("  ✓ PASS: releaseCloudLock() refused foreign lock and retained local ownership state");
             } else {
-                System.err.println("  ✗ FAIL: releaseCloudLock() overwrote foreign active lock!");
+                System.err.println("  ✗ FAIL: releaseCloudLock() overwrote foreign lock or cleared local ownership!");
                 failures++;
             }
 
@@ -251,6 +256,48 @@ public class TestDirectLockProtocol {
                         + " tombstoneAttempted=" + tombstoneAttempted
                         + " successorLockIntact=" + successorLockIntact
                         + " remainingLock=" + remainingLockContent);
+                failures++;
+            }
+
+            // Case 14b: Acquisition must not accept a malformed read-back after its candidate write.
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            MockRcloneHarness.setLockReplaceOnNextWrite("{\"host\":\"NewHost\",\"lock_id\":\"candidate\",\"released\":\"false\",\"timestamp\":\"" + nowIso + "\"}");
+            boolean acquiredFromMalformedReadBack = ServerLauncher.acquireCloudLock(
+                    null, mockRclone, b2Target, "NewHost", 12);
+            if (!acquiredFromMalformedReadBack) {
+                System.out.println("  ✓ PASS: Acquisition rejected a malformed 'released' field in read-back");
+            } else {
+                System.err.println("  ✗ FAIL: Acquisition accepted a malformed read-back lock");
+                failures++;
+            }
+
+            // Read-back without a lock_id is malformed, not an ordinary ownership collision.
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            MockRcloneHarness.setLockReplaceOnNextWrite(
+                    "{\"host\":\"NewHost\",\"released\":false,\"timestamp\":\"" + nowIso + "\"}");
+            boolean acquiredWithoutReadBackId = ServerLauncher.acquireCloudLock(
+                    null, mockRclone, b2Target, "NewHost", 12);
+            if (!acquiredWithoutReadBackId) {
+                System.out.println("  ✓ PASS: Acquisition rejected read-back missing 'lock_id'");
+            } else {
+                System.err.println("  ✗ FAIL: Acquisition accepted read-back missing 'lock_id'");
+                failures++;
+            }
+
+            // Case 14c: Release read-back must include the exact ownership ID in its tombstone.
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"HostA\",\"lock_id\":\"lock-a\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
+            MockRcloneHarness.setLockReplaceOnNextWrite(
+                    "{\"host\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            boolean releasedWithoutIdentity = ServerLauncher.releaseCloudLock(
+                    null, mockRclone, b2Target, "lock-a");
+            if (!releasedWithoutIdentity) {
+                System.out.println("  ✓ PASS: Release rejected a tombstone read-back missing its lock identity");
+            } else {
+                System.err.println("  ✗ FAIL: Release accepted a tombstone without lock identity");
                 failures++;
             }
 

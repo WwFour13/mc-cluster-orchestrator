@@ -97,6 +97,7 @@ public class ClusterGUI extends JFrame {
 
     // Runtime state
     private volatile boolean isServerRunning = false;
+    private volatile boolean isServerStopping = false;
     private Process activeMcProcess = null;
     private Process activePlayitProcess = null;
     private BufferedWriter activeMcStdin = null;
@@ -1886,6 +1887,7 @@ public class ClusterGUI extends JFrame {
     private void launchServerSession() {
         if (isServerRunning) return;
         isServerRunning = true;
+        isServerStopping = false;
         if (clusterSelector != null) clusterSelector.setEnabled(false);
 
         primaryActionBtn.setText("IGNITING ENGINE...");
@@ -1907,7 +1909,12 @@ public class ClusterGUI extends JFrame {
                 if (javaMemory == null || javaMemory.isEmpty()) javaMemory = "6G";
 
                 int staleMin = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 12);
-                int heartbeatSec = ServerLauncher.extractJsonInt(json, "heartbeat_seconds", 300);
+                int configuredHeartbeatSec = ServerLauncher.extractJsonInt(json, "heartbeat_seconds", 300);
+                int heartbeatSec = ServerLauncher.getEffectiveHeartbeatSeconds(staleMin, configuredHeartbeatSec);
+                if (heartbeatSec != configuredHeartbeatSec) {
+                    appendConsoleLog("[CONFIG] heartbeat_seconds=" + configuredHeartbeatSec
+                            + " exceeds the safe lease interval; using " + heartbeatSec + " seconds.");
+                }
                 int saveIntervalMin = ServerLauncher.extractJsonInt(json, "save_interval_minutes", 60);
                 String bwLimit = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
                 if (bwLimit == null || bwLimit.isEmpty()) bwLimit = "10M";
@@ -2120,14 +2127,22 @@ public class ClusterGUI extends JFrame {
                         pb.directory(rootDir.toFile());
                         pb.redirectErrorStream(true);
                         activePlayitProcess = pb.start();
+                        Process startedPlayitProcess = activePlayitProcess;
                         workerPool.submit(() -> {
-                            try (BufferedReader pr = new BufferedReader(new InputStreamReader(activePlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
+                            ServerLauncher.PlayitOutputFilter outputFilter = new ServerLauncher.PlayitOutputFilter();
+                            try (BufferedReader pr = new BufferedReader(new InputStreamReader(startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                                 String pline;
                                 while ((pline = pr.readLine()) != null) {
-                                    appendConsoleLog("[PlayIt] " + pline);
                                     checkLineForServerAddress(pline);
+                                    if (outputFilter.shouldLog(pline)) {
+                                        appendConsoleLog("[PlayIt] " + pline);
+                                    }
                                 }
-                            } catch (Exception ignored) {}
+                            } catch (IOException e) {
+                                if (startedPlayitProcess.isAlive()) {
+                                    appendConsoleLog("[WARN] PlayIt output reader failed: " + e.getMessage());
+                                }
+                            }
                         });
                     } catch (Exception e) {
                         appendConsoleLog("[WARN] PlayIt daemon launch warning: " + e.getMessage());
@@ -2213,6 +2228,7 @@ public class ClusterGUI extends JFrame {
                 mcPb.directory(rootDir.toFile());
                 mcPb.redirectErrorStream(true);
 
+                ServerLauncher.applyHosterMotd(rootDir, localHost);
                 activeMcProcess = mcPb.start();
                 activeMcStdin = new BufferedWriter(new OutputStreamWriter(activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
 
@@ -2231,6 +2247,12 @@ public class ClusterGUI extends JFrame {
                         appendConsoleLog(line);
                         checkLineForServerAddress(line);
                         if (line.contains("Done (") && line.contains("For help, type")) {
+                            try {
+                                ServerLauncher.restoreHosterMotdAfterServerReady(rootDir);
+                                appendConsoleLog("[HOSTER MOTD] Server loaded the host-specific MOTD; original server.properties restored locally.");
+                            } catch (IOException e) {
+                                appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties yet: " + e.getMessage());
+                            }
                             updateMilestoneStep(3, "4. Boot Complete", COLOR_EMERALD, 90);
                             updateMilestoneStep(4, "5. SERVER ONLINE", COLOR_EMERALD, 100);
                             refreshLiveRadarAsync();
@@ -2251,8 +2273,10 @@ public class ClusterGUI extends JFrame {
 
     private void terminateServerSession() {
         if (!isServerRunning) return;
+        isServerStopping = true;
         primaryActionBtn.setText("SHUTTING DOWN...");
         primaryActionBtn.setEnabled(false);
+        showServerStoppingRadarStatus();
         appendConsoleLog("[GUI] Initiating graceful server shutdown and world save...");
 
         workerPool.submit(() -> {
@@ -2266,6 +2290,8 @@ public class ClusterGUI extends JFrame {
     }
 
     private void cleanupPostShutdown(Path lockPath, String rclone, String b2Target, String localHost, int staleMin, String bwLimit) {
+        isServerStopping = true;
+        showServerStoppingRadarStatus();
         appendConsoleLog("[Step 5/5] Backing up final world state and releasing cloud lock...");
         if (heartbeatScheduler != null) heartbeatScheduler.shutdownNow();
 
@@ -2280,6 +2306,7 @@ public class ClusterGUI extends JFrame {
                 null, null, true);
 
         isServerRunning = false;
+        isServerStopping = false;
         SwingUtilities.invokeLater(() -> {
             if (clusterSelector != null) clusterSelector.setEnabled(true);
             updatePrimaryButtonState();
@@ -2303,6 +2330,26 @@ public class ClusterGUI extends JFrame {
 
     private void abortLaunch(String reason) {
         isServerRunning = false;
+        isServerStopping = false;
+        if (activeMcProcess != null && activeMcProcess.isAlive()) {
+            try {
+                if (activeMcStdin != null) {
+                    activeMcStdin.write("stop\n");
+                    activeMcStdin.flush();
+                }
+                if (!activeMcProcess.waitFor(60, TimeUnit.SECONDS)) {
+                    activeMcProcess.destroyForcibly();
+                    activeMcProcess.waitFor();
+                }
+            } catch (Exception e) {
+                appendConsoleLog("[ERROR] Failed to stop server after launch abort: " + e.getMessage());
+            }
+        }
+        try {
+            ServerLauncher.restoreHosterMotdAfterServerReady(rootDir);
+        } catch (IOException e) {
+            appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties after launch abort: " + e.getMessage());
+        }
         String lockIdToRelease = ServerLauncher.getActiveLockId();
         if (lockIdToRelease != null && !lockIdToRelease.isEmpty()) {
             workerPool.submit(() -> {
@@ -2899,8 +2946,25 @@ public class ClusterGUI extends JFrame {
         liveRadarTimer.start();
     }
 
+    private void showServerStoppingRadarStatus() {
+        SwingUtilities.invokeLater(() -> {
+            if (!isServerStopping) return;
+            if (playerRadarBadge != null) {
+                playerRadarBadge.setText("Saving...");
+                playerRadarBadge.setForeground(COLOR_AMBER);
+                playerRadarBadge.setToolTipText("Server shutdown and final world backup/cloud sync are in progress.");
+            }
+            if (latencyRadarBadge != null) latencyRadarBadge.setVisible(false);
+            if (telemetryDiv2 != null) telemetryDiv2.setVisible(false);
+        });
+    }
+
     private void refreshLiveRadarAsync() {
         workerPool.submit(() -> {
+            if (isServerStopping) {
+                showServerStoppingRadarStatus();
+                return;
+            }
             try {
                 String targetAddr;
                 if (isServerRunning) {
@@ -2928,6 +2992,10 @@ public class ClusterGUI extends JFrame {
 
                 ServerLauncher.PingResult pr = ServerLauncher.pingMinecraftServer(targetAddr);
                 SwingUtilities.invokeLater(() -> {
+                    if (isServerStopping) {
+                        showServerStoppingRadarStatus();
+                        return;
+                    }
                     if (pr.isOnline) {
                         if (playerRadarBadge != null) {
                             playerRadarBadge.setText(String.format("%d / %d Online", pr.onlinePlayers, pr.maxPlayers));

@@ -36,6 +36,71 @@ public class TestStarterPackLifecycle {
             Files.createDirectories(regionDir);
             Files.writeString(worldDir.resolve("level.dat"), "MOCK_LEVEL_DAT_CONTENT", StandardCharsets.UTF_8);
             Files.writeString(regionDir.resolve("r.0.0.mca"), "MOCK_CHUNK_DATA", StandardCharsets.UTF_8);
+            Path serverProperties = tempSrc.resolve("server.properties");
+            Files.writeString(serverProperties, "# test properties\r\nmotd=Cluster Test Server\r\nserver-port=25565\r\n",
+                    StandardCharsets.UTF_8);
+            byte[] originalServerProperties = Files.readAllBytes(serverProperties);
+            try {
+                ServerLauncher.applyHosterMotd(tempSrc, "HostAlpha");
+                Properties runtimeProperties = new Properties();
+                try (Reader reader = Files.newBufferedReader(serverProperties, StandardCharsets.UTF_8)) {
+                    runtimeProperties.load(reader);
+                }
+                assertEquals(runtimeProperties.getProperty("motd"),
+                        "Cluster Test Server\nCurrently hosted by: HostAlpha",
+                        "Hoster MOTD must be encoded as a second line in Java server.properties");
+
+                boolean exportBlockedDuringOverride = false;
+                try {
+                    ServerLauncher.exportStarterPack(tempSrc, tempZip, msg -> {});
+                } catch (IOException expected) {
+                    exportBlockedDuringOverride = expected.getMessage().contains("temporary hoster MOTD");
+                }
+                assertTrue(exportBlockedDuringOverride,
+                        "Co-host export must not package server.properties while the temporary hoster MOTD is active");
+                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+                assertTrue(Arrays.equals(originalServerProperties, Files.readAllBytes(serverProperties)),
+                        "Successful startup must restore the exact original server.properties bytes");
+            } finally {
+                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+            }
+
+            Properties staleProperties = new Properties();
+            staleProperties.setProperty("motd", "Cluster Test Server\nCurrently hosted by: PreviousHost");
+            StringWriter staleWriter = new StringWriter();
+            staleProperties.store(staleWriter, null);
+            Files.writeString(serverProperties, staleWriter.toString(), StandardCharsets.UTF_8);
+            try {
+                ServerLauncher.applyHosterMotd(tempSrc, "HostBeta");
+                Properties recoveredProperties = new Properties();
+                try (Reader reader = Files.newBufferedReader(serverProperties, StandardCharsets.UTF_8)) {
+                    recoveredProperties.load(reader);
+                }
+                assertEquals(recoveredProperties.getProperty("motd"),
+                        "Cluster Test Server\nCurrently hosted by: HostBeta",
+                        "A leftover hoster line must be replaced rather than stacked after an interrupted prior run");
+            } finally {
+                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+            }
+
+            Path emptyPropertiesRoot = tempSrc.resolve("without-server-properties");
+            Files.createDirectories(emptyPropertiesRoot);
+            try {
+                ServerLauncher.applyHosterMotd(emptyPropertiesRoot, "HostGamma");
+                Path generatedProperties = emptyPropertiesRoot.resolve("server.properties");
+                Properties generated = new Properties();
+                try (Reader reader = Files.newBufferedReader(generatedProperties, StandardCharsets.UTF_8)) {
+                    generated.load(reader);
+                }
+                assertEquals(generated.getProperty("motd"),
+                        "A Minecraft Server\nCurrently hosted by: HostGamma",
+                        "Missing server.properties must receive a temporary default MOTD");
+                ServerLauncher.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
+                assertTrue(!Files.exists(generatedProperties),
+                        "Restoring a generated properties file must remove it when none originally existed");
+            } finally {
+                ServerLauncher.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
+            }
 
             Path binDir = tempSrc.resolve("bin");
             Files.createDirectories(binDir);
@@ -47,7 +112,6 @@ public class TestStarterPackLifecycle {
             Files.createDirectories(pluginsDir);
             Files.writeString(pluginsDir.resolve("ClusterGuard.jar"), "MOCK_CLUSTER_GUARD_JAR", StandardCharsets.UTF_8);
 
-            Files.writeString(tempSrc.resolve("server.properties"), "motd=Cluster Test Server\nserver-port=25565\n", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("playit.toml"), "secret_key = \"test_secret_12345\"\n", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("eula.txt"), "eula=false\n", StandardCharsets.UTF_8);
 
