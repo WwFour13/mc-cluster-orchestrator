@@ -121,6 +121,12 @@ public class TestRcloneFlagIntegrity {
                 System.err.println("  ✗ FAIL: pushToB2 missing hardcoded '--exclude *.zip' CLI guard!");
                 failures++;
             }
+            if (pushMethod.contains("\"--exclude\"") && pushMethod.contains("\"config.json\"")) {
+                System.out.println("  ✓ PASS: pushToB2 strictly enforces hardcoded '--exclude config.json' CLI guard");
+            } else {
+                System.err.println("  ✗ FAIL: pushToB2 missing hardcoded '--exclude config.json' CLI guard!");
+                failures++;
+            }
         } else {
             System.err.println("  ✗ FAIL: Could not locate pushToB2 method.");
             failures++;
@@ -128,7 +134,7 @@ public class TestRcloneFlagIntegrity {
 
         System.out.println("--------------------------------------------------------------------------------");
         if (failures == 0) {
-            System.out.println("[RESULT] ALL 10 FLAG INTEGRITY ASSERTIONS PASSED.\n");
+            System.out.println("[RESULT] ALL 11 FLAG INTEGRITY ASSERTIONS PASSED.\n");
             System.exit(0);
         } else {
             System.err.printf("[RESULT] %d ASSERTIONS FAILED.\n\n", failures);

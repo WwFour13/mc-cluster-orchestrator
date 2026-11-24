@@ -1,5 +1,6 @@
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -408,6 +409,106 @@ public class TestDirectLockProtocol {
             } else {
                 System.err.println("  ✗ FAIL: Could not establish lock for tombstone failure test!");
                 failures++;
+            }
+
+            // Case 24: Persistent emergency reservation blocks takeover and ordinary release
+            MockRcloneHarness.reset();
+            Path emergencyRoot = Files.createTempDirectory("test-emergency-cloud-lock");
+            try {
+                String emergencyLockId = ServerLauncher.acquireEmergencyCloudLock(
+                        emergencyRoot, mockRclone, b2Target, "EmergencyHost", 12);
+                String reservationJson = Files.readString(MockRcloneHarness.LOCK_FILE);
+                boolean legacyCompatibleReservation = reservationJson.contains("\"timestamp\":\"9999-12-31T23:59:59Z\"");
+                String quotaResetAt = ServerLauncher.extractJsonString(reservationJson, "quota_reset_at");
+                String staleEmergencyJson = String.format(
+                        "{\"host\":\"EmergencyHost\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":true,\"quota_reset_at\":\"%s\",\"timestamp\":\"%s\"}",
+                        emergencyLockId, quotaResetAt, DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(3600)));
+                MockRcloneHarness.setLockJson(staleEmergencyJson);
+                boolean emergencyLocked = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+                boolean successorAcquired = ServerLauncher.acquireCloudLock(
+                        null, mockRclone, b2Target, "SuccessorHost", 12);
+                boolean ordinaryRelease = emergencyLockId != null
+                        && ServerLauncher.releaseCloudLock(emergencyRoot, mockRclone, b2Target, emergencyLockId);
+                boolean markerWritten = emergencyLockId != null
+                        && ServerLauncher.activateEmergencyMode(
+                                emergencyRoot, "EmergencyHost", 26, "QUOTA_EXCEEDED", emergencyLockId);
+                boolean reservationVerified = markerWritten
+                        && ServerLauncher.verifyEmergencyCloudLock(
+                                emergencyRoot, mockRclone, b2Target);
+                boolean reservationReachable = markerWritten
+                        && ServerLauncher.isEmergencyCloudReservationReachable(
+                                emergencyRoot, mockRclone, b2Target);
+
+                if (emergencyLockId != null && legacyCompatibleReservation && emergencyLocked && !successorAcquired
+                        && !ordinaryRelease && reservationVerified && reservationReachable) {
+                    System.out.println("  ✓ PASS: Persistent emergency reservation blocks takeover and ordinary release, even with a stale timestamp");
+                } else {
+                    System.err.println("  ✗ FAIL: Emergency reservation contract failed (id=" + (emergencyLockId != null)
+                            + ", legacy=" + legacyCompatibleReservation + ", locked=" + emergencyLocked + ", successor=" + successorAcquired
+                            + ", released=" + ordinaryRelease + ", verified=" + reservationVerified
+                            + ", reachable=" + reservationReachable + ")");
+                    failures++;
+                }
+            } finally {
+                ServerLauncher.clearEmergencyMode(emergencyRoot);
+                Files.deleteIfExists(emergencyRoot);
+            }
+
+            // Case 25: Reservation cannot be claimed when lock state is unreadable
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setRule("lockReadExitCode", "1");
+            String unverifiedEmergencyLock = ServerLauncher.acquireEmergencyCloudLock(
+                    null, mockRclone, b2Target, "EmergencyHost", 12);
+            boolean wroteUnverifiedReservation = MockRcloneHarness.getRecordedInvocations().stream()
+                    .anyMatch(inv -> inv.startsWith("rcat"));
+            if (unverifiedEmergencyLock == null && !wroteUnverifiedReservation) {
+                System.out.println("  ✓ PASS: Emergency hosting reservation fails closed when cloud lock state cannot be verified");
+            } else {
+                System.err.println("  ✗ FAIL: Emergency reservation proceeded with an unreadable cloud lock");
+                failures++;
+            }
+
+            // Case 26: An emergency final retry pushes the world, releases the cloud reservation, and clears local state
+            MockRcloneHarness.reset();
+            Path retryRoot = Files.createTempDirectory("test-emergency-final-push");
+            Path retryWorld = retryRoot.resolve("world");
+            try {
+                Files.createDirectories(retryWorld);
+                Files.writeString(retryWorld.resolve("level.dat"), "test world");
+                ServerLauncher.writeLocalGeneration(retryRoot, 26);
+                String retryLockId = ServerLauncher.acquireEmergencyCloudLock(
+                        retryRoot, mockRclone, b2Target, "EmergencyHost", 12);
+                boolean retryMarkerWritten = retryLockId != null
+                        && ServerLauncher.activateEmergencyMode(
+                                retryRoot, "EmergencyHost", 26, "QUOTA_EXCEEDED", retryLockId);
+                List<String> progress = new java.util.ArrayList<>();
+                boolean retryCompleted = retryMarkerWritten
+                        && ServerLauncher.retryEmergencyFinalPush(
+                                retryRoot, mockRclone, b2Target, "EmergencyHost", 12, "10M", progress::add);
+                String releasedLock = Files.exists(MockRcloneHarness.LOCK_FILE)
+                        ? Files.readString(MockRcloneHarness.LOCK_FILE) : "";
+                boolean cloudReleased = ServerLauncher.extractJsonBoolean(releasedLock, "released", false);
+                boolean localArtifactsCleared = !ServerLauncher.isEmergencyModeActive(retryRoot)
+                        && !Files.exists(retryRoot.resolve(".server_active.lock"));
+                if (retryCompleted && cloudReleased && localArtifactsCleared
+                        && ServerLauncher.readLocalGeneration(retryRoot) == 27
+                        && progress.stream().anyMatch(line -> line.contains("reservation released"))) {
+                    System.out.println("  ✓ PASS: Emergency final retry verifies the push, releases B2, and clears local emergency artifacts");
+                } else {
+                    System.err.println("  ✗ FAIL: Emergency final retry incomplete (completed=" + retryCompleted
+                            + ", cloudReleased=" + cloudReleased + ", localCleared=" + localArtifactsCleared
+                            + ", generation=" + ServerLauncher.readLocalGeneration(retryRoot) + ")");
+                    failures++;
+                }
+            } finally {
+                ServerLauncher.clearEmergencyMode(retryRoot);
+                Files.deleteIfExists(retryWorld.resolve("level.dat"));
+                Files.deleteIfExists(retryWorld);
+                Files.deleteIfExists(retryRoot.resolve(".cluster_session"));
+                Files.deleteIfExists(retryRoot.resolve("manifest.json"));
+                Files.deleteIfExists(retryRoot.resolve("rclone-filter.txt"));
+                Files.deleteIfExists(retryRoot.resolve(".server_active.lock"));
+                Files.deleteIfExists(retryRoot);
             }
 
         } finally {

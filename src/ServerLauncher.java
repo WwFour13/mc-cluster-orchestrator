@@ -17,6 +17,7 @@ import java.util.ListIterator;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -26,6 +27,8 @@ import java.util.zip.*;
 public class ServerLauncher {
 
     public static final String APP_VERSION = "2.1.13";
+    // Older clients ignore the emergency flag and rely only on lease age.
+    private static final String EMERGENCY_LOCK_TIMESTAMP = "9999-12-31T23:59:59Z";
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -33,6 +36,8 @@ public class ServerLauncher {
 
     private static ScheduledExecutorService heartbeatScheduler;
     private static volatile boolean isShuttingDown = false;
+    private static final AtomicBoolean cleanupExecuted = new AtomicBoolean(false);
+    private static Thread shutdownHookThread = null;
     private static Process activeMcProcess = null;
     private static Process activePlayitProcess = null;
     private static BufferedWriter activeMcStdin = null;
@@ -41,6 +46,8 @@ public class ServerLauncher {
     private static final AtomicBoolean isPushActive = new AtomicBoolean(false);
     private static volatile CompletableFuture<?> activeIncrementalPush = null;
     private static volatile String activeLockId = null;
+    private static volatile String lastEmergencyReservationHost = null;
+    private static volatile String lastEmergencyReservationResetAt = null;
     private static final Set<Process> activeRcloneProcesses =
             ConcurrentHashMap.newKeySet();
     private static final Pattern PLAYIT_TUNNEL_ADDRESS_PATTERN =
@@ -227,6 +234,13 @@ public class ServerLauncher {
         LOST,
         STOPPING,
         STOPPED
+    }
+
+    public enum CleanupResult {
+        LOCAL_ONLY,
+        CLOUD_SYNCED,
+        CLOUD_RELEASED_WITHOUT_PUSH,
+        FAILED
     }
 
     public static class HostingSession {
@@ -694,10 +708,22 @@ public class ServerLauncher {
                         System.out.println("[UNLOCK] Releasing local and cloud cluster locks...");
                         Files.deleteIfExists(lockPath);
                         if (hasB2) {
-                            forceReleaseCloudLock(rootDir, rclone, b2Target);
-                            cancelRemoteStop(rootDir, rclone, b2Target);
+                            boolean unlocked = forceReleaseCloudLock(rootDir, rclone, b2Target);
+                            if (unlocked) {
+                                if (isEmergencyModeActive(rootDir)) {
+                                    preserveLocalWorldAsRecovery(rootDir);
+                                    markLocalWorldDivergent(rootDir,
+                                            "Emergency reservation manually force-unlocked before final push", "");
+                                    clearEmergencyMode(rootDir);
+                                }
+                                cancelRemoteStop(rootDir, rclone, b2Target);
+                                System.out.println("[UNLOCK] Emergency cluster unlock complete.");
+                            } else {
+                                System.err.println("[UNLOCK] Cloud lock release could not be verified; emergency marker retained.");
+                            }
+                        } else {
+                            System.out.println("[UNLOCK] Local cluster lock removed.");
                         }
-                        System.out.println("[UNLOCK] Emergency cluster unlock complete.");
                         return;
 
                     case "remote-stop":
@@ -785,7 +811,10 @@ public class ServerLauncher {
                         return;
 
                     case "export-starterpack":
-                        Path outZip = args.length > 1 ? Paths.get(args[1]) : rootDir.resolve("cohost-starterpack.zip");
+                        int defaultGen = readLocalGeneration(rootDir);
+                        String defaultZip = String.format("%s-cohost-files-gen-%d.zip",
+                                LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE), defaultGen);
+                        Path outZip = args.length > 1 ? Paths.get(args[1]) : rootDir.resolve(defaultZip);
                         exportStarterPack(rootDir, outZip, System.out::println);
                         return;
 
@@ -875,10 +904,11 @@ public class ServerLauncher {
 
             CloudGenerationResult cCheck = null;
             if (hasB2) {
+                boolean emergencyMode = isEmergencyModeActive(rootDir);
                 // Anti-Split-Brain Gate: ensure cloud state is reachable and verifiable
                 cCheck = checkCloudGeneration(rootDir, rclone, b2Target);
                 if (cCheck.status() != CloudGenerationResult.Status.OK && cCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
-                    if (cCheck.status() == CloudGenerationResult.Status.QUOTA_EXCEEDED && isEmergencyModeActive(rootDir)) {
+                    if (cCheck.status() == CloudGenerationResult.Status.QUOTA_EXCEEDED && emergencyMode) {
                         System.out.println("[EMERGENCY MODE] Active: Bypassing cloud generation check and cloud pull.");
                         System.out.printf("[EMERGENCY MODE] Hosting locally on Base Generation #%d.%n", readLocalGeneration(rootDir));
                     } else {
@@ -890,7 +920,11 @@ public class ServerLauncher {
                         return;
                     }
                 }
-                if (!isEmergencyModeActive(rootDir) && !acquireCloudLock(rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
+                if (emergencyMode && !verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
+                    System.err.println("[EMERGENCY RESERVATION] Persistent cloud lock cannot be verified. Launch aborted.");
+                    return;
+                }
+                if (!emergencyMode && !acquireCloudLock(rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
                     return;
                 }
                 // Clear any leftover stop signal from previous sessions
@@ -928,16 +962,30 @@ public class ServerLauncher {
             final int finalStaleMin = staleMin;
             final String finalBwLimit = b2BandwidthLimit;
 
-            Runtime.getRuntime().addShutdownHook(new Thread(() ->
+            shutdownHookThread = new Thread(() ->
                     cleanup(rootDir, lockPath, finalRclone, finalB2Target, finalLocalHost, finalStaleMin, finalBwLimit,
                             activeMcProcess, activeMcStdin)
-            ));
+            );
+            Runtime.getRuntime().addShutdownHook(shutdownHookThread);
 
             // Dynamic DNS (if DuckDNS configured)
             if (duckToken != null && !duckToken.isEmpty() && !duckToken.startsWith("YOUR_")) {
                 String tailscaleIp = getTailscaleIp();
                 if (tailscaleIp == null || tailscaleIp.isEmpty()) tailscaleIp = "127.0.0.1";
                 updateDuckDns(duckDomain, duckToken, tailscaleIp);
+            }
+
+            // Start heartbeat scheduler immediately to protect lease during pre-boot state convergence
+            if (hasB2) {
+                heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                heartbeatScheduler.scheduleAtFixedRate(() -> {
+                    try {
+                        writeLockFile(lockPath, localHost);
+                        if (!isEmergencyModeActive(rootDir)) {
+                            renewHostingLease(rootDir, rclone, b2Target, localHost);
+                        }
+                    } catch (Exception ignored) {}
+                }, 0, heartbeatSec, TimeUnit.SECONDS);
             }
 
             // 4. Pre-Boot State Convergence
@@ -951,8 +999,7 @@ public class ServerLauncher {
                         System.err.println("[FATAL] Recovery cloud pull failed. Cannot resume hosting on divergent local world.");
                         System.err.println("  Launch aborted. Local world retained safely in world/ and backups/.");
                         System.err.println("========================================================\n");
-                        releaseCloudLock(rootDir, rclone, b2Target);
-                        try { Files.deleteIfExists(lockPath); } catch (Exception ignored) {}
+                        cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
                         return;
                     }
                 } else if (isEmergencyModeActive(rootDir)) {
@@ -966,8 +1013,7 @@ public class ServerLauncher {
                         System.err.println("[FATAL] Inbound world synchronization failed or was blocked.");
                         System.err.println("  Aborting launch to prevent hosting on stale or desynchronized data.");
                         System.err.println("========================================================\n");
-                        releaseCloudLock(rootDir, rclone, b2Target);
-                        try { Files.deleteIfExists(lockPath); } catch (Exception ignored) {}
+                        cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
                         return;
                     }
                 }
@@ -976,17 +1022,17 @@ public class ServerLauncher {
             }
 
             // 5. Asynchronous Heartbeat, Remote Stop Poller, & In-Game Autosave Dispatcher
-            heartbeatScheduler = Executors.newScheduledThreadPool(2);
-
-            // Heartbeat timer (runs every heartbeatSec, default 300s)
-            heartbeatScheduler.scheduleAtFixedRate(() -> {
-                try {
-                    writeLockFile(lockPath, localHost);
-                    if (hasB2) {
-                        renewHostingLease(rootDir, rclone, b2Target, localHost);
-                    }
-                } catch (Exception ignored) {}
-            }, 0, heartbeatSec, TimeUnit.SECONDS);
+            if (heartbeatScheduler == null || heartbeatScheduler.isShutdown()) {
+                heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                heartbeatScheduler.scheduleAtFixedRate(() -> {
+                    try {
+                        writeLockFile(lockPath, localHost);
+                        if (hasB2) {
+                            renewHostingLease(rootDir, rclone, b2Target, localHost);
+                        }
+                    } catch (Exception ignored) {}
+                }, 0, heartbeatSec, TimeUnit.SECONDS);
+            }
 
             // In-Flight Signaling: check every 60 seconds (1 minute cadence, suppressed in emergency mode)
             if (hasB2) {
@@ -1049,8 +1095,7 @@ public class ServerLauncher {
                 System.err.println("  Please install Eclipse Adoptium Temurin 25 LTS:");
                 System.err.println("  https://adoptium.net/temurin/releases/?version=25");
                 System.err.println("========================================================\n");
-                releaseCloudLock(rootDir, rclone, b2Target);
-                Files.deleteIfExists(lockPath);
+                cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
                 return;
             }
 
@@ -1119,18 +1164,28 @@ public class ServerLauncher {
         }
     }
 
-    public static synchronized void cleanup(Path rootDir, Path lockPath, String rclone, String b2Target,
-                                             String host, int staleMin, String bwLimit,
-                                             Process mcProcess, BufferedWriter mcStdin) {
-        cleanup(rootDir, lockPath, rclone, b2Target, host, staleMin, bwLimit, mcProcess, mcStdin, mcProcess != null);
+    public static void resetCleanupStateForTesting() {
+        cleanupExecuted.set(false);
+        isShuttingDown = false;
     }
 
-    public static synchronized void cleanup(Path rootDir, Path lockPath, String rclone, String b2Target,
+    public static synchronized CleanupResult cleanup(Path rootDir, Path lockPath, String rclone, String b2Target,
+                                             String host, int staleMin, String bwLimit,
+                                             Process mcProcess, BufferedWriter mcStdin) {
+        return cleanup(rootDir, lockPath, rclone, b2Target, host, staleMin, bwLimit, mcProcess, mcStdin, mcProcess != null);
+    }
+
+    public static synchronized CleanupResult cleanup(Path rootDir, Path lockPath, String rclone, String b2Target,
                                              String host, int staleMin, String bwLimit,
                                              Process mcProcess, BufferedWriter mcStdin,
                                              boolean shouldPushWorld) {
-        if (isShuttingDown) return;
+        if (!cleanupExecuted.compareAndSet(false, true)) return CleanupResult.FAILED;
         isShuttingDown = true;
+        if (shutdownHookThread != null && Thread.currentThread() != shutdownHookThread) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHookThread);
+            } catch (IllegalStateException ignored) {}
+        }
 
         System.out.println("\n[6/6] Runtime terminated. Stopping background services...");
         if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
@@ -1141,7 +1196,10 @@ public class ServerLauncher {
             System.out.println("[Playit Sidecar] Stopping standalone Playit tunnel agent...");
             try {
                 activePlayitProcess.destroy();
-                activePlayitProcess.waitFor(5, TimeUnit.SECONDS);
+                if (!activePlayitProcess.waitFor(5, TimeUnit.SECONDS)) {
+                    activePlayitProcess.destroyForcibly();
+                    activePlayitProcess.waitFor(2, TimeUnit.SECONDS);
+                }
             } catch (Exception ignored) {}
         }
 
@@ -1179,6 +1237,7 @@ public class ServerLauncher {
             System.err.println("[HOSTER MOTD GUARD] Could not restore server.properties before shutdown sync: " + e.getMessage());
         }
 
+        CleanupResult cleanupResult = CleanupResult.FAILED;
         // Push final world state to Backblaze B2 with generation progression
         if (b2Target != null && !b2Target.isEmpty()) {
             HostingSession session = currentSession;
@@ -1190,38 +1249,112 @@ public class ServerLauncher {
                 System.err.println("  Local world is preserved non-authoritatively for administrative recovery.");
                 System.err.println("========================================================\n");
                 preserveLocalWorldAsRecovery(rootDir);
+                cleanupResult = CleanupResult.FAILED;
             } else if (shouldPushWorld && !hosterMotdRestored) {
                 System.err.println("[HOSTER MOTD GUARD] Final cloud push skipped; lock retained because server.properties could not be restored.");
+                cleanupResult = CleanupResult.FAILED;
             } else if (shouldPushWorld) {
                 System.out.println("[B2 Sync] Pushing final world and server state to Backblaze B2...");
                 boolean pushed = pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, true);
                 if (pushed) {
-                    releaseCloudLock(rootDir, rclone, b2Target);
-                    cancelRemoteStop(rootDir, rclone, b2Target);
-                    clearEmergencyMode(rootDir);
-                    System.out.println("[Cluster] Cluster cleanly released. Ready for next host.");
+                    boolean emergencyReservation = isEmergencyModeActive(rootDir);
+                    boolean stopSignalCleared = !emergencyReservation || cancelRemoteStop(rootDir, rclone, b2Target);
+                    boolean released = stopSignalCleared
+                            && releaseCloudLock(rootDir, rclone, b2Target, activeLockId, emergencyReservation);
+                    if (released) {
+                        if (!emergencyReservation) cancelRemoteStop(rootDir, rclone, b2Target);
+                        if (clearEmergencyMode(rootDir)) {
+                            System.out.println("[Cluster] Cluster cleanly released. Ready for next host.");
+                            cleanupResult = CleanupResult.CLOUD_SYNCED;
+                        } else {
+                            System.err.println("[EMERGENCY MODE] Cloud reservation was released, but the local emergency marker could not be removed.");
+                            cleanupResult = CleanupResult.FAILED;
+                        }
+                    } else {
+                        System.err.println("\n========================================================");
+                        System.err.println("[WARN] World pushed, but cloud lock release could not be verified (or emergency stop-signal cleanup failed).");
+                        System.err.println(emergencyReservation
+                                ? "  Persistent emergency reservation remains; retry release or use Emergency Force Unlock."
+                                : "  Cloud lock may remain active until lease timeout.");
+                        System.err.println("========================================================\n");
+                        cleanupResult = CleanupResult.FAILED;
+                    }
                 } else {
                     System.err.println("\n========================================================");
                     System.err.println("[SAFETY GUARD] Outbound push failed or could not be verified.");
                     System.err.println("  Cloud lock RETAINED on Backblaze B2 to protect local world progress and prevent split-brain.");
                     System.err.println("  Your latest world progress is safely saved on your local disk.");
                     if (isEmergencyModeActive(rootDir)) {
-                        System.out.println("  Emergency Local Mode remains active until 00:00 UTC (or next successful sync).");
+                        System.out.println("  Emergency reservation remains locked until a verified push and release succeed.");
                     }
                     System.err.println("========================================================\n");
+                    cleanupResult = CleanupResult.FAILED;
                 }
             } else {
                 System.out.println("[Shutdown] Server was not started. Releasing cloud lock without pushing world state...");
-                releaseCloudLock(rootDir, rclone, b2Target);
-                cancelRemoteStop(rootDir, rclone, b2Target);
+                if (isEmergencyModeActive(rootDir)) {
+                    System.err.println("[EMERGENCY RESERVATION] Cloud reservation retained because the local world was not pushed.");
+                    cleanupResult = CleanupResult.FAILED;
+                } else {
+                    boolean released = releaseCloudLock(rootDir, rclone, b2Target);
+                    if (released) cancelRemoteStop(rootDir, rclone, b2Target);
+                    cleanupResult = released ? CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH : CleanupResult.FAILED;
+                }
             }
+        } else {
+            cleanupResult = hosterMotdRestored ? CleanupResult.LOCAL_ONLY : CleanupResult.FAILED;
         }
 
         try {
             Files.deleteIfExists(lockPath);
         } catch (IOException ignored) {}
 
-        isShuttingDown = false;
+        return cleanupResult;
+    }
+
+    public static boolean retryEmergencyFinalPush(Path rootDir, String rclone, String b2Target,
+                                                   String host, int staleMin, String bwLimit,
+                                                   Consumer<String> progress) {
+        Consumer<String> logger = progress != null ? progress : message -> {};
+        if (!isEmergencyModeActive(rootDir)) {
+            logger.accept("[EMERGENCY PUSH] No local emergency reservation is active.");
+            return false;
+        }
+        logger.accept("[EMERGENCY PUSH] Verifying ownership of the persistent Backblaze B2 reservation...");
+        if (!verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
+            logger.accept("[EMERGENCY PUSH] Reservation verification failed; local world and reservation were retained.");
+            return false;
+        }
+
+        String lockId = activeLockId;
+        logger.accept("[EMERGENCY PUSH] Uploading and verifying the final world snapshot...");
+        if (!pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, true)) {
+            logger.accept("[EMERGENCY PUSH] Final upload did not complete; local world and reservation were retained.");
+            return false;
+        }
+
+        try {
+            Files.deleteIfExists(rootDir.resolve(".server_active.lock"));
+        } catch (IOException e) {
+            logger.accept("[EMERGENCY PUSH] Could not clear the local server lock: " + e.getMessage());
+            return false;
+        }
+        if (!cancelRemoteStop(rootDir, rclone, b2Target)) {
+            logger.accept("[EMERGENCY PUSH] Could not clear the cloud stop signal; reservation was retained.");
+            return false;
+        }
+        logger.accept("[EMERGENCY PUSH] Final world verified. Releasing the persistent cloud reservation...");
+        if (!releaseCloudLock(rootDir, rclone, b2Target, lockId, true)) {
+            logger.accept("[EMERGENCY PUSH] Cloud release was not verified; the emergency marker was retained.");
+            return false;
+        }
+        if (!clearEmergencyMode(rootDir)) {
+            logger.accept("[EMERGENCY PUSH] Cloud release succeeded, but the local emergency marker could not be removed.");
+            return false;
+        }
+
+        logger.accept("[SUCCESS] Emergency world pushed, cloud reservation released, and local emergency artifacts cleared.");
+        return true;
     }
 
     public static void checkRemoteStopSignal(Path rootDir, String rclone, String b2Target, BufferedWriter mcStdin) {
@@ -1309,8 +1442,10 @@ public class ServerLauncher {
         System.out.println("========================================================\n");
     }
 
-    public static void cancelRemoteStop(Path rootDir, String rclone, String b2Target) {
-        runCommand(15, rootDir, rclone, "delete", b2Target, "--include", "/remote_stop.signal", "--retries", "1");
+    public static boolean cancelRemoteStop(Path rootDir, String rclone, String b2Target) {
+        CommandResult result = runCommand(15, rootDir, rclone, "delete",
+                b2Target, "--include", "/remote_stop.signal", "--retries", "1");
+        return result.exitCode() == 0;
     }
 
     public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force) {
@@ -1366,7 +1501,7 @@ public class ServerLauncher {
             System.err.println("\n========================================================");
             System.err.printf("[EGRESS GUARD] Initial cloud download of %.1f MB blocked to preserve cluster daily quota.%n", estMb);
             System.err.println("  Downloading full world from scratch risks locking out the entire cluster for 24 hours.");
-            System.err.println("  Tip: Ask the active host for a 'cohost-files-YYYY-MM-DD.zip' to onboard with zero cloud egress.");
+            System.err.println("  Tip: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to onboard with zero cloud egress.");
             System.err.println("========================================================\n");
             return false;
         }
@@ -1375,7 +1510,7 @@ public class ServerLauncher {
             System.err.println("\n========================================================");
             System.err.printf("[EGRESS GUARD] Cloud download of %.1f MB blocked to preserve cluster daily quota.%n", estMb);
             System.err.println("  Downloading this volume risks locking out the entire cluster for 24 hours.");
-            System.err.println("  Tip: Ask the active host for a 'cohost-files-YYYY-MM-DD.zip' to sync with zero cloud egress.");
+            System.err.println("  Tip: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with zero cloud egress.");
             System.err.println("========================================================\n");
             return false;
         } else if (estMb >= 350.0) {
@@ -1437,11 +1572,31 @@ public class ServerLauncher {
             cmd.add(filterPath.toString());
         }
         cmd.add("--exclude");
+        cmd.add("config.json");
+        cmd.add("--exclude");
+        cmd.add("[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("*.template.json");
+        cmd.add("--exclude");
+        cmd.add("playit.toml");
+        cmd.add("--exclude");
+        cmd.add("*.toml");
+        cmd.add("--exclude");
+        cmd.add(".cluster_session");
+        cmd.add("--exclude");
+        cmd.add(".emergency_host.json");
+        cmd.add("--exclude");
+        cmd.add(".lost_host_recovery.json");
+        cmd.add("--exclude");
+        cmd.add(".server_active.lock");
+        cmd.add("--exclude");
         cmd.add("*.zip");
         cmd.add("--exclude");
         cmd.add("*.tar*");
         cmd.add("--exclude");
         cmd.add("cohost-files*");
+        cmd.add("--exclude");
+        cmd.add("*-cohost-files*");
         cmd.add("--exclude");
         cmd.add("/backups/**");
         cmd.add("--fast-list");
@@ -1460,7 +1615,7 @@ public class ServerLauncher {
                 System.err.printf("  Free quota resets automatically at 00:00 UTC (in %s).%n", getTimeUntilUtcMidnightFormatted());
                 System.err.println("  Purging incomplete temporary download artifacts...");
                 purgeTemporaryFiles(rootDir);
-                System.err.println("  Tip: Admins can export a 'cohost-files-YYYY-MM-DD.zip' to onboard without cloud egress.");
+                System.err.println("  Tip: Admins can export a 'YYYY-MM-DD-cohost-files-gen-#.zip' to onboard without cloud egress.");
                 System.err.println("========================================================\n");
             } else {
                 System.err.println("[WARN] Inbound sync returned code " + res.exitCode + ": " + res.stderr);
@@ -1479,8 +1634,14 @@ public class ServerLauncher {
     private static boolean pushToB2Locked(Path rootDir, String rclone, String b2Target, String host,
                                           int staleMin, String bwLimit, boolean isNormalTeardown) {
         if (isEmergencyModeActive(rootDir)) {
-            System.err.println("[EMERGENCY MODE] Outbound cloud push blocked to keep emergency mode non-authoritative.");
-            return false;
+            if (!isNormalTeardown) {
+                System.err.println("[EMERGENCY MODE] Incremental cloud push blocked; the final push will release the persistent reservation.");
+                return false;
+            }
+            if (!verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
+                System.err.println("[EMERGENCY RESERVATION] Final push refused because this host cannot verify its persistent cloud reservation.");
+                return false;
+            }
         }
         // Stale-host fail-stop validation: session must not be LOST and must have valid lease
         HostingSession session = currentSession;
@@ -1531,6 +1692,24 @@ public class ServerLauncher {
             cmd.add(b2Target + "/world");
         }
         cmd.add("--exclude");
+        cmd.add("config.json");
+        cmd.add("--exclude");
+        cmd.add("[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("*.template.json");
+        cmd.add("--exclude");
+        cmd.add("playit.toml");
+        cmd.add("--exclude");
+        cmd.add("*.toml");
+        cmd.add("--exclude");
+        cmd.add(".cluster_session");
+        cmd.add("--exclude");
+        cmd.add(".emergency_host.json");
+        cmd.add("--exclude");
+        cmd.add(".lost_host_recovery.json");
+        cmd.add("--exclude");
+        cmd.add(".server_active.lock");
+        cmd.add("--exclude");
         cmd.add("*.zip");
         cmd.add("--exclude");
         cmd.add("*.tar*");
@@ -1540,6 +1719,8 @@ public class ServerLauncher {
         cmd.add("*.rar");
         cmd.add("--exclude");
         cmd.add("cohost-files*");
+        cmd.add("--exclude");
+        cmd.add("*-cohost-files*");
         cmd.add("--exclude");
         cmd.add("/backups/**");
         cmd.add("--exclude");
@@ -1629,6 +1810,8 @@ public class ServerLauncher {
     // implements conditional object writes).
     // ---------------------------------------------------------------------------
     public static boolean isCloudLocked(Path rootDir, String rclone, String b2Target, int staleMin) {
+        lastEmergencyReservationHost = null;
+        lastEmergencyReservationResetAt = null;
         CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
         if (catRes.exitCode == 0) {
             String out = catRes.stdout != null ? catRes.stdout.trim() : "";
@@ -1659,6 +1842,18 @@ public class ServerLauncher {
             String activeHost = obj.getString("host");
             if (released) {
                 return false;
+            }
+            if (obj.has("emergency")) {
+                try {
+                    if (obj.getStrictBoolean("emergency")) {
+                        lastEmergencyReservationHost = activeHost;
+                        lastEmergencyReservationResetAt = obj.getString("quota_reset_at");
+                        return true;
+                    }
+                } catch (MiniJson.ParseException pe) {
+                    System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'emergency' field is malformed. Failing closed.");
+                    return true;
+                }
             }
             if (activeHost == null || activeHost.trim().isEmpty()) {
                 System.err.println("[SPLIT-BRAIN GUARD] Active cloud lock payload lacks host identification: " + catRes.stdout);
@@ -1694,6 +1889,10 @@ public class ServerLauncher {
         }
 
         return false;
+    }
+
+    public static String getLastEmergencyReservationHost() {
+        return lastEmergencyReservationHost;
     }
 
     public static String readLockHost(Path rootDir, String rclone, String b2Target) {
@@ -1742,6 +1941,8 @@ public class ServerLauncher {
     }
 
     public static boolean acquireCloudLock(Path rootDir, String rclone, String b2Target, String host, int staleMin, int heartbeatSeconds) {
+        lastEmergencyReservationHost = null;
+        lastEmergencyReservationResetAt = null;
         CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
         if (catRes.exitCode == 0) {
             String out = catRes.stdout != null ? catRes.stdout.trim() : "";
@@ -1774,6 +1975,19 @@ public class ServerLauncher {
                 if (activeHost == null || activeHost.trim().isEmpty()) {
                     System.err.println("[SPLIT-BRAIN GUARD] Active cloud lock payload lacks host identification. Acquisition aborted.");
                     return false;
+                }
+                if (obj.has("emergency")) {
+                    try {
+                        if (obj.getStrictBoolean("emergency")) {
+                            lastEmergencyReservationHost = activeHost;
+                            lastEmergencyReservationResetAt = obj.getString("quota_reset_at");
+                            System.err.printf("[EMERGENCY RESERVATION] Cluster is persistently reserved by '%s'.%n", activeHost);
+                            return false;
+                        }
+                    } catch (MiniJson.ParseException pe) {
+                        System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'emergency' field is malformed. Acquisition aborted.");
+                        return false;
+                    }
                 }
                 String timestampStr = obj.getString("timestamp");
                 try {
@@ -1865,11 +2079,112 @@ public class ServerLauncher {
         return true;
     }
 
+    public static String acquireEmergencyCloudLock(Path rootDir, String rclone, String b2Target,
+                                                    String host, int staleMin) {
+        lastEmergencyReservationHost = null;
+        lastEmergencyReservationResetAt = null;
+        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
+        if (catRes.exitCode == 0) {
+            String out = catRes.stdout != null ? catRes.stdout.trim() : "";
+            MiniJson.JsonObject obj;
+            try {
+                obj = MiniJson.parseObjectStrict(out);
+                if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
+                    throw new IllegalArgumentException("Cloud lock is missing mandatory fields.");
+                }
+                boolean released = obj.getStrictBoolean("released");
+                if (!released) {
+                    if (obj.has("emergency") && obj.getStrictBoolean("emergency")) {
+                        lastEmergencyReservationHost = obj.getString("host");
+                        lastEmergencyReservationResetAt = obj.getString("quota_reset_at");
+                        System.err.println("[EMERGENCY RESERVATION] Another emergency host already holds the persistent reservation.");
+                        return null;
+                    }
+                    String activeHost = obj.getString("host");
+                    if (activeHost == null || activeHost.trim().isEmpty()) {
+                        System.err.println("[EMERGENCY RESERVATION] Existing cloud lock has no identifiable host.");
+                        return null;
+                    }
+                    Instant lockTime = Instant.parse(obj.getString("timestamp"));
+                    long elapsedMinutes = Duration.between(lockTime, Instant.now()).toMinutes();
+                    if (elapsedMinutes < staleMin) {
+                        System.err.printf("[EMERGENCY RESERVATION] Active cloud lock belongs to '%s'; reservation refused.%n",
+                                activeHost);
+                        return null;
+                    }
+                }
+            } catch (Exception e) {
+                System.err.println("[EMERGENCY RESERVATION] Cannot safely inspect existing cloud lock: " + e.getMessage());
+                return null;
+            }
+        } else if (!isExplicitNotFound(catRes)) {
+            System.err.println("[EMERGENCY RESERVATION] Cannot verify cloud lock before claiming reservation: "
+                    + (catRes.stderr != null && !catRes.stderr.isEmpty() ? catRes.stderr : "Exit code " + catRes.exitCode));
+            return null;
+        }
+
+        String candidateLockId = UUID.randomUUID().toString();
+        Instant quotaResetAt = Instant.now().atZone(ZoneOffset.UTC).toLocalDate()
+                .plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        String quotaReset = DateTimeFormatter.ISO_INSTANT.format(quotaResetAt);
+        String lockJson = String.format("{\"host\":\"%s\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":true,\"quota_reset_at\":\"%s\",\"timestamp\":\"%s\"}",
+                escapeJsonString(host), candidateLockId, quotaReset, EMERGENCY_LOCK_TIMESTAMP);
+        CommandResult writeRes = runCommandWithInput(15, lockJson, rootDir, rclone, "rcat",
+                b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
+        if (writeRes.exitCode != 0) {
+            System.err.println("[EMERGENCY RESERVATION] Could not write persistent cloud reservation: " + writeRes.stderr);
+            return null;
+        }
+
+        try {
+            Thread.sleep(2500 + (int) (Math.random() * 1000));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            System.err.println("[EMERGENCY RESERVATION] Interrupted before reservation verification.");
+            return null;
+        }
+
+        CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
+        if (verifyRes.exitCode != 0 || verifyRes.stdout == null || verifyRes.stdout.trim().isEmpty()) {
+            System.err.println("[EMERGENCY RESERVATION] Reservation write could not be verified; emergency hosting is blocked.");
+            return null;
+        }
+        try {
+            MiniJson.JsonObject verified = MiniJson.parseObjectStrict(verifyRes.stdout);
+            if (!verified.has("host") || !verified.has("lock_id") || !verified.has("released")
+                    || !verified.has("emergency") || !verified.has("quota_reset_at") || !verified.has("timestamp")
+                    || verified.getStrictBoolean("released")
+                    || !verified.getStrictBoolean("emergency")
+                    || !candidateLockId.equals(verified.getString("lock_id"))
+                    || !host.equals(verified.getString("host"))
+                    || !quotaReset.equals(verified.getString("quota_reset_at"))
+                    || !EMERGENCY_LOCK_TIMESTAMP.equals(verified.getString("timestamp"))) {
+                System.err.println("[EMERGENCY RESERVATION] Read-back did not confirm ownership; emergency hosting is blocked.");
+                return null;
+            }
+        } catch (Exception e) {
+            System.err.println("[EMERGENCY RESERVATION] Read-back was malformed; emergency hosting is blocked: " + e.getMessage());
+            return null;
+        }
+
+        activeLockId = candidateLockId;
+        currentSession = null;
+        lastEmergencyReservationHost = host;
+        lastEmergencyReservationResetAt = quotaReset;
+        System.out.println("[EMERGENCY RESERVATION] Persistent cloud lock verified for " + host + ".");
+        return candidateLockId;
+    }
+
     public static boolean releaseCloudLock(Path rootDir, String rclone, String b2Target) {
         return releaseCloudLock(rootDir, rclone, b2Target, activeLockId);
     }
 
     public static boolean releaseCloudLock(Path rootDir, String rclone, String b2Target, String expectedLockId) {
+        return releaseCloudLock(rootDir, rclone, b2Target, expectedLockId, false);
+    }
+
+    private static boolean releaseCloudLock(Path rootDir, String rclone, String b2Target,
+                                            String expectedLockId, boolean allowEmergencyRelease) {
         HostingSession session = currentSession;
         if (session != null && session.getState() == SessionState.LOST) {
             System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Session is permanently LOST. The remote lock may belong to a successor host.");
@@ -1940,6 +2255,19 @@ public class ServerLauncher {
             String cloudLockId = obj.getString("lock_id");
             String cloudHost = obj.getString("host");
             String cloudTimestamp = obj.getString("timestamp");
+            boolean emergencyReservation = false;
+            if (obj.has("emergency")) {
+                try {
+                    emergencyReservation = obj.getStrictBoolean("emergency");
+                } catch (MiniJson.ParseException pe) {
+                    System.err.println("[SAFETY GUARD] Cloud lock 'emergency' field is malformed. Release aborted.");
+                    return false;
+                }
+            }
+            if (emergencyReservation && !allowEmergencyRelease) {
+                System.err.println("[EMERGENCY RESERVATION] Refusing to release persistent reservation before a verified final push.");
+                return false;
+            }
 
             if (lockToCheck != null && !lockToCheck.isEmpty()) {
                 if (cloudLockId != null && !cloudLockId.isEmpty()) {
@@ -1966,7 +2294,7 @@ public class ServerLauncher {
             // Distributed Lease Expiration Precondition:
             // If the remote lock has expired (>= staleMin), another host may have reclaimed the lease.
             // Withhold tombstone write to prevent clobbering the successor host's lock.
-            if (cloudTimestamp != null && !cloudTimestamp.isEmpty()) {
+            if (!emergencyReservation && cloudTimestamp != null && !cloudTimestamp.isEmpty()) {
                 try {
                     Instant lockTime = Instant.parse(cloudTimestamp);
                     long elapsedMinutes = Duration.between(lockTime, Instant.now()).toMinutes();
@@ -2056,6 +2384,21 @@ public class ServerLauncher {
         if (res.exitCode != 0) {
             return false;
         }
+        CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
+        if (verifyRes.exitCode != 0 || verifyRes.stdout == null || verifyRes.stdout.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            MiniJson.JsonObject verified = MiniJson.parseObjectStrict(verifyRes.stdout);
+            if (!verified.has("released") || !verified.has("host") || !verified.has("lock_id")
+                    || !verified.getStrictBoolean("released")
+                    || !"".equals(verified.getString("host"))
+                    || !"".equals(verified.getString("lock_id"))) {
+                return false;
+            }
+        } catch (Exception e) {
+            return false;
+        }
         activeLockId = null;
         return true;
     }
@@ -2138,7 +2481,7 @@ public class ServerLauncher {
                     return false;
                 }
 
-                if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
+                if (!obj.has("lock_id") || !obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
                     failStopActiveHosting(rootDir, "Cloud lock object missing mandatory schema fields during heartbeat check.");
                     return false;
                 }
@@ -2146,8 +2489,9 @@ public class ServerLauncher {
                 boolean released;
                 try {
                     released = obj.getStrictBoolean("released");
-                } catch (MiniJson.ParseException pe) {
-                    failStopActiveHosting(rootDir, "Cloud lock 'released' field is malformed JSON.");
+                    Instant.parse(obj.getString("timestamp"));
+                } catch (Exception pe) {
+                    failStopActiveHosting(rootDir, "Cloud lock 'released' or 'timestamp' field is malformed JSON.");
                     return false;
                 }
                 String remoteLockId = obj.getString("lock_id");
@@ -2159,18 +2503,10 @@ public class ServerLauncher {
                 }
 
                 // Strict ownership check: lock ID must match our session
-                if (remoteLockId != null && !remoteLockId.isEmpty()) {
-                    if (!ourLockId.equals(remoteLockId)) {
-                        failStopActiveHosting(rootDir, String.format("Cloud lock owned by foreign lock ID '%s' (ours: '%s', host: '%s')",
-                                remoteLockId, ourLockId, remoteHost));
-                        return false;
-                    }
-                } else {
-                    // Lock missing lock ID or legacy format
-                    if (!host.equalsIgnoreCase(remoteHost)) {
-                        failStopActiveHosting(rootDir, String.format("Cloud lock held by foreign host '%s'", remoteHost));
-                        return false;
-                    }
+                if (remoteLockId == null || !ourLockId.equals(remoteLockId) || remoteHost == null || remoteHost.trim().isEmpty()) {
+                    failStopActiveHosting(rootDir, String.format("Cloud lock owned by foreign lock ID '%s' (ours: '%s', host: '%s')",
+                            remoteLockId, ourLockId, remoteHost));
+                    return false;
                 }
             } else {
                 if (isExplicitNotFound(catRes)) {
@@ -2214,17 +2550,25 @@ public class ServerLauncher {
                 return false;
             }
 
-            String vLockId = vObj.getString("lock_id");
+            if (!vObj.has("lock_id") || !vObj.has("host") || !vObj.has("timestamp") || !vObj.has("released")) {
+                failStopActiveHosting(rootDir, "Heartbeat read-back lacks mandatory lock fields.");
+                return false;
+            }
+
             boolean vReleased;
             try {
                 vReleased = vObj.getStrictBoolean("released");
-            } catch (MiniJson.ParseException pe) {
-                failStopActiveHosting(rootDir, "Heartbeat read-back has malformed 'released' field.");
+                Instant.parse(vObj.getString("timestamp"));
+            } catch (Exception pe) {
+                failStopActiveHosting(rootDir, "Heartbeat read-back has malformed lock fields.");
                 return false;
             }
-            if (vReleased || (vLockId != null && !ourLockId.equals(vLockId))) {
-                failStopActiveHosting(rootDir, String.format("Heartbeat was clobbered by competing write (remote ID: '%s', released: %b)",
-                        vLockId, vReleased));
+
+            String vLockId = vObj.getString("lock_id");
+            String vHost = vObj.getString("host");
+            if (vReleased || !ourLockId.equals(vLockId) || vHost.trim().isEmpty()) {
+                failStopActiveHosting(rootDir, String.format("Heartbeat was clobbered by competing write (remote ID: '%s', host: '%s', released: %b)",
+                        vLockId, vHost, vReleased));
                 return false;
             }
 
@@ -2399,14 +2743,23 @@ public class ServerLauncher {
         try {
             if (Files.exists(filterPath)) {
                 String content = Files.readString(filterPath, StandardCharsets.UTF_8);
+                boolean changed = false;
+                if (!content.contains("config.json")) {
+                    content = "- config.json\n- [template]config.json\n- *.toml\n" + content;
+                    changed = true;
+                    System.out.println("[Filter Guard] Automatically hardened local rclone-filter.txt with credentials exclusion.");
+                }
                 if (!content.contains("*.zip")) {
                     if (content.contains("+ /**")) {
-                        content = content.replace("+ /**", "- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- /backups/**\n+ /**");
+                        content = content.replace("+ /**", "- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- *-cohost-files*\n- /backups/**\n+ /**");
                     } else {
-                        content += "\n- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- /backups/**\n";
+                        content += "\n- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- *-cohost-files*\n- /backups/**\n";
                     }
-                    Files.writeString(filterPath, content, StandardCharsets.UTF_8);
+                    changed = true;
                     System.out.println("[Filter Guard] Automatically hardened local rclone-filter.txt with archive exclusions.");
+                }
+                if (changed) {
+                    Files.writeString(filterPath, content, StandardCharsets.UTF_8);
                 }
             } else {
                 String defaultFilter = """
@@ -3443,16 +3796,11 @@ public class ServerLauncher {
         if (!Files.exists(p)) return false;
         try {
             MiniJson.JsonObject marker = MiniJson.parseObjectStrict(Files.readString(p));
-            if (!marker.has("host") || !marker.has("local_generation") || !marker.has("expires_at")
+            if (!marker.has("host") || !marker.has("local_generation")
                     || marker.getString("host").trim().isEmpty()) {
                 return false;
             }
             marker.getStrictInt("local_generation");
-            Instant exp = Instant.parse(marker.getString("expires_at"));
-            if (Instant.now().isAfter(exp)) {
-                Files.deleteIfExists(p);
-                return false;
-            }
             return true;
         } catch (Exception e) {
             System.err.println("[EMERGENCY MODE] Ignoring invalid workspace marker: " + e.getMessage());
@@ -3460,40 +3808,144 @@ public class ServerLauncher {
         }
     }
 
-    public static void activateEmergencyMode(Path rootDir, String host, int localGen, String reason) {
-        if (rootDir == null) {
-            System.err.println("[EMERGENCY MODE] Cannot activate without a workspace directory.");
-            return;
+    public static boolean activateEmergencyMode(Path rootDir, String host, int localGen, String reason, String lockId) {
+        if (rootDir == null || lockId == null || lockId.trim().isEmpty()) {
+            System.err.println("[EMERGENCY MODE] Cannot activate without a workspace and verified cloud reservation.");
+            return false;
         }
         Instant now = Instant.now();
-        Instant midnightUtc = now.atZone(ZoneOffset.UTC)
-                .toLocalDate()
-                .plusDays(1)
-                .atStartOfDay(ZoneOffset.UTC)
-                .toInstant();
+        Instant quotaResetAt = null;
+        try {
+            if (lastEmergencyReservationResetAt != null) {
+                quotaResetAt = Instant.parse(lastEmergencyReservationResetAt);
+            }
+        } catch (Exception ignored) {}
+        if (quotaResetAt == null) {
+            quotaResetAt = now.atZone(ZoneOffset.UTC).toLocalDate()
+                    .plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
         String emergencyHost = host != null && !host.trim().isEmpty() ? host.trim() : getHostName();
         if (emergencyHost == null || emergencyHost.trim().isEmpty()) {
             emergencyHost = "UnknownHost";
         }
-        String json = String.format("{\"host\":\"%s\",\"local_generation\":%d,\"activated_at\":\"%s\",\"expires_at\":\"%s\",\"reason\":\"%s\"}",
-                escapeJsonString(emergencyHost), localGen, DateTimeFormatter.ISO_INSTANT.format(now),
-                DateTimeFormatter.ISO_INSTANT.format(midnightUtc),
+        String json = String.format("{\"host\":\"%s\",\"local_generation\":%d,\"lock_id\":\"%s\",\"activated_at\":\"%s\",\"quota_reset_at\":\"%s\",\"reason\":\"%s\"}",
+                escapeJsonString(emergencyHost), localGen, escapeJsonString(lockId),
+                DateTimeFormatter.ISO_INSTANT.format(now), DateTimeFormatter.ISO_INSTANT.format(quotaResetAt),
                 escapeJsonString(reason != null ? reason : "QUOTA_EXCEEDED"));
         try {
             Files.createDirectories(rootDir);
             Files.writeString(rootDir.resolve(".emergency_host.json"), json);
-            System.out.println("[EMERGENCY MODE] Activated locally. Server will boot from local world without cloud pull.");
-            System.out.printf("[EMERGENCY MODE] Automatically expires at 00:00 UTC (in %s).%n", getTimeUntilUtcMidnightFormatted());
+            activeLockId = lockId;
+            currentSession = null;
+            System.out.println("[EMERGENCY MODE] Activated with a persistent cloud reservation. It remains until a verified final push and release.");
+            return true;
         } catch (IOException e) {
             System.err.println("[WARN] Failed to write .emergency_host.json: " + e.getMessage());
+            return false;
         }
     }
 
-    public static void clearEmergencyMode(Path rootDir) {
-        if (rootDir == null) return;
+    public static boolean verifyEmergencyCloudLock(Path rootDir, String rclone, String b2Target) {
+        if (!isEmergencyModeActive(rootDir)) return false;
+        try {
+            MiniJson.JsonObject marker = MiniJson.parseObjectStrict(Files.readString(rootDir.resolve(".emergency_host.json")));
+            if (!marker.has("lock_id") || marker.getString("lock_id").trim().isEmpty()) {
+                System.err.println("[EMERGENCY RESERVATION] Local marker lacks the reservation lock ID.");
+                return false;
+            }
+            String markerHost = marker.getString("host");
+            CommandResult lockRes = readCloudLock(rootDir, rclone, b2Target);
+            if (lockRes.exitCode != 0 || lockRes.stdout == null || lockRes.stdout.trim().isEmpty()) {
+                System.err.println("[EMERGENCY RESERVATION] Could not read back the persistent cloud lock.");
+                return false;
+            }
+            MiniJson.JsonObject cloudLock = MiniJson.parseObjectStrict(lockRes.stdout);
+            if (!cloudLock.has("lock_id") || !cloudLock.has("host") || !cloudLock.has("released")
+                    || !cloudLock.has("emergency") || !cloudLock.has("quota_reset_at")
+                    || cloudLock.getStrictBoolean("released")
+                    || !cloudLock.getStrictBoolean("emergency")
+                    || !marker.getString("lock_id").equals(cloudLock.getString("lock_id"))
+                    || !markerHost.equals(cloudLock.getString("host"))
+                    || !marker.getString("quota_reset_at").equals(cloudLock.getString("quota_reset_at"))) {
+                System.err.println("[EMERGENCY RESERVATION] Cloud reservation does not match this host's local marker.");
+                return false;
+            }
+            activeLockId = marker.getString("lock_id");
+            currentSession = null;
+            return true;
+        } catch (Exception e) {
+            System.err.println("[EMERGENCY RESERVATION] Could not verify persistent cloud lock: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public static boolean isEmergencyCloudReservationReachable(Path rootDir, String rclone, String b2Target) {
+        if (!isEmergencyModeActive(rootDir)) return false;
+        try {
+            MiniJson.JsonObject marker = MiniJson.parseObjectStrict(
+                    Files.readString(rootDir.resolve(".emergency_host.json")));
+            CommandResult lockRes = readCloudLock(rootDir, rclone, b2Target);
+            if (lockRes.exitCode() != 0 || lockRes.stdout() == null || lockRes.stdout().isBlank()) {
+                return false;
+            }
+            MiniJson.JsonObject cloudLock = MiniJson.parseObjectStrict(lockRes.stdout());
+            return marker.has("lock_id") && marker.has("host") && marker.has("quota_reset_at")
+                    && cloudLock.has("lock_id") && cloudLock.has("host") && cloudLock.has("released")
+                    && cloudLock.has("emergency") && cloudLock.has("quota_reset_at")
+                    && !cloudLock.getStrictBoolean("released")
+                    && cloudLock.getStrictBoolean("emergency")
+                    && marker.getString("lock_id").equals(cloudLock.getString("lock_id"))
+                    && marker.getString("host").equals(cloudLock.getString("host"))
+                    && marker.getString("quota_reset_at").equals(cloudLock.getString("quota_reset_at"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String getEmergencyQuotaResetInstructions(Path rootDir) {
+        Instant resetAt = null;
+        if (rootDir != null) {
+            Path markerPath = rootDir.resolve(".emergency_host.json");
+            if (Files.exists(markerPath)) {
+                try {
+                    MiniJson.JsonObject marker = MiniJson.parseObjectStrict(Files.readString(markerPath));
+                    if (marker.has("quota_reset_at")) {
+                        resetAt = Instant.parse(marker.getString("quota_reset_at"));
+                    }
+                } catch (Exception e) {
+                    System.err.println("[EMERGENCY MODE] Could not read recorded quota reset time: " + e.getMessage());
+                }
+            }
+            if (resetAt == null && lastEmergencyReservationResetAt != null) {
+                try {
+                    resetAt = Instant.parse(lastEmergencyReservationResetAt);
+                } catch (Exception ignored) {}
+            }
+        }
+        if (resetAt == null) {
+            resetAt = Instant.now().atZone(ZoneOffset.UTC).toLocalDate()
+                    .plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
+
+        String gmtDate = DateTimeFormatter.ofPattern("EEEE, MMMM d, uuuu", Locale.UK)
+                .withZone(ZoneOffset.UTC).format(resetAt);
+        String localDateTime = DateTimeFormatter.ofPattern("EEEE, MMMM d 'at' h:mm a z", Locale.getDefault())
+                .withZone(ZoneId.systemDefault()).format(resetAt);
+        if (Instant.now().isBefore(resetAt)) {
+            return "The quota resets at 00:00 GMT on " + gmtDate + " (your local time: " + localDateTime + ").";
+        }
+        return "The 00:00 GMT quota reset on " + gmtDate + " (your local time: " + localDateTime + ") has passed; retry the final push now.";
+    }
+
+    public static boolean clearEmergencyMode(Path rootDir) {
+        if (rootDir == null) return false;
         try {
             Files.deleteIfExists(rootDir.resolve(".emergency_host.json"));
-        } catch (IOException ignored) {}
+            return !Files.exists(rootDir.resolve(".emergency_host.json"));
+        } catch (IOException e) {
+            System.err.println("[EMERGENCY MODE] Could not remove the local emergency marker: " + e.getMessage());
+        }
+        return false;
     }
 
     public static boolean isWorldEmpty(Path rootDir) {
@@ -3554,11 +4006,31 @@ public class ServerLauncher {
             cmd.add(filterPath.toString());
         }
         cmd.add("--exclude");
+        cmd.add("config.json");
+        cmd.add("--exclude");
+        cmd.add("[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("*.template.json");
+        cmd.add("--exclude");
+        cmd.add("playit.toml");
+        cmd.add("--exclude");
+        cmd.add("*.toml");
+        cmd.add("--exclude");
+        cmd.add(".cluster_session");
+        cmd.add("--exclude");
+        cmd.add(".emergency_host.json");
+        cmd.add("--exclude");
+        cmd.add(".lost_host_recovery.json");
+        cmd.add("--exclude");
+        cmd.add(".server_active.lock");
+        cmd.add("--exclude");
         cmd.add("*.zip");
         cmd.add("--exclude");
         cmd.add("*.tar*");
         cmd.add("--exclude");
         cmd.add("cohost-files*");
+        cmd.add("--exclude");
+        cmd.add("*-cohost-files*");
         cmd.add("--exclude");
         cmd.add("/backups/**");
         cmd.add("--fast-list");
@@ -3726,10 +4198,36 @@ public class ServerLauncher {
         ensureZipDestinationWithinRoot(targetRoot, targetRoot.resolve(normalized));
     }
 
-    private static void ensureZipDestinationWithinRoot(Path targetRoot, Path destination) throws IOException {
+    static void ensureZipDestinationWithinRoot(Path targetRoot, Path destination) throws IOException {
         Path normalizedDestination = destination.toAbsolutePath().normalize();
-        if (!normalizedDestination.startsWith(targetRoot)) {
+        Path normalizedTarget = targetRoot.toAbsolutePath().normalize();
+        if (!normalizedDestination.startsWith(normalizedTarget)) {
             throw new IOException("Sync pack entry resolves outside the target directory: " + destination);
+        }
+
+        Path realTargetRoot;
+        try {
+            realTargetRoot = Files.exists(normalizedTarget) ? normalizedTarget.toRealPath() : normalizedTarget;
+        } catch (IOException e) {
+            realTargetRoot = normalizedTarget;
+        }
+
+        Path current = normalizedDestination;
+        while (current != null && !current.equals(normalizedTarget)) {
+            if (Files.isSymbolicLink(current)) {
+                throw new IOException("Sync pack destination traverses a symbolic link: " + destination);
+            }
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Path realCurrent = current.toRealPath();
+                    if (!realCurrent.startsWith(realTargetRoot)) {
+                        throw new IOException("Sync pack destination resolves outside the target root: " + destination);
+                    }
+                } catch (IOException e) {
+                    throw new IOException("Failed to verify real path for destination: " + destination, e);
+                }
+            }
+            current = current.getParent();
         }
     }
 

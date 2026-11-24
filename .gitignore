@@ -32,6 +32,8 @@ crash-reports/
 cache/
 
 plan.md
+agents.md
+AGENTS.md
 scratch/
 scratch/*
 tests/bin/

@@ -69,6 +69,10 @@ public class ClusterGUI extends JFrame {
     private JPanel updateBanner;
     private JLabel updateBannerText;
     private ModernButton updateDownloadBtn;
+    private JPanel dashboardBottomBanners;
+    private JPanel emergencyPushBanner;
+    private JLabel emergencyPushBannerText;
+    private ModernButton emergencyPushBtn;
     private ModernCard unconfiguredBanner;
     private ModernCard java25Banner;
     private volatile String cachedJava25Bin = null;
@@ -111,8 +115,12 @@ public class ClusterGUI extends JFrame {
     private volatile String lastStatusBadgeTooltip = null;
     private ModernButton refreshBtn;
     private javax.swing.Timer refreshCooldownTimer = null;
+    private javax.swing.Timer emergencyReachabilityTimer;
     private int refreshCooldownRemaining = 0;
     private final AtomicBoolean isPollingCloud = new AtomicBoolean(false);
+    private final AtomicBoolean isPollingEmergencyReservation = new AtomicBoolean(false);
+    private final AtomicBoolean emergencyPushInProgress = new AtomicBoolean(false);
+    private volatile boolean emergencyPushAvailable = false;
 
     public ClusterGUI(Path rootDir) {
         this.clusterRegistry = ClusterRegistry.getInstance(rootDir);
@@ -148,6 +156,7 @@ public class ClusterGUI extends JFrame {
         } else {
             masterLayout.show(masterContainer, "VIEW_ONBOARDING");
         }
+        initEmergencyReservationPolling();
 
         initGitHubUpdatePolling();
         checkJava25OnStartup();
@@ -473,8 +482,13 @@ public class ClusterGUI extends JFrame {
         center.add(upperDeck, BorderLayout.NORTH);
         center.add(consoleCard, BorderLayout.CENTER);
 
-        // Bottom: Update Notification Banner
+        // Bottom: stack banners so simultaneous notices remain visible.
         updateBanner = buildUpdateBannerPanel();
+        emergencyPushBanner = buildEmergencyPushBannerPanel();
+        dashboardBottomBanners = new JPanel();
+        dashboardBottomBanners.setLayout(new BoxLayout(dashboardBottomBanners, BoxLayout.Y_AXIS));
+        dashboardBottomBanners.setOpaque(false);
+        refreshBottomBannerLayout();
 
         // Top Section: Subheader + Warning Banners
         unconfiguredBanner = buildUnconfiguredBannerPanel();
@@ -493,7 +507,7 @@ public class ClusterGUI extends JFrame {
 
         dashboard.add(topContainer, BorderLayout.NORTH);
         dashboard.add(center, BorderLayout.CENTER);
-        dashboard.add(updateBanner, BorderLayout.SOUTH);
+        dashboard.add(dashboardBottomBanners, BorderLayout.SOUTH);
 
         updatePrimaryButtonState();
 
@@ -527,6 +541,150 @@ public class ClusterGUI extends JFrame {
         banner.add(enterKeyBtn, BorderLayout.EAST);
         banner.setVisible(!isConfigured());
         return banner;
+    }
+
+    private JPanel buildEmergencyPushBannerPanel() {
+        JPanel banner = new JPanel(new BorderLayout(12, 0));
+        banner.setBackground(new Color(48, 36, 18));
+        banner.setBorder(BorderFactory.createCompoundBorder(
+                new LineBorder(COLOR_AMBER, 1, true),
+                new EmptyBorder(8, 16, 8, 16)
+        ));
+        banner.setVisible(false);
+
+        emergencyPushBannerText = new JLabel();
+        emergencyPushBannerText.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        emergencyPushBannerText.setForeground(COLOR_TEXT_PRIMARY);
+
+        emergencyPushBtn = new ModernButton("PUSH & RELEASE", COLOR_AMBER, Color.WHITE, 12, 6);
+        emergencyPushBtn.addActionListener(e -> handleEmergencyPushAction());
+
+        banner.add(emergencyPushBannerText, BorderLayout.CENTER);
+        banner.add(emergencyPushBtn, BorderLayout.EAST);
+        return banner;
+    }
+
+    private void refreshBottomBannerLayout() {
+        if (dashboardBottomBanners == null) return;
+        dashboardBottomBanners.removeAll();
+        boolean hasVisibleBanner = false;
+        if (updateBanner != null && updateBanner.isVisible()) {
+            dashboardBottomBanners.add(updateBanner);
+            hasVisibleBanner = true;
+        }
+        if (emergencyPushBanner != null && emergencyPushBanner.isVisible()) {
+            if (hasVisibleBanner) dashboardBottomBanners.add(Box.createVerticalStrut(6));
+            dashboardBottomBanners.add(emergencyPushBanner);
+        }
+        dashboardBottomBanners.revalidate();
+        dashboardBottomBanners.repaint();
+    }
+
+    private void updateEmergencyPushBanner(boolean cloudReachable) {
+        emergencyPushAvailable = cloudReachable;
+        boolean show = cloudReachable && ServerLauncher.isEmergencyModeActive(rootDir);
+        emergencyPushBanner.setVisible(show);
+        if (show) {
+            boolean running = isServerRunning;
+            emergencyPushBannerText.setText(running
+                    ? "Backblaze B2 is reachable. Safely stop the server, push its final save, and release the emergency reservation."
+                    : "Backblaze B2 is reachable. Push the final save and release the emergency reservation.");
+            emergencyPushBtn.setText(running ? "STOP, PUSH & RELEASE" : "PUSH & RELEASE");
+            emergencyPushBtn.setEnabled(!isServerStopping && !emergencyPushInProgress.get());
+        }
+        refreshBottomBannerLayout();
+    }
+
+    private void initEmergencyReservationPolling() {
+        emergencyReachabilityTimer = new javax.swing.Timer(300_000, e -> pollEmergencyReservationReachability());
+        emergencyReachabilityTimer.setInitialDelay(10_000);
+        emergencyReachabilityTimer.start();
+        pollEmergencyReservationReachability();
+    }
+
+    private void pollEmergencyReservationReachability() {
+        Path workspace = rootDir;
+        if (!ServerLauncher.isEmergencyModeActive(workspace)) {
+            SwingUtilities.invokeLater(() -> updateEmergencyPushBanner(false));
+            return;
+        }
+        if (!isConfigured() || !isPollingEmergencyReservation.compareAndSet(false, true)) return;
+
+        workerPool.submit(() -> {
+            boolean reachable = false;
+            try {
+                Path configPath = workspace.resolve("config.json");
+                String json = Files.readString(configPath);
+                String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
+                String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
+                String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
+                String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
+                String rclone = ServerLauncher.findRclone(workspace);
+                String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
+                reachable = ServerLauncher.isEmergencyCloudReservationReachable(workspace, rclone, b2Target);
+            } catch (Exception ignored) {
+                // Transient probe failures keep the push action hidden; the button reports actionable errors.
+            } finally {
+                isPollingEmergencyReservation.set(false);
+            }
+            boolean result = reachable;
+            SwingUtilities.invokeLater(() -> {
+                if (workspace.equals(rootDir)) updateEmergencyPushBanner(result);
+            });
+        });
+    }
+
+    private void handleEmergencyPushAction() {
+        if (!emergencyPushAvailable || !ServerLauncher.isEmergencyModeActive(rootDir)) return;
+        if (!emergencyPushInProgress.compareAndSet(false, true)) return;
+        updateEmergencyPushBanner(emergencyPushAvailable);
+
+        if (isServerRunning) {
+            appendConsoleLog("[EMERGENCY PUSH] Safe shutdown requested. The final save will be pushed before the reservation is released.");
+            terminateServerSession();
+            return;
+        }
+
+        appendConsoleLog("[EMERGENCY PUSH] Starting final cloud push and emergency artifact cleanup...");
+        Path workspace = rootDir;
+        workerPool.submit(() -> {
+            boolean completed = false;
+            try {
+                String json = Files.readString(workspace.resolve("config.json"));
+                String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
+                String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
+                String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
+                String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
+                String rclone = ServerLauncher.findRclone(workspace);
+                String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
+                int staleMin = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 12);
+                String bwLimit = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
+                String host = ServerLauncher.extractJsonString(
+                        Files.readString(workspace.resolve(".emergency_host.json")), "host");
+                completed = ServerLauncher.retryEmergencyFinalPush(
+                        workspace, rclone, b2Target, host, staleMin, bwLimit, this::appendConsoleLog);
+            } catch (Exception e) {
+                appendConsoleLog("[EMERGENCY PUSH] Could not complete final push: " + e.getMessage());
+            }
+
+            boolean result = completed;
+            SwingUtilities.invokeLater(() -> {
+                emergencyPushInProgress.set(false);
+                if (workspace.equals(rootDir)) {
+                    if (result) {
+                        appendConsoleLog("[SUCCESS] Emergency hosting is fully synchronized. The cloud lock and local emergency marker are cleared.");
+                        invalidateCloudCache();
+                        refreshCloudLockStatus(true);
+                        updateEmergencyPushBanner(false);
+                        showPostPushExportPrompt(ServerLauncher.readLocalGeneration(workspace));
+                    } else {
+                        appendConsoleLog("[WARN] Emergency push is incomplete. Local world data and any unreleased reservation were retained.");
+                        updateEmergencyPushBanner(false);
+                        pollEmergencyReservationReachability();
+                    }
+                }
+            });
+        });
     }
 
     private ModernCard buildJava25BannerPanel() {
@@ -646,7 +804,10 @@ public class ClusterGUI extends JFrame {
 
         updateDownloadBtn = new ModernButton("Update & Restart", COLOR_BLUE, Color.WHITE, 12, 6);
         ModernButton dismissBtn = new ModernButton("Dismiss", COLOR_BG_CARD, COLOR_TEXT_MUTED, 12, 6);
-        dismissBtn.addActionListener(e -> banner.setVisible(false));
+        dismissBtn.addActionListener(e -> {
+            banner.setVisible(false);
+            refreshBottomBannerLayout();
+        });
 
         actions.add(updateDownloadBtn);
         actions.add(dismissBtn);
@@ -744,7 +905,7 @@ public class ClusterGUI extends JFrame {
         starterTitle.setFont(new Font("Segoe UI", Font.BOLD, 13));
         starterTitle.setForeground(COLOR_EMERALD);
 
-        JLabel starterDesc = new JLabel("<html>Export world, plugins, and runtime to 'cohost-files-YYYY-MM-DD.zip' to sync with co-hosts offline without spending Backblaze download quota.</html>");
+        JLabel starterDesc = new JLabel("<html>Export world, plugins, and runtime to 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with co-hosts offline without spending Backblaze download quota.</html>");
         starterDesc.setFont(new Font("Segoe UI", Font.PLAIN, 12));
         starterDesc.setForeground(COLOR_TEXT_MUTED);
 
@@ -1440,7 +1601,7 @@ public class ClusterGUI extends JFrame {
         starterIconTitle.setFont(new Font("Segoe UI", Font.BOLD, 17));
         starterIconTitle.setForeground(COLOR_AMBER);
 
-        JTextArea starterText = new JTextArea("Received a cohost-files-YYYY-MM-DD.zip from your cluster admin or co-host? Import it directly to set up world saves, plugins, and configs in seconds with zero Backblaze download bandwidth.");
+        JTextArea starterText = new JTextArea("Received a YYYY-MM-DD-cohost-files-gen-#.zip from your cluster admin or co-host? Import it directly to set up world saves, plugins, and configs in seconds with zero Backblaze download bandwidth.");
         starterText.setFont(new Font("Segoe UI", Font.PLAIN, 12));
         starterText.setForeground(COLOR_TEXT_MUTED);
         starterText.setLineWrap(true);
@@ -1949,6 +2110,13 @@ public class ClusterGUI extends JFrame {
                 // Active Host Priority Gate: If a host is already live and newcomer has no local world, prevent redundant downloads
                 if (ServerLauncher.isWorldEmpty(rootDir) && ServerLauncher.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
                     String lockHost = ServerLauncher.readLockHost(rootDir, rclone, b2Target);
+                    String emergencyHost = ServerLauncher.getLastEmergencyReservationHost();
+                    if (emergencyHost != null && !emergencyHost.isBlank()) {
+                        String reason = buildEmergencyReservationBlockedReason(emergencyHost);
+                        appendConsoleLog("[EMERGENCY LOCK] " + emergencyHost + " must push their local world before another host can start.");
+                        abortLaunch(reason);
+                        return;
+                    }
                     appendConsoleLog("[Active Host Priority Gate] Cluster is actively hosted by '" + lockHost + "'!");
                     String activeAddr = resolveDynamicServerAddress();
                     if (activeAddr == null || activeAddr.isEmpty()) {
@@ -1998,8 +2166,25 @@ public class ClusterGUI extends JFrame {
                 appendConsoleLog("[Step 2/5] Acquiring cluster cloud lock...");
                 boolean isEmergency = ServerLauncher.isEmergencyModeActive(rootDir);
                 if (isEmergency) {
-                    appendConsoleLog("[EMERGENCY MODE] Active: Bypassing cloud read lock check. No normal cluster lock heartbeat is written.");
+                    if (!ServerLauncher.verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
+                        abortLaunch("EMERGENCY CLOUD RESERVATION NOT VERIFIED\n\n" +
+                                "The persistent emergency reservation is missing or cannot be verified in Backblaze B2.\n" +
+                                ServerLauncher.getEmergencyQuotaResetInstructions(rootDir) + "\n\n" +
+                                "The reservation does not expire at quota reset. The hoster must push the local world and verify the release.\n" +
+                                "Hosting is blocked to prevent split-brain. Do not remove the local emergency marker unless an administrator has resolved the cloud lock.");
+                        return;
+                    }
+                    appendConsoleLog("[EMERGENCY MODE] Persistent cloud reservation verified. No heartbeat is required. "
+                            + ServerLauncher.getEmergencyQuotaResetInstructions(rootDir)
+                            + " Stop safely and push your local world to release the lock.");
                 } else if (!ServerLauncher.acquireCloudLock(rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
+                    String emergencyHost = ServerLauncher.getLastEmergencyReservationHost();
+                    if (emergencyHost != null && !emergencyHost.isBlank()) {
+                        String reason = buildEmergencyReservationBlockedReason(emergencyHost);
+                        appendConsoleLog("[EMERGENCY LOCK] " + emergencyHost + " must push their local world before another host can start.");
+                        abortLaunch(reason);
+                        return;
+                    }
                     // Check if failure was due to quota and local world exists: offer emergency mode!
                     if (lastCloudGenerationResult != null &&
                         lastCloudGenerationResult.status() == ServerLauncher.CloudGenerationResult.Status.QUOTA_EXCEEDED &&
@@ -2012,15 +2197,40 @@ public class ClusterGUI extends JFrame {
                                         "You have an existing local world save (Generation #" + ServerLauncher.readLocalGeneration(rootDir) + ").\n" +
                                         "Would you like to start in Emergency Local Mode?\n\n" +
                                         "• The server will run locally with Playit tunnel enabled for friends.\n" +
-                                        "• World saves will be pushed best-effort without inbound reads.\n" +
-                                        "• Emergency Mode will automatically expire at 00:00 UTC.",
+                                        "• A persistent cloud reservation will block other hosts; no heartbeat is required.\n" +
+                                        "• World progress remains local until a final push succeeds and releases the reservation.\n" +
+                                        "• " + ServerLauncher.getEmergencyQuotaResetInstructions(rootDir) + "\n" +
+                                        "• At/after that reset, stop safely and push your save; the lock does not clear automatically.\n" +
+                                        "• If the host is lost before pushing, an administrator must force-unlock the cluster.",
                                         "Activate Emergency Local Mode?", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
                             });
                         } catch (Exception ignored) {}
                         if (emChoice[0] == JOptionPane.YES_OPTION) {
-                            ServerLauncher.activateEmergencyMode(rootDir, localHost, ServerLauncher.readLocalGeneration(rootDir), "QUOTA_EXCEEDED");
+                            String emergencyLockId = ServerLauncher.acquireEmergencyCloudLock(
+                                    rootDir, rclone, b2Target, localHost, staleMin);
+                            if (emergencyLockId == null) {
+                                String existingReservationHost = ServerLauncher.getLastEmergencyReservationHost();
+                                if (existingReservationHost != null && !existingReservationHost.isBlank()) {
+                                    String reason = buildEmergencyReservationBlockedReason(existingReservationHost);
+                                    appendConsoleLog("[EMERGENCY LOCK] " + existingReservationHost + " has not pushed and released their reservation.");
+                                    abortLaunch(reason);
+                                    return;
+                                }
+                                abortLaunch("EMERGENCY RESERVATION FAILED\n\n" +
+                                        "The cloud lock could not be written and verified. Emergency hosting is blocked to prevent split-brain.");
+                                return;
+                            }
+                            if (!ServerLauncher.activateEmergencyMode(rootDir, localHost,
+                                    ServerLauncher.readLocalGeneration(rootDir), "QUOTA_EXCEEDED", emergencyLockId)) {
+                                abortLaunch("EMERGENCY MARKER FAILED\n\n" +
+                                        "The persistent cloud reservation was acquired, but its local owner marker could not be written.\n" +
+                                        "Hosting is blocked. Use Emergency Force Unlock only after confirming no server is running.");
+                                return;
+                            }
                             isEmergency = true;
-                            appendConsoleLog("[EMERGENCY MODE] Activated by user. Normal cluster lock heartbeat is disabled.");
+                            appendConsoleLog("[EMERGENCY MODE] Persistent cloud reservation verified; normal heartbeat is disabled. "
+                                    + ServerLauncher.getEmergencyQuotaResetInstructions(rootDir)
+                                    + " Stop safely and push your local world to release the lock.");
                         } else {
                             abortLaunch("CLOUD QUOTA EXCEEDED (LAUNCH BLOCKED)\n\n" +
                                     "Backblaze B2 daily download/transaction quota exceeded.\n" +
@@ -2040,6 +2250,22 @@ public class ClusterGUI extends JFrame {
                 ServerLauncher.cancelRemoteStop(rootDir, rclone, b2Target);
                 ServerLauncher.writeLockFile(lockPath, localHost);
                 updateMilestoneStep(1, isEmergency ? "2. Lock Acquired (Emergency)" : "2. Lock Acquired", COLOR_EMERALD, 40);
+
+                // Start heartbeat scheduler immediately to protect lease during inbound sync
+                if (b2Target != null && !b2Target.isEmpty() && !isEmergency) {
+                    if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
+                        heartbeatScheduler.shutdownNow();
+                    }
+                    heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                    final String finalB2 = b2Target;
+                    final String finalRclone = rclone;
+                    heartbeatScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            ServerLauncher.writeLockFile(lockPath, localHost);
+                            ServerLauncher.renewHostingLease(rootDir, finalRclone, finalB2, localHost);
+                        } catch (Exception ignored) {}
+                    }, 0, heartbeatSec, TimeUnit.SECONDS);
+                }
 
                 // Milestone 3: World Sync & Anti-Split-Brain Gate
                 updateMilestoneStep(2, "3. Verifying Cloud...", COLOR_AMBER, 55);
@@ -2078,7 +2304,7 @@ public class ClusterGUI extends JFrame {
                             abortLaunch(String.format("LARGE CLOUD DOWNLOAD BLOCKED (%.1f MB)\n\n" +
                                     "This download would consume over 60%% of the cluster's daily free bandwidth.\n" +
                                     "To prevent locking out the cluster, automatic cloud download is restricted.\n\n" +
-                                    "Workaround: Ask the active host for a 'cohost-files-YYYY-MM-DD.zip' to sync with zero cloud egress.", estMb));
+                                    "Workaround: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with zero cloud egress.", estMb));
                             return;
                         } else if (estMb >= 350.0) {
                             final double finalEst = estMb;
@@ -2159,17 +2385,22 @@ public class ClusterGUI extends JFrame {
                 }
 
                 // Heartbeat and Autosave Scheduler
-                heartbeatScheduler = Executors.newScheduledThreadPool(2);
                 final String finalB2 = b2Target;
                 final String finalRclone = rclone;
                 final String finalBw = bwLimit;
+                final boolean finalEmergency = isEmergency;
 
-                heartbeatScheduler.scheduleAtFixedRate(() -> {
-                    try {
-                        ServerLauncher.writeLockFile(lockPath, localHost);
-                        ServerLauncher.renewHostingLease(rootDir, finalRclone, finalB2, localHost);
-                    } catch (Exception ignored) {}
-                }, 0, heartbeatSec, TimeUnit.SECONDS);
+                if (heartbeatScheduler == null || heartbeatScheduler.isShutdown()) {
+                    heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                    heartbeatScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            ServerLauncher.writeLockFile(lockPath, localHost);
+                            if (!finalEmergency && finalB2 != null && !finalB2.isEmpty()) {
+                                ServerLauncher.renewHostingLease(rootDir, finalRclone, finalB2, localHost);
+                            }
+                        } catch (Exception ignored) {}
+                    }, 0, heartbeatSec, TimeUnit.SECONDS);
+                }
 
                 if (finalB2 != null && !finalB2.isEmpty()) {
                     heartbeatScheduler.scheduleAtFixedRate(() -> {
@@ -2198,8 +2429,6 @@ public class ClusterGUI extends JFrame {
                 String java25Bin = ServerLauncher.resolveJava25Binary();
                 if (java25Bin == null) {
                     appendConsoleLog("[ERROR] PaperMC 26.3 requires Java 25 LTS or above! Current runtime is Java " + Runtime.version().feature() + ".");
-                    ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target);
-                    Files.deleteIfExists(lockPath);
                     SwingUtilities.invokeLater(this::showJava25SetupDialog);
                     abortLaunch("JAVA 25 RUNTIME REQUIRED (LAUNCH BLOCKED)\n\n" +
                             "PaperMC 26.3 requires Java 25 LTS or higher to host.\n" +
@@ -2276,6 +2505,7 @@ public class ClusterGUI extends JFrame {
         isServerStopping = true;
         primaryActionBtn.setText("SHUTTING DOWN...");
         primaryActionBtn.setEnabled(false);
+        updateEmergencyPushBanner(emergencyPushAvailable);
         showServerStoppingRadarStatus();
         appendConsoleLog("[GUI] Initiating graceful server shutdown and world save...");
 
@@ -2293,6 +2523,8 @@ public class ClusterGUI extends JFrame {
         isServerStopping = true;
         showServerStoppingRadarStatus();
         appendConsoleLog("[Step 5/5] Backing up final world state and releasing cloud lock...");
+        boolean emergencySession = ServerLauncher.isEmergencyModeActive(rootDir);
+        appendConsoleLog("[B2 Sync] Pushing and verifying the final world snapshot...");
         if (heartbeatScheduler != null) heartbeatScheduler.shutdownNow();
 
         if (activePlayitProcess != null && activePlayitProcess.isAlive()) {
@@ -2302,35 +2534,73 @@ public class ClusterGUI extends JFrame {
             } catch (Exception ignored) {}
         }
 
-        ServerLauncher.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, bwLimit,
+        ServerLauncher.CleanupResult cleanupResult = ServerLauncher.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, bwLimit,
                 null, null, true);
 
         isServerRunning = false;
         isServerStopping = false;
         SwingUtilities.invokeLater(() -> {
+            emergencyPushInProgress.set(false);
             if (clusterSelector != null) clusterSelector.setEnabled(true);
             updatePrimaryButtonState();
             resetMilestones();
             invalidateCloudCache();
             refreshCloudLockStatus(true);
             refreshLiveRadarAsync();
-            appendConsoleLog("[SUCCESS] Server stopped cleanly. Progress preserved in cloud.");
+            if (cleanupResult == ServerLauncher.CleanupResult.CLOUD_SYNCED) {
+                appendConsoleLog("[SUCCESS] Server stopped cleanly. Progress preserved in cloud.");
+                if (emergencySession) {
+                    appendConsoleLog("[SUCCESS] Emergency reservation released and local emergency marker cleared.");
+                    updateEmergencyPushBanner(false);
+                }
 
-            int newGen = ServerLauncher.readLocalGeneration(rootDir);
-            int prompt = JOptionPane.showConfirmDialog(this,
-                    "Session successfully saved and pushed to Generation #" + newGen + "!\n\n" +
-                    "Would you like to export an updated 'cohost-files-" + java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE) + ".zip'\n" +
-                    "to share with co-hosts so they can update offline with 0 MB cloud download bandwidth?",
-                    "Export Updated Co-Host Sync Pack?", JOptionPane.YES_NO_OPTION, JOptionPane.INFORMATION_MESSAGE);
-            if (prompt == JOptionPane.YES_OPTION) {
-                exportStarterPackAction();
+                int newGen = ServerLauncher.readLocalGeneration(rootDir);
+                showPostPushExportPrompt(newGen);
+            } else if (cleanupResult == ServerLauncher.CleanupResult.LOCAL_ONLY) {
+                appendConsoleLog("[SUCCESS] Server stopped cleanly. Progress remains on this device; no cloud sync was configured.");
+            } else if (cleanupResult == ServerLauncher.CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH) {
+                appendConsoleLog("[WARN] Server stopped and cloud lock released, but world progress was not pushed.");
+            } else {
+                appendConsoleLog("[WARN] Server stopped, but cloud synchronization or lock release failed or was skipped.");
+                if (emergencySession) pollEmergencyReservationReachability();
             }
         });
+    }
+
+    private void showPostPushExportPrompt(int newGen) {
+        String defaultZipName = String.format("%s-cohost-files-gen-%d.zip",
+                java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE), newGen);
+        int prompt = JOptionPane.showConfirmDialog(this,
+                "Session successfully saved and pushed to Generation #" + newGen + "!\n\n" +
+                "Would you like to export an updated '" + defaultZipName + "'\n" +
+                "to share with co-hosts so they can update offline with 0 MB cloud download bandwidth?",
+                "Export Updated Co-Host Sync Pack?", JOptionPane.YES_NO_OPTION, JOptionPane.INFORMATION_MESSAGE);
+        if (prompt == JOptionPane.YES_OPTION) {
+            exportStarterPackAction();
+        }
+    }
+
+    private String buildEmergencyReservationBlockedReason(String emergencyHost) {
+        return "EMERGENCY HOST HAS NOT PUSHED YET\n\n" +
+                emergencyHost + " still holds the persistent emergency reservation, so this launch is blocked.\n\n" +
+                ServerLauncher.getEmergencyQuotaResetInstructions(rootDir) + "\n\n" +
+                "The reset time only restores the opportunity to sync; it does not unlock the cluster. " +
+                emergencyHost + " must stop safely, push the local world, and verify the release before anyone else can host.\n\n" +
+                "If that host is unavailable, an administrator must use Emergency Force Unlock.";
     }
 
     private void abortLaunch(String reason) {
         isServerRunning = false;
         isServerStopping = false;
+        if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
+            heartbeatScheduler.shutdownNow();
+        }
+        if (activePlayitProcess != null && activePlayitProcess.isAlive()) {
+            try {
+                activePlayitProcess.destroyForcibly();
+                activePlayitProcess.waitFor(5, TimeUnit.SECONDS);
+            } catch (Exception ignored) {}
+        }
         if (activeMcProcess != null && activeMcProcess.isAlive()) {
             try {
                 if (activeMcStdin != null) {
@@ -2419,10 +2689,12 @@ public class ClusterGUI extends JFrame {
     }
 
     private void appendConsoleLog(String text) {
-        SwingUtilities.invokeLater(() -> {
+        Runnable append = () -> {
             liveConsoleArea.append(text + "\n");
             liveConsoleArea.setCaretPosition(liveConsoleArea.getDocument().getLength());
-        });
+        };
+        if (SwingUtilities.isEventDispatchThread()) append.run();
+        else SwingUtilities.invokeLater(append);
     }
 
     // =========================================================================
@@ -2477,6 +2749,7 @@ public class ClusterGUI extends JFrame {
         invalidateCloudCache();
         refreshLiveRadarAsync();
         refreshCloudLockStatus(true);
+        pollEmergencyReservationReachability();
     }
 
     private void invalidateCloudCache() {
@@ -2556,6 +2829,7 @@ public class ClusterGUI extends JFrame {
                     if (minCloudVer != null && ServerLauncher.compareVersions(ServerLauncher.APP_VERSION, minCloudVer) < 0) {
                         updateBannerText.setText("Notice: Cloud World Requires Orchestrator v" + minCloudVer + " (Local is v" + ServerLauncher.APP_VERSION + "). Please update!");
                         updateBanner.setVisible(true);
+                        refreshBottomBannerLayout();
                     }
                     if (isServerRunning) {
                         if (ServerLauncher.isEmergencyModeActive(rootDir)) {
@@ -2568,7 +2842,8 @@ public class ClusterGUI extends JFrame {
                     } else if (ServerLauncher.isEmergencyModeActive(rootDir)) {
                         statusBadge.setText("● Emergency Local Mode");
                         statusBadge.setForeground(COLOR_AMBER);
-                        statusBadge.setToolTipText("Active until 00:00 UTC (Bypasses cloud reads on launch)");
+                        statusBadge.setToolTipText(ServerLauncher.getEmergencyQuotaResetInstructions(rootDir)
+                                + " The reservation remains until the hoster pushes their save.");
                     } else if (genCheck.status() != ServerLauncher.CloudGenerationResult.Status.OK && genCheck.status() != ServerLauncher.CloudGenerationResult.Status.FRESH_BUCKET) {
                         statusBadge.setText("● Cloud Error (" + genCheck.status() + ")");
                         statusBadge.setForeground(COLOR_ROSE);
@@ -2761,6 +3036,7 @@ public class ClusterGUI extends JFrame {
             try {
                 Files.deleteIfExists(rootDir.resolve(".server_active.lock"));
                 Path cfg = rootDir.resolve("config.json");
+                boolean unlocked = false;
                 if (Files.exists(cfg)) {
                     String json = Files.readString(cfg);
                     String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
@@ -2769,10 +3045,22 @@ public class ClusterGUI extends JFrame {
                     String rclone = ServerLauncher.findRclone(rootDir);
                     String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                     String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
-                    ServerLauncher.forceReleaseCloudLock(rootDir, rclone, b2Target);
-                    ServerLauncher.cancelRemoteStop(rootDir, rclone, b2Target);
+                    unlocked = ServerLauncher.forceReleaseCloudLock(rootDir, rclone, b2Target);
+                    if (unlocked) {
+                        if (ServerLauncher.isEmergencyModeActive(rootDir)) {
+                            ServerLauncher.preserveLocalWorldAsRecovery(rootDir);
+                            ServerLauncher.markLocalWorldDivergent(
+                                    rootDir, "Emergency reservation manually force-unlocked before final push", "");
+                        }
+                        ServerLauncher.clearEmergencyMode(rootDir);
+                        ServerLauncher.cancelRemoteStop(rootDir, rclone, b2Target);
+                    }
                 }
-                appendConsoleLog("[UNLOCK] Cluster lock released successfully.");
+                if (unlocked) {
+                    appendConsoleLog("[UNLOCK] Cluster lock released successfully. Any local emergency save remains on this device.");
+                } else {
+                    appendConsoleLog("[ERROR] Cloud lock could not be verified as released; emergency marker was retained.");
+                }
                 invalidateCloudCache();
             refreshCloudLockStatus(true);
             } catch (Exception ex) {
@@ -2911,6 +3199,7 @@ public class ClusterGUI extends JFrame {
                         SwingUtilities.invokeLater(() -> {
                             updateBannerText.setText("New Release Available: v" + info.latestVersion() + "! Click to update.");
                             updateBanner.setVisible(true);
+                            refreshBottomBannerLayout();
 
                             updateDownloadBtn.addActionListener(e -> {
                                 updateDownloadBtn.setEnabled(false);
@@ -3255,7 +3544,9 @@ public class ClusterGUI extends JFrame {
     private void exportStarterPackAction() {
         JFileChooser fc = new JFileChooser();
         fc.setDialogTitle("Export Co-Host Sync Pack");
-        String defaultZipName = "cohost-files-" + java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE) + ".zip";
+        int gen = ServerLauncher.readLocalGeneration(rootDir);
+        String defaultZipName = String.format("%s-cohost-files-gen-%d.zip",
+                java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE), gen);
         fc.setSelectedFile(new File(rootDir.toFile(), defaultZipName));
         fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("Zip Archives (*.zip)", "zip"));
 

@@ -41,6 +41,8 @@ call :run_test TestJsonParsing "JSON Parsing and Boolean Extraction"
 call :run_test TestDirectVersionComparator "Direct SemVer Hierarchy Invariants"
 call :run_test TestDirectWorldEmpty "Direct World Population and Chunk Boundary Sniffer"
 call :run_test TestDirectWorldSafety "Dual Persistence and level.dat Conflict Guard"
+call :run_test TestZipDestinationSafety "ZIP Destination Containment and Symlink Guard"
+call :run_test TestCleanupReporting "Local-Only and Cloud Cleanup Reporting"
 
 echo.
 echo [DOMAIN 2] Backblaze B2, Concurrency and Quota Protection Tests (tests/backblaze/)
@@ -49,7 +51,7 @@ call :run_test TestCredentialIsolation "Credential Isolation and B2 Remote Targe
 call :run_test TestRcloneFlagIntegrity "Rclone Command Construction and Flag Integrity"
 call :run_test TestLockTombstoneCompatibility "Lock Tombstone Dual-Architecture Compatibility"
 call :run_test TestStopSignalThrottling "Sixty-Second Stop-Signal Throttling"
-call :run_test TestEmergencyModeLifecycle "Emergency Local Mode State and Expiration"
+call :run_test TestEmergencyModeLifecycle "Persistent Emergency Mode Reservation"
 call :run_test TestFailClosedLockRetention "Fail-Closed Lock Retention and Teardown"
 call :run_test TestDirectQuotaProtection "Direct Quota Protection and Egress Guard"
 call :run_test TestDirectLockProtocol "Direct Lock Protocol and Distributed Quiescence"
@@ -64,13 +66,13 @@ echo.
 echo ================================================================================
 echo                            TEST SCOREBOARD
 echo ================================================================================
-echo Total Test Suites Executed : 17
+echo Total Test Suites Executed : 19
 echo Passed                     : !PASSED_COUNT!
 echo Failed                     : !FAILED_COUNT!
 echo.
 
 if !FAILED_COUNT! equ 0 (
-    echo [STATUS] ALL 17 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
+    echo [STATUS] ALL 19 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
     echo ================================================================================
     if "%DO_PAUSE%"=="1" pause
     exit /b 0

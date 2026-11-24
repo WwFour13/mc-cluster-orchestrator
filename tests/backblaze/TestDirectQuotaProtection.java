@@ -44,7 +44,7 @@ public class TestDirectQuotaProtection {
             // Assertion 2: Emergency Mode Zero-Quota Bypass
             MockRcloneHarness.reset();
             ServerLauncher.lastStopSignalCheckMs.set(0L); // Reset timer
-            ServerLauncher.activateEmergencyMode(tempDir, "TestHost", 26, "QUOTA_EXCEEDED");
+            ServerLauncher.activateEmergencyMode(tempDir, "TestHost", 26, "QUOTA_EXCEEDED", "emergency-lock-id");
 
             // Execute check under active Emergency Mode
             ServerLauncher.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);

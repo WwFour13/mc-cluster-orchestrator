@@ -3,14 +3,13 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.time.Instant;
 import java.util.Comparator;
 
 public class TestEmergencyModeLifecycle {
 
     public static void main(String[] args) throws IOException {
         System.out.println("================================================================================");
-        System.out.println("  [UNIT TEST 6/7] Emergency Local Mode State, Persistence & Expiry              ");
+        System.out.println("  [UNIT TEST] Emergency Local Mode Persistent Reservation                       ");
         System.out.println("================================================================================");
 
         int failures = 0;
@@ -28,7 +27,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 2: Activate Emergency Mode and verify disk state
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED");
+            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-1");
             Path flagFile = tempDir.resolve(".emergency_host.json");
 
             if (Files.exists(flagFile)) {
@@ -41,20 +40,26 @@ public class TestEmergencyModeLifecycle {
             String content = Files.readString(flagFile);
             String host = ServerLauncher.extractJsonString(content, "host");
             int gen = ServerLauncher.extractJsonInt(content, "local_generation", -1);
-            String expStr = ServerLauncher.extractJsonString(content, "expires_at");
+            String lockId = ServerLauncher.extractJsonString(content, "lock_id");
 
-            if ("TesterHost".equals(host) && gen == 26 && expStr != null && !expStr.isEmpty()) {
-                System.out.println("  ✓ PASS: Flag payload records host ('TesterHost'), generation (#26), and expiry");
+            if ("TesterHost".equals(host) && gen == 26 && "emergency-lock-1".equals(lockId)) {
+                System.out.println("  ✓ PASS: Flag payload records host, generation, and persistent cloud lock ID");
             } else {
                 System.err.println("  ✗ FAIL: Flag payload contains invalid properties: " + content);
                 failures++;
             }
 
-            Instant exp = Instant.parse(expStr);
-            if (exp.isAfter(Instant.now())) {
-                System.out.printf("  ✓ PASS: Expiry timestamp correctly set in the future (%s)%n", expStr);
+            if (!ServerLauncher.extractJsonString(content, "expires_at").isEmpty()) {
+                System.err.println("  ✗ FAIL: Persistent emergency marker must not expire automatically");
+                failures++;
             } else {
-                System.err.println("  ✗ FAIL: Expiry timestamp is in the past: " + expStr);
+                System.out.println("  ✓ PASS: Emergency marker has no automatic expiry");
+            }
+            String resetInstructions = ServerLauncher.getEmergencyQuotaResetInstructions(tempDir);
+            if (resetInstructions.contains("00:00 GMT") && resetInstructions.contains("your local time:")) {
+                System.out.println("  ✓ PASS: Emergency instructions show GMT quota reset and its local-time conversion");
+            } else {
+                System.err.println("  ✗ FAIL: Emergency instructions omitted GMT/local reset time: " + resetInstructions);
                 failures++;
             }
 
@@ -66,36 +71,29 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            // Assertion 4: Automatic purge and deactivation when flag is expired
+            // Assertion 4: Legacy expiry metadata must not release a persistent reservation
             ServerLauncher.clearEmergencyMode(tempDir);
-            String expiredJson = "{\"host\":\"OldHost\",\"local_generation\":25,\"expires_at\":\"2020-01-01T00:00:00Z\"}";
+            String expiredJson = "{\"host\":\"OldHost\",\"local_generation\":25,\"lock_id\":\"old-lock\",\"expires_at\":\"2020-01-01T00:00:00Z\"}";
             Files.writeString(flagFile, expiredJson);
 
             boolean expiredActive = ServerLauncher.isEmergencyModeActive(tempDir);
-            if (!expiredActive) {
-                System.out.println("  ✓ PASS: Expired emergency flag evaluated as INACTIVE");
+            if (expiredActive) {
+                System.out.println("  ✓ PASS: Expired legacy marker remains active until explicitly released");
             } else {
-                System.err.println("  ✗ FAIL: Expired flag was falsely evaluated as active");
-                failures++;
-            }
-
-            if (!Files.exists(flagFile)) {
-                System.out.println("  ✓ PASS: Expired .emergency_host.json automatically deleted from disk");
-            } else {
-                System.err.println("  ✗ FAIL: Expired flag was not purged from disk!");
+                System.err.println("  ✗ FAIL: Emergency reservation was automatically expired");
                 failures++;
             }
 
             Files.writeString(flagFile, "{\"host\":\"OldHost\",\"local_generation\":25}");
-            if (!ServerLauncher.isEmergencyModeActive(tempDir)) {
-                System.out.println("  ✓ PASS: Incomplete emergency marker did not enable emergency mode");
+            if (ServerLauncher.isEmergencyModeActive(tempDir)) {
+                System.out.println("  ✓ PASS: Legacy marker remains fail-closed pending reservation verification");
             } else {
-                System.err.println("  ✗ FAIL: Incomplete emergency marker enabled emergency mode");
+                System.err.println("  ✗ FAIL: Legacy emergency marker was silently discarded");
                 failures++;
             }
 
             // Assertion 5: Manual clearing
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED");
+            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-2");
             ServerLauncher.clearEmergencyMode(tempDir);
             if (!Files.exists(flagFile) && !ServerLauncher.isEmergencyModeActive(tempDir)) {
                 System.out.println("  ✓ PASS: clearEmergencyMode() cleanly deletes the workspace marker");
@@ -105,7 +103,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // String fields containing quotes, slashes, and control characters must remain valid JSON.
-            ServerLauncher.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"");
+            ServerLauncher.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"", "emergency-lock-3");
             MiniJson.JsonObject escapedFlag = MiniJson.parseObjectStrict(Files.readString(flagFile));
             if ("Tester\"Host".equals(escapedFlag.getString("host"))
                     && "quota\\limit\n\"reason\"".equals(escapedFlag.getString("reason"))) {
@@ -115,7 +113,7 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            ServerLauncher.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED");
+            ServerLauncher.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED", "emergency-lock-4");
             MiniJson.JsonObject fallbackHostMarker = MiniJson.parseObjectStrict(Files.readString(flagFile));
             String expectedHost = ServerLauncher.getHostName();
             if (expectedHost == null || expectedHost.trim().isEmpty()) expectedHost = "UnknownHost";
@@ -128,7 +126,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 6: Emergency mode refuses normal cluster lock heartbeats
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED");
+            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-5");
             ServerLauncher.CommandResult heartbeat = ServerLauncher.writeCloudHeartbeat(
                     tempDir, "unused-rclone", "unused:bucket/server", "TesterHost");
             if (heartbeat != null && heartbeat.toString().contains("Emergency mode heartbeat write rejected")) {
@@ -149,7 +147,7 @@ public class TestEmergencyModeLifecycle {
 
         System.out.println("--------------------------------------------------------------------------------");
         if (failures == 0) {
-            System.out.println("[RESULT] ALL 9 EMERGENCY MODE ASSERTIONS PASSED.\n");
+            System.out.println("[RESULT] ALL EMERGENCY MODE ASSERTIONS PASSED.\n");
             System.exit(0);
         } else {
             System.err.printf("[RESULT] %d ASSERTIONS FAILED.\n\n", failures);

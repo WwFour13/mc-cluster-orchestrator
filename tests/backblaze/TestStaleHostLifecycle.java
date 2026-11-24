@@ -79,6 +79,22 @@ public class TestStaleHostLifecycle {
                 System.err.println("  ✗ FAIL: String-valued 'released' field was accepted!");
                 failures++;
             }
+
+            // Missing mandatory lock_id must fail closed and transition session to LOST
+            MockRcloneHarness.reset();
+            ServerLauncher.HostingSession missingLockSession = new ServerLauncher.HostingSession("lock-session-missing", "HostAlpha", 12, 300);
+            ServerLauncher.setCurrentSession(missingLockSession);
+            MockRcloneHarness.setLockJson("{\"host\":\"HostAlpha\",\"released\":false,\"timestamp\":\"" + nowIso + "\"}");
+            boolean missingLockRenewal = ServerLauncher.renewHostingLease(tempServerDir, mockRclone, b2Target, "HostAlpha");
+            if (!missingLockRenewal && missingLockSession.getState() == ServerLauncher.SessionState.LOST) {
+                System.out.println("  ✓ PASS: Heartbeat read-back missing mandatory 'lock_id' failed closed and transitioned session to LOST");
+            } else {
+                System.err.println("  ✗ FAIL: Missing 'lock_id' in heartbeat was accepted or failed to lose session!");
+                failures++;
+            }
+
+            // Reset divergent marker and restore session for subsequent test cases
+            Files.deleteIfExists(tempServerDir.resolve(".lost_host_recovery.json"));
             ServerLauncher.setCurrentSession(session);
 
             // Case 3: Foreign Lock ID causes IMMEDIATE transition to LOST and triggers fail-stop
