@@ -1,218 +1,305 @@
-# Minecraft Cluster Orchestrator (v2.1)
+# Minecraft Cluster Orchestrator (v2.1.13)
 
-[![Release](https://img.shields.io/badge/Release-v2.1.5-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
-[![Status](https://img.shields.io/badge/Status-Active_Beta-orange.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
-[![Java](https://img.shields.io/badge/Java-25%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange.svg)]()
-[![Cloud Sync](https://img.shields.io/badge/Cloud%20Sync-Backblaze%20B2%20OCC-purple.svg)]()
-[![Tunneling](https://img.shields.io/badge/Tunneling-Playit.gg%20Anycast-red.svg)]()
-[![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)]()
+[![Version](https://img.shields.io/badge/Version-v2.1.13-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
+[![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps-blue.svg)](pom.xml)
+[![Runtime](https://img.shields.io/badge/Server%20Runtime-Java%2025%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
+[![Tests](https://img.shields.io/badge/Test%20Suites-20%2F20%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
+[![Storage](https://img.shields.io/badge/Backend-Backblaze%20B2%20Free%20Tier-purple.svg)]()
+[![Tunnel](https://img.shields.io/badge/Network-Playit.gg%20Anycast%20L4-red.svg)]()
+[![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 
-> [!IMPORTANT]
-> ### 🚧 Active Beta Notice
-> The Minecraft Cluster Orchestrator is currently in **Active Beta**. Cloud synchronization protocols, rate-limiting guards, and co-host handoff routines are undergoing rapid field testing and optimization. Incremental patches are released regularly as edge cases are resolved.
+A **decentralized, fail-closed peer orchestration engine** for co-hosting stateful Minecraft Paper servers across friends' Windows, macOS, and Linux machines — engineered to run at **$0/month with zero credit card requirements**, **zero router port-forwarding or player VPNs**, and **fail-closed lease guards that narrow split-brain races** over commodity object storage (`Backblaze B2`, with residual no-CAS race boundaries documented below) and Anycast L4 tunneling (`Playit.gg`).
 
-A distributed, fail-safe Minecraft server orchestrator. Coordinates 24/7 multiplayer hosting across multiple friends' PCs with **zero server rental costs**, **zero player VPNs** (no Hamachi, Radmin, or port forwarding required), and optimistic concurrency cloud synchronization using a free Backblaze B2 bucket.
-
-> **Looking for the Setup Guide?**  
-> Check out [**INSTRUCTIONS.md**](INSTRUCTIONS.md) for quick-start guides, co-host onboarding steps, invite key usage, and administrative runbooks.
+> **Setup & Operator Runbooks**: Looking to onboard a new cluster or co-host? See [**INSTRUCTIONS.md**](INSTRUCTIONS.md).
+>
+> **License & Binary Distribution Transparency**: The source code in this Git repository is released under the [MIT License](LICENSE) with **zero third-party binaries committed to Git**. Pre-built GitHub Release ZIPs include [LICENSE](LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and unmodified helper executables (`rclone` / `rclone.exe` and `playit` / `playit.exe`) in `bin/` for zero-setup convenience; **PaperMC (`core.dat`) is intentionally excluded from GitHub Releases** and is instead fetched dynamically per cluster Minecraft version with SHA-256 verification.
 
 ---
 
-## The Vision & Core Capabilities
+## Core Mission & Architectural Philosophy
 
-Traditional community Minecraft servers face an unfortunate trade-off: pay recurring monthly fees for dedicated cloud hosting, or leave one friend's noisy gaming PC powered on 24/7.
+Community multiplayer servers traditionally force a compromise: pay monthly VPS hosting fees, or leave one member's desktop running continuously. **Minecraft Cluster Orchestrator** removes both bottlenecks by turning trusted friends' PCs into a single-writer, fault-tolerant hosting cluster anchored on Backblaze B2's free tier (10 GB storage, 1 GB/day egress, 2,500 daily Class B/C transactions) and Playit.gg's free Anycast tunnel.
 
-**Minecraft Cluster Orchestrator** eliminates both limitations by turning a group of friends' PCs into a decentralized hosting cluster:
+Designing reliable distributed state synchronization on Backblaze B2 presents hard systems constraints:
+* **No Storage-Layer Compare-and-Swap (CAS)**: Backblaze B2's S3-compatible API does not support conditional writes (`If-Match` / `If-None-Match` headers) on `PutObject`.
+* **Asymmetric Network & Quota Limits**: Free plans enforce a strict 1 GB/day download cap and 2,500 Class B/C request caps (resetting at 00:00 GMT). Naive polling (`404` `GET`s or unfiltered syncs) can lock a cluster out for 24 hours.
+* **Non-Technical Operator Base**: Friends connecting as players or co-hosts must never manually edit JSON locks, manage SSH/VPN tunnels, or risk silently corrupting world chunks after a crash.
+
+To solve these constraints without external cloud databases or third-party Java libraries, the orchestrator adheres to five core design principles:
+1. **Fail-Closed by Default**: Any indeterminate state (network timeout, blank payload, malformed JSON, missing schema key, expired lease) aborts acquisition or triggers fail-stop rather than guessing.
+2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`HostingSession`) and irreversible `ACTIVE -> LOST` transitions.
+3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads.
+4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
+5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core SHA-256 sync, and leak checks execute deterministically in memory across **20 automated test suites** with zero external network calls.
+
+---
+
+## System Topology & Control Plane
 
 ```mermaid
-flowchart LR
-    subgraph Storage["Backblaze B2 Cloud (Free Tier)"]
-        Lock["cluster.lock (Lease)"]
-        Gen["cloud_generation.json (OCC)"]
-        Dist["/dist (Plugins, Core, Configs)"]
-        World["/world (Delta Region Chunks)"]
+flowchart TB
+    subgraph Node["Peer Host Node (Windows / macOS / Linux)"]
+        UI["ClusterGUI (Swing HUD)<br/>Live Radar, Cloud Cache, Control Deck"]
+        Engine["ServerLauncher.jar<br/>State Machine, Lease Loop, SLP Telemetry, MiniJson"]
+        Guard["ClusterGuard.jar (Paper Plugin)<br/>Safe-Launch Gate & Restart Interception"]
+        MC["PaperMC Engine (Java 25 LTS)<br/>server.properties + /world chunks"]
+        Sidecar["Playit.gg Sidecar Daemon<br/>L4 Anycast Tunnel + Noise Filter"]
+
+        UI <--> Engine
+        Engine -->|Spawns & Stdin/Stdout| MC
+        MC <--> Guard
+        Engine -->|Lifecycle & Logs| Sidecar
     end
 
-    subgraph Cluster["Decentralized Host Fleet"]
-        HostA["Host A (Alice's PC)"]
-        HostB["Host B (Bob's Laptop)"]
-        HostC["Host C (Charlie's Desktop)"]
+    subgraph Cloud["Backblaze B2 Object Store (Zero-CC Tier)"]
+        Lock["cluster.lock<br/>Fenced Lease / Tombstone / Emergency Lock"]
+        Manifest["manifest.json<br/>Authoritative Generation & Min Version"]
+        World["/world<br/>Differential Region Chunks (.mca)"]
+        Dist["/dist<br/>Plugins, Server Configs & Custom Core Fallback"]
+        Signal["remote_stop.signal<br/>Coordinated Shutdown Broadcast"]
     end
 
-    subgraph Players["Anycast Tunnel Routing"]
-        Tunnel["playit.gg Anycast Tunnel"]
-        Gamers["Online Players (Zero VPN Setup)"]
+    subgraph Network["Network & Players"]
+        Tunnel["Playit.gg Anycast Edge"]
+        Players["Minecraft Clients (Zero VPN)"]
+        Players <--> Tunnel <--> Sidecar <--> MC
+        Engine -. "Direct TCP SLP Ping (12s Telemetry / Pre-Boot Gate)" .-> Tunnel
     end
 
-    HostA <--> Storage
-    HostB <--> Storage
-    HostC <--> Storage
-    HostA -. Active Host .-> Tunnel
-    Gamers --> Tunnel
+    Engine <-->|"rclone CLI + RCLONE_ENV Secrets"| Cloud
 ```
 
-* **Zero Recurring Cost**: Operates entirely within the free tier of Backblaze B2 (10 GB free storage, 1 GB daily free egress) and Playit.gg Anycast tunneling.
-* **Decentralized Handoff**: Any authorized friend can start the server when they want to play. When they shut down, their latest save generation is atomically committed to the cloud for the next host.
-* **Zero-Config Onboarding**: New co-hosts paste an `mc-cluster://...` invite key or import an offline `cohost-starterpack.zip` to onboard in under 30 seconds.
-* **Player Transparency**: Players connect to a permanent domain (e.g. `smp.playit.gg` or DuckDNS domain). The tunnel dynamically points to whichever friend is actively hosting.
+### Core Components (Zero Third-Party Runtime JARs)
+
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **Orchestrator Engine & CLI** | [ServerLauncher.java](src/ServerLauncher.java) | Distributed consensus, monotonic session leases, rclone sync orchestration, TCP SLP telemetry ping engine, dynamic MOTD management, zip packager, and headless CLI. |
+| **Desktop Control Plane** | [ClusterGUI.java](src/ClusterGUI.java) | Multi-cluster dark-mode Swing HUD, 5-milestone launch pipeline, 12s live player/latency radar, 60s cached cloud radar, emergency recovery banner, and interactive console. |
+| **RFC 8259 JSON Engine** | [MiniJson.java](src/MiniJson.java) | Zero-dependency strict/lenient JSON parser enforcing exact type contracts (`getStrictInt()`, `getStrictLong()`, `getStrictBoolean()`). |
+| **Paper Fail-Safe Plugin** | [ClusterGuard.java](cluster-guard/src/main/java/com/cluster/guard/ClusterGuard.java) | Enforces `-Dcluster.safe_launch=true` on server boot (`onLoad` -> `Bukkit.shutdown()`) and cancels uncoordinated `/restart`, `/reset`, `/reload`, `/rl` commands. |
+| **Cluster Invite Codec** | [ClusterToken.java](src/ClusterToken.java) | Encodes/decodes URL-safe Base64 `mc-cluster://...` onboarding tokens containing bucket access keys, bandwidth limits, and tunnel config. |
+| **Workspace Registry** | [ClusterRegistry.java](src/ClusterRegistry.java) | Persists multi-cluster host profiles in `~/.minecraft-cluster/clusters.json`. |
+| **Updater & Core Fetcher** | [GitHubUpdateChecker.java](src/GitHubUpdateChecker.java), [PaperDownloader.java](src/PaperDownloader.java) | Polls GitHub Releases SemVer tags, enumerates all PaperMC versions via Fill v3 API (`https://fill.papermc.io/v3`), verifies SHA-256 checksums, and pins `bin/core.dat` state in `bin/.core_state.json`. |
 
 ---
 
-## What's New in v2.1
+## Distributed Consensus & Fault-Tolerance Architecture
 
-* **Autonomous Cloud Storage Hygiene (`rclone cleanup`)**:
-  Minecraft chunk autosaves constantly rewrite region files (`.mca`), which historically accumulated thousands of hidden revisions on Backblaze B2. The orchestrator now performs autonomous garbage collection sweeps on server shutdown, pruning dead revisions while keeping the active live save 100% safe.
-* **Native Emoji Dual-Font Rendering Engine**:
-  Custom `ModernButton` typography pipeline resolves icons via Windows `Segoe UI Emoji` and labels via `Segoe UI Bold` with visual-bounds centering, eliminating missing-glyph boxes (`[▯]`).
-* **Vivid 4-Color Operational Suite**:
-  * ⛔ **`REQUEST REMOTE STOP`**: Crimson Red (`#ef4444`)
-  * 🔓 **`EMERGENCY FORCE UNLOCK`**: Amber Gold (`#f59e0b`)
-  * ☁️ **`SYNC CONFIGS & PLUGINS`**: Royal Blue (`#3b82f6`)
-  * 🧹 **`CLEAN CLOUD STORAGE`**: Vibrant Violet (`#8b5cf6`)
-* **Zero-Egress Cohost Starter Packs (`cohost-starterpack.zip`)**:
-  Export complete game worlds, plugins, Paper runtime, and launchers into an offline archive to onboard co-hosts without consuming cloud bandwidth.
-* **Native Win32 GUI Launcher (`MinecraftCluster.exe`)**:
-  Native Windows GUI binary with embedded icon, silent background execution (zero flashing CMD windows), and self-healing update loops.
+### 1. Fenced Mutual Exclusion & Quiescence Protocol
 
----
+Because Backblaze B2 lacks conditional `PutObject` atomics, `acquireCloudLock()` narrows concurrent claim races using UUID fencing tokens, a jittered distributed quiescence delay, and read-back verification:
 
-## Concurrency & Safety Guardrails
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Peer Host A
+    participant B2 as Backblaze B2 (cluster.lock)
+    participant B as Competing Peer B
 
-Hosting a shared world across multiple physical machines requires ironclad concurrency safeguards to prevent split-brain states, overwrites, or data corruption:
-
-| Safeguard | How It Works |
-| :--- | :--- |
-| **Distributed Cloud Lock** | Coordinates the active host via `cluster.lock` in Backblaze B2. If a co-host attempts to start while another machine is hosting, launch safely aborts in-GUI. |
-| **Optimistic Concurrency (OCC)** | Tracks sequential generation numbers (`manifest.json` and `cloud_generation.json`). Local states must match or advance cloud generations, physically blocking rollbacks. |
-| **Heartbeat & Stale Reclaim** | The active host pulses the cloud lock lease every 120 seconds. If a host suffers a blackout or hard crash, the lock expires after 10 minutes, allowing peers to reclaim the cluster. |
-| **Dual-Layer Collision Guard** | Prior to boot, the orchestrator pings the public tunnel and sniffs for live players. If an active server is detected, boot aborts immediately to protect world state. |
-| **Active Host Priority Gate** | If a new co-host with no local world files joins while a server is actively running, initial cloud downloads are paused to guarantee backup bandwidth for the live session. |
-| **Autonomous Storage Hygiene** | Automatically executes cloud garbage collection on server stop, purging superseded chunk revisions to stay permanently within the 10 GB free tier. |
-| **Anti-Downgrade Version Guard** | Enforces `min_orchestrator_version` in cloud manifests, barring outdated launcher binaries from touching newer world saves. |
-| **Fail-Safe Rollback** | Backblaze B2 retains previous file revisions for 30 days, making accidental griefing or corruptions immediately reversible. |
-| **ClusterGuard Plugin** | Custom Paper fail-safe plugin (`ClusterGuard.jar`) that detects and halts direct, un-orchestrated JAR invocations. |
-
----
-
-## Graphical Interface Reference
-
-The orchestrator includes a native dark-themed desktop application built with Java Swing:
-
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│ MINECRAFT CLUSTER v2.1.5      [ Dashboard ]  [ Cluster Admin ]  [ Settings ]│
-├────────────────────────────────────────────────────────────────────────┤
-│                                                                        │
-│ Minecraft SMP — Shared Cluster                       ● Active on Node-1  │
-│ Host: Desktop-Alpha | Storage: C:\dev\minecraft-server       ⟳ Refresh │
-│                                                                        │
-│ ┌──────────────────────┐  Memory Allocation: 8 GB                      │
-│ │ ▶ START CLUSTER SERVER│  [=====|============== 31 GB Total]           │
-│ └──────────────────────┘  Connection: cluster.playit.gg [COPY]         │
-│                                                                        │
-│ 1. Up to Date   2. Lock Acquired   3. Synchronized   4. Ready   5. LIVE │
-│ └──────────────────────────────────────────────────────────────────────┘
-│                                                                        │
-│ Live Server Console & Command Stream                                   │
-│ ┌────────────────────────────────────────────────────────────────────┐ │
-│ │ [12:47:10] [Server thread/INFO]: Preparing spawn area: 84%         │ │
-│ │ [12:47:11] [Server thread/INFO]: Done (4.218s)! For help, type ... │ │
-│ └────────────────────────────────────────────────────────────────────┘ │
-│ Console: [ Type command (e.g. op Player, whitelist add Player)...   ]  │
-└────────────────────────────────────────────────────────────────────────┘
+    A->>B2: Class-C pre-check (rclone lsf cluster.lock)
+    alt Active & Fresh Lease or Emergency Reservation
+        A-->>A: Fail closed -> Abort launch
+    else Released Tombstone / 404 Missing / Expired (>= staleMin)
+        Note over A: Generate candidate UUID (lock_id)
+        A->>B2: rcat cluster.lock (candidate lock_id, released=false)
+        Note over A: Observe randomized quiescence window (2500-3500ms)
+        B->>B2: (Concurrent race) writes competing lock_id
+        A->>B2: Authoritative Read-Back Verification (cat cluster.lock)
+        A->>A: Parse strictly & check lock_id == candidate && host == ours
+        Note over A: Mismatch detected -> Stand down cleanly
+    end
 ```
 
-### 1. Dashboard Tab
-* **Cloud Radar Badge**: Live cluster status (`Cluster Available`, `Active on <Host>`, or `Hosting Session (Local)`).
-* **Connection Address**: Sniffs live Anycast PlayIt tunnels (or DuckDNS domains) with a one-click copy button.
-* **RAM Allocation Slider**: Smoothly adjusts server memory allocation dynamically bounded by system limits.
-* **Milestone Progress Pipeline**: Visual feedback tracking the 5 pre-flight ignition milestones in real time.
-* **Interactive Live Console**: Streams server logs with auto-scrolling and command dispatching.
-
-### 2. Cluster Admin Tab
-* **Invite Key Token**: Generates and displays encrypted `mc-cluster://...` keys for one-click friend onboarding.
-* **Cohost Starter Pack**: One-click export and import of zero-egress offline starter bundles.
-* **Operational Controls**:
-  * ⛔ **`REQUEST REMOTE STOP`**: Broadcasts an in-game 30s countdown and orders a graceful shutdown and save.
-  * 🔓 **`EMERGENCY FORCE UNLOCK`**: Reclaims stranded cloud locks after power outages or hard crashes.
-  * ☁️ **`SYNC CONFIGS & PLUGINS`**: Pushes local plugins, YAML configs, and updated launchers to all peers.
-  * 🧹 **`CLEAN CLOUD STORAGE`**: Purges dead historical chunk revisions on Backblaze B2.
-
-### 3. Settings Tab
-* Configure local server folders, update B2 credentials, customize heartbeat intervals, and adjust bandwidth limits.
+* **Mandatory Schema Validation**: Lock verification parses payloads strictly via `MiniJson.parseObjectStrict()`. Empty payloads, unparseable JSON, missing keys (`released`, `host`, `timestamp`), string-typed booleans (`"false"`), or unowned empty hosts cause `isCloudLocked()` / `acquireCloudLock()` to **fail closed** (treat cluster as locked).
+* **Residual Provider Race Transparency**: As explicitly documented in [ServerLauncher.java](src/ServerLauncher.java), B2's lack of hardware CAS means two simultaneously starting nodes outside quiescence timing cannot achieve 100% linearizability at the storage layer alone; read-back narrows rather than mathematically closes an adversarial race.
+* **Pre-Launch Lease Coverage**: `heartbeatScheduler` is initialized immediately after `acquireCloudLock()` succeeds—*before* Step 4 inbound world downloads—preventing slow world pulls from letting the lease lapse mid-startup.
 
 ---
 
-## Repository Structure
+### 2. Clock-Skew-Immune Monotonic Leases & Stale-Host Fail-Stop
+
+Long-running sessions are protected by `HostingSession`, which decouples internal lease expiration from system wall-clock shifts using `System.nanoTime()`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE : Lock Verified (deadline = nanoTime() + 75% staleTimeout)
+    ACTIVE --> ACTIVE : Pre-Check + Write + Read-Back Match -> Extend Deadline
+    ACTIVE --> STOPPING : Normal User / Remote Stop
+    STOPPING --> STOPPED : Push Verified -> Tombstone Released & Confirmed
+
+    ACTIVE --> LOST : Lease Expired / Missing or Foreign lock_id / Released externally
+    LOST --> LOST : Permanent Lockout (Zero pushes, zero tombstones, quarantine only)
+```
+
+* **Bounded Lease & Heartbeat Math**: Local lease duration is computed as `max(10s, min(staleSeconds * 0.75, staleSeconds - 1))`, providing a 25% safety margin before remote co-hosts consider a lease stale (`stale_timeout_minutes`, default `10`–`12` min). Configured heartbeats are clamped to at most half the local lease duration via `getEffectiveHeartbeatSeconds()`.
+* **Three-Phase Verified Heartbeat (`renewHostingLease`)**:
+  1. **Pre-Renewal Check**: Fetches `cluster.lock` and rejects immediately if `lock_id`, `host`, `timestamp`, or `released` are absent/malformed, if `released == true`, or if `remoteLockId != ourLockId`.
+  2. **Heartbeat Write**: Publishes refreshed timestamp via `rclone rcat` with our `lock_id`.
+  3. **Authoritative Read-Back**: Re-reads `cluster.lock` and verifies our exact `lock_id`, valid `Instant` timestamp, non-empty `host`, and `released == false` before updating `leaseDeadlineNanos`.
+* **Transient Fault Resilience vs. Permanent Timeout**: Transient cloud read/write errors during a beat do not advance `leaseDeadlineNanos`, but avoid abrupt kills within the safety margin; once `System.nanoTime() >= leaseDeadlineNanos`, `HostingSession` transitions irreversibly to `LOST`.
+* **Immediate Fail-Stop & Local Quarantine**:
+  - Upon transition to `LOST`, `failStopActiveHosting()` immediately calls `destroyForcibly()` on `activePlayitProcess` to sever inbound player connections, dispatches `kick @a` and `stop` over Paper stdin (escalating to `destroyForcibly()` after 15s), permanently cancels `heartbeatScheduler`, and writes `.lost_host_recovery.json`.
+  - Any subsequent `triggerIncrementalPush()`, `pushToB2()`, or `releaseCloudLock()` call is rejected with zero remote side-effects so a successor host is never clobbered.
+  - Divergent local progress is never lost: `cleanup()` and recovery pulls preserve the local `/world` inside `backups/recovery-world-<timestamp>-<hash>` before clearing `.lost_host_recovery.json` (and recovery explicitly bypasses the zero-egress generation shortcut even when local and cloud generations coincide).
+
+---
+
+### 3. Class-A Tombstone Release Protocol
+
+Deleting `cluster.lock` would force polling clients into Backblaze Class B `404 Not Found` errors. Instead, clean shutdown overwrites `cluster.lock` with a tombstone payload:
+
+```json
+{"host":"","lock_id":"","released":true,"timestamp":"1970-01-01T00:00:00Z"}
+```
+
+Before writing a tombstone, `releaseCloudLock()` enforces:
+1. Session state is not `LOST`.
+2. Remote lock still holds our matching `lock_id` (foreign locks are never released unless an admin invokes `forceReleaseCloudLock()`).
+3. Remote timestamp has **not** already crossed `staleMin` (withholds release if the host exceeded its lease window, protecting potential successors).
+4. Post-write read-back verifies `released: true` with empty `host` and `lock_id`, returning `false` if a competing write interleaved.
+
+---
+
+### 4. Dual-Persistence Generation Lineage & Conflict Guard
+
+World versioning separates **public cluster state** from **private node ancestry**:
+
+| File | Scope & Replication | Purpose |
+| :--- | :--- | :--- |
+| **`manifest.json`** | **Cloud & Local Synced** | Authoritative cluster state: `generation`, `last_host`, `timestamp`, `orchestrator_version`, `min_orchestrator_version`, plus core pinning (`core_source`, `mc_version`, `paper_build`, `core_sha256`). |
+| **`.cluster_session`** | **Node-Private (Never Synced)** | Tracks local `base_generation` pulled or saved by *this* machine, strictly excluded from cloud sync and Git. |
+
+* **Conflict Guard**: Before `pushToB2()` uploads chunks, it checks `cloudGen` against `localGen`. If `localGen < cloudGen`, upload aborts immediately to prevent rolling back newer peer progress.
+* **Verified Atomic Advancement**: `nextGen = max(cloudGen, localGen) + 1`. `ServerLauncher` re-verifies session state before writing `manifest.json`, performs read-back verification after `writeCloudGeneration()`, and refuses to advance `.cluster_session` or release `cluster.lock` if the manifest commit fails.
+* **Mandatory Server Core Pinning & Forced Co-Host Sync (`ensureCoreBinarySynchronized`)**: Whenever `manifest.json` pins `core_sha256` / `mc_version` / `paper_build`, every launching node checks local `bin/core.dat` SHA-256 before booting Paper (even during zero-egress world bypasses). Missing or mismatched JARs are forcibly replaced atomically via PaperMC Fill v3 API (when `core_source == "paper"`, costing zero B2 bandwidth) or pulled/verified from `b2Target/dist/bin/core.dat` (for adopted/custom cores), failing closed if SHA-256 verification fails.
+
+---
+
+### 5. Persistent Emergency Offline Hosting Mode
+
+When Backblaze B2's daily transaction/egress quota (`QUOTA_EXCEEDED`) blocks normal synchronization during shutdown recovery or startup, operators can enter **Persistent Emergency Mode**:
+
+* **Verified Persistent Reservation (`acquireEmergencyCloudLock`)**: Before hosting locally, the node publishes and read-back-verifies `cluster.lock` with `"emergency": true`, `"quota_reset_at"` (next `00:00 GMT`), and sentinel timestamp `"9999-12-31T23:59:59Z"` (ensuring legacy clients that ignore the `emergency` flag calculate a future timestamp and never treat the lock as stale).
+* **No Heartbeats & Local-Only Saves**: Normal heartbeats, stop-signal polling, cloud pulls, and incremental autosaves are suppressed while `.emergency_host.json` is active.
+* **Deterministic GMT + Local-Time Reset Guidance**: `getEmergencyQuotaResetInstructions()` calculates both `00:00 GMT` and the host's local timezone equivalent; reaching reset time restores sync opportunity without releasing the lock automatically.
+* **GUI Recovery Banner & Quarantine Path**: A background timer (`emergencyReachabilityTimer`, 300s cadence) probes B2 reachability when emergency mode is active and reveals an interactive amber banner (`STOP, PUSH & RELEASE` / `PUSH & RELEASE`) calling `retryEmergencyFinalPush()`. If an administrator must use **Emergency Force Unlock** before final push, the local world is quarantined to `backups/` and flagged divergent via `.lost_host_recovery.json`.
+
+---
+
+## Live Telemetry, Zero-B2 Polling & Operator UX
+
+### Raw TCP Minecraft Server List Ping (SLP) Radar
+Rather than burning Backblaze API transactions to check if a friend's server is online, [ServerLauncher.pingMinecraftServer()](src/ServerLauncher.java) implements the native Minecraft binary TCP handshake & status protocol from scratch (VarInt framing + `_minecraft._tcp.` DNS SRV lookup via JNDI):
+
+* **Zero-B2 Polling Loop (`liveRadarTimer`)**: Polls `127.0.0.1:25565` (when local) or the resolved Playit/DuckDNS tunnel address every **12 seconds** (`2500ms` socket timeout).
+* **Telemetry HUD Badges**: Displays live player counts (`X / Y Online`), connected player names in tooltips, and color-coded RTT latency (`<75 ms` Emerald, `<180 ms` Amber, `>=180 ms` Rose).
+* **Dual-Layer Collision Guard & Priority Gate**: Boot checks both `cluster.lock` and live TCP SLP ping responses—blocking concurrent starts if any server responds live on the public tunnel and displaying the active connection address.
+
+### Dynamic Hoster MOTD Injection & Leak Guard
+At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostname>"` to the `motd` key in `server.properties` so players see which friend is hosting right in their Minecraft multiplayer list:
+* **Local-Port Ready Probe**: `awaitLocalServerReadyAndRestoreHosterMotd()` reads `server-port` from `server.properties` and polls loopback TCP every second until Paper finishes loading, then restores the exact original `server.properties` bytes (`TemporaryHosterMotdOverride`).
+* **Transfer Gate (`ensureHosterMotdSafeForTransfer`)**: Outbound cloud syncs, admin config publishes, and Co-Host Sync Pack exports explicitly block if a temporary MOTD override has not been cleanly restored.
+
+### Cloud Radar Caching, Single-Pass Cleanup & Playit Filtering
+* **60s Metadata Cache & 15s Cooldown**: `ClusterGUI` caches cloud lock/manifest checks for `CLOUD_STATUS_TTL_MS = 60_000L` and applies a 15-second cooldown timer on manual refreshes under single-flight `AtomicBoolean` locks (`isPollingCloud`, `isPollingEmergencyReservation`).
+* **Playit Output Noise Filtering (`PlayitOutputFilter`)**: Runs the standalone `playit start` daemon (purging legacy insecure in-JVM Playit plugins) while deduplicating repetitive tunnel-status lines and always surfacing errors/disconnects.
+* **Single-Pass `CleanupResult` Reporting**: An `AtomicBoolean cleanupExecuted` barrier prevents CLI `main()` cleanup and JVM `shutdownHookThread` from running twice (fixing lockless double-push hazards). `cleanup()` deregisters the shutdown hook, stops Playit gracefully (falling back to `destroyForcibly()` after 5s), and returns `LOCAL_ONLY`, `CLOUD_SYNCED`, `CLOUD_RELEASED_WITHOUT_PUSH`, or `FAILED` so the UI never prints false cloud-save confirmations.
+
+---
+
+## Cloud Storage Economics (Zero-Class-B Engineering)
+
+| Mechanism | Cost Problem Solved | Implementation Detail |
+| :--- | :--- | :--- |
+| **Class-C Pre-Checks (`lsf`)** | Reading missing `cluster.lock` or `remote_stop.signal` via `cat` generates B2 Class B `404` charges | `readCloudLock()` and `checkRemoteStopSignal()` issue `--files-only --include` `lsf` listings first (exit code `4` synthesized cleanly on absence) |
+| **Headerless S3 Transfer Flags** | Default S3 `HEAD` and bucket checks burn extra Class B calls per file | Sets `RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET=true` & `NO_HEAD=true` (preserving single-object `cat`), plus CLI `--fast-list`, `--use-server-modtime`, `--update`, `--s3-no-head`, `--s3-no-head-object` |
+| **Generation Short-Circuit** | Re-scanning unchanged worlds on startup wastes read transactions & time | If `!recoveryPull && localGen == cloudGen && !isWorldEmpty()`, `pullFromB2()` skips cloud transfer with `0 MB` egress |
+| **Pre-Flight Egress Estimator** | New co-hosts or outdated worlds can wipe out the 1 GB/day bucket quota | `estimateEgressMb()` runs `--dry-run`; blocks full pulls into empty worlds, warns interactively at `>= 350 MB`, hard-blocks `> 600 MB` (GUI) / `> 800 MB` (CLI) |
+| **Rate-Limited Remote Stop Poller** | High-frequency stop-signal polling drains daily Class C calls | `AtomicLong lastStopSignalCheckMs` enforces a strict 60-second cadence (disabled completely in Emergency Mode) |
+| **Upload Bandwidth Shaping** | Unthrottled mid-game `.mca` uploads spike in-game player ping | Enforces `--bwlimit 10M` (configurable) strictly on mid-game incremental pushes; uncapped on final shutdown pushes (`isNormalTeardown`) to minimize exit duration and lease-expiry risk |
+| **Native B2 Revision GC** | Repeated autosaves accumulate hidden historical B2 file versions | `purgeDeadRevisions()` converts the S3 remote into native `:b2` (`convertToNativeB2Target`) to run `rclone cleanup`, purging superseded versions without touching live files |
+
+---
+
+## Security, Parsing & Filesystem Hardening
+
+* **Process-Isolated Secrets (`RCLONE_ENV`)**: B2 key IDs, application keys, and S3 endpoints are never passed on `rclone` CLI argument strings (preventing OS process-list exposure); they are injected solely via `ProcessBuilder.environment()`.
+* **Strict Default-Deny Cloud Filtering**: `rclone-filter.txt` enforces a verified allow-list ending in `- *` (`+ /manifest.json`, `+ /world*/**`, `+ /plugins/**`, `+ /config/**`, server configs, and root startup wrappers) with credential, lock, `.toml`, archive, cache, and legacy Playit exclusions evaluated first. Sensitive files (`config.json`, `[template]config.json`, `*.template.json`, `playit.toml`, `*.toml`, `.cluster_session`, `.emergency_host.json`, `.lost_host_recovery.json`, `.server_active.lock`, archives, `cohost-files*`, `*-cohost-files*`, `/backups/**`) are also passed as hardcoded `--exclude` CLI arguments across `pullFromB2`, `pushToB2`, and `estimateEgressMb`. `ensureFilterIntegrity()` migrates the recognized legacy permissive (`+ /**`) filter to the canonical strict allow-list and blocks startup/transfers if the filter contains unapproved includes or cannot be written and verified.
+* **Strict Zero-Dependency JSON Validation (`MiniJson`)**: Control-plane reads (`cluster.lock`, `manifest.json`, `.emergency_host.json`) use `parseObjectStrict()`, rejecting trailing commas, invalid escapes, non-lowercase literals, leading zeros, fractional ints (`26.5`), or string-encoded booleans (`"false"`).
+* **Zip-Slip, Symlink & Windows NTFS Junction Defense**: Co-Host Sync Packs (`YYYY-MM-DD-cohost-files-gen-#.zip`) scrub `config.json` on export and derive local generation solely from unpacked `manifest.json` on import. `ensureZipDestinationWithinRoot()` verifies lexical bounds *and* traverses every ancestor path component up to `targetRoot`, asserting `!Files.isSymbolicLink()` and real-path prefix containment via `.toRealPath()`.
+* **Staged Windows Self-Updating**: To bypass Windows file locks on running binaries, updates write `ServerLauncher.jar.update`, spawn an external handoff helper on relaunch to swap the JAR atomically, and preserve running `MinecraftCluster.exe` / `ServerLauncher.jar` safely during in-place sync-pack updates.
+
+---
+
+## Hermetic Verification & Quality Assurance
+
+Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **20 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
+
+| Domain | Suites | Key Verification Invariants |
+| :--- | :---: | :--- |
+| **Local, Packaging & Security** ([tests/local/](tests/local/)) | **10** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), admin adoption, and dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`). |
+| **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `HostingSession` fail-stop lockout (`TestStaleHostLifecycle`). |
+| **Anycast Tunneling** ([tests/playit/](tests/playit/)) | **1** | Playit binary lookup and tunnel claim domain parsing (`TestPlayitTunnelParsing`). |
+
+---
+
+## Building & Running Tests from Source
+
+### Prerequisites
+* **Compiler**: JDK 21+ (`javac` targeting `--release 21` bytecode; zero external Maven JAR dependencies required).
+* **Minecraft Server Runtime**: [Java 25 LTS](https://adoptium.net/temurin/releases/?version=25) (auto-located or prompted at runtime by `resolveJava25Binary()`).
+* **Windows Native Exe (Optional)**: .NET Framework 4.x `csc.exe` (included natively in Windows) for compiling `MinecraftCluster.exe` and `MinecraftClusterSetup.exe`.
+
+### Build, Test & Packaging Commands
+
+```cmd
+:: Compile ServerLauncher.jar, ClusterGuard.jar, and deploy templates into minecraft-server\
+windows\build.bat
+
+:: Execute all 20 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
+tests\run_tests.bat --no-pause
+
+:: Assemble cross-platform release bundles into out\release\
+powershell -ExecutionPolicy Bypass -File "windows\package_release_assets.ps1"
+```
+
+---
+
+## Repository Layout
 
 ```text
 mc-cluster-orchestrator/
-├── README.md                       <-- Architectural capabilities & technical specification
-├── INSTRUCTIONS.md                 <-- Setup runbook for admins and co-hosts
+├── README.md                              <-- Full architecture, consensus specs & telemetry docs
+├── INSTRUCTIONS.md                        <-- End-user onboarding & admin operational runbook
+├── LICENSE                                <-- MIT License
+├── THIRD-PARTY-NOTICES.md                 <-- Third-party terms & non-affiliation (Playit, B2, Paper)
+├── install.sh                             <-- One-line Linux bootstrap installer
+├── pom.xml                                <-- Java 21 release metadata (zero external dependencies)
 ├── src/
-│   ├── ClusterGUI.java             <-- Modern 3-tab graphical desktop application
-│   ├── ServerLauncher.java         <-- Core cloud sync engine, OCC coordinator & CLI
-│   ├── ClusterRegistry.java        <-- Multi-cluster workspace profile manager
-│   ├── ClusterToken.java           <-- Invite key encoder / decoder (mc-cluster://)
-│   ├── GitHubUpdateChecker.java    <-- Self-updating release poller and downloader
-│   └── PaperDownloader.java        <-- PaperMC automated binary fetcher
-├── cluster-guard/                  <-- ClusterGuard fail-safe Paper plugin source
-├── windows/
-│   ├── build.bat                   <-- Local Java compiler & asset packager
-│   ├── package_release_assets.ps1  <-- Assembles all platform release assets in out/release/
-│   ├── package_jar.ps1             <-- Atomic JAR packager with file-lock retries
-│   ├── installer/
-│   │   └── Installer.cs            <-- WinForms installer (MinecraftClusterSetup.exe)
-│   └── launcher/
-│       └── Launcher.cs             <-- Native Win32 launcher (MinecraftCluster.exe)
-├── templates/                      <-- Operational templates deployed to server runtimes
-│   ├── icon.ico                    <-- Desktop and launcher icon
-│   ├── rclone-filter.txt           <-- Session sync filter (world and player data)
-│   ├── admin-dist-filter.txt       <-- Administrative distribution filter (plugins and configs)
-│   ├── config.example.json         <-- Sample cluster configuration
-│   ├── mac-linux/                  <-- macOS/Linux templates and scripts
-│   └── windows/                    <-- Windows batch wrappers and shortcuts
-└── out/
-    └── release/                    <-- Built production release assets
-        ├── MinecraftClusterSetup.exe
-        ├── Minecraft-Cluster-Windows-Portable.zip
-        ├── Minecraft-Cluster-macOS.zip
-        ├── Minecraft-Cluster-Linux.zip
-        ├── ServerLauncher.jar
-        ├── ClusterGuard.jar
-        └── install.sh
+│   ├── ServerLauncher.java                <-- Core state machine, consensus, telemetry, sync & CLI
+│   ├── ClusterGUI.java                    <-- Swing dark-mode HUD, live radar, emergency recovery UX
+│   ├── MiniJson.java                      <-- Zero-dependency strict RFC 8259 JSON parser
+│   ├── ClusterToken.java                  <-- URL-safe Base64 mc-cluster:// invite key encoder/decoder
+│   ├── ClusterRegistry.java               <-- Multi-cluster profile registry (~/.minecraft-cluster)
+│   ├── GitHubUpdateChecker.java           <-- GitHub Releases SemVer update poller
+│   └── PaperDownloader.java               <-- PaperMC Fill v3 build query & binary installer
+├── cluster-guard/
+│   ├── build_guard.bat / build_guard.sh   <-- Compiles ClusterGuard.jar against Paper API
+│   └── src/main/.../ClusterGuard.java     <-- Startup safe-launch check & restart interceptor plugin
+├── tests/
+│   ├── run_tests.bat                      <-- Master 20-suite offline verification runner
+│   ├── common/MockRcloneHarness.java      <-- In-memory rclone fault-injection & call tracer
+│   ├── local/                             <-- 10 local lifecycle, JSON, zip-safety & leak suites
+│   ├── backblaze/                         <-- 9 consensus, quota, lease & emergency lock suites
+│   └── playit/                            <-- Anycast tunnel parsing suite
+├── windows/                               <-- build.bat, package_jar.ps1, C# .exe installer & launcher
+├── mac-linux/                             <-- Shell build, packaging, unlock & admin scripts
+├── templates/                             <-- Master filter rules, example config & OS wrappers
+└── out/release/                           <-- Generated cross-platform release bundles (git-ignored)
 ```
-
----
-
-## Building from Source
-
-### Prerequisites
-* **Java 21 LTS** JDK (Eclipse Adoptium Temurin 21 recommended)
-* **Windows (Optional for `.exe` compilation)**: .NET Framework 4.8 / `csc.exe` (included natively in Windows)
-
-### Build Commands
-From the repository root:
-
-* **Windows**:
-  ```cmd
-  windows\build.bat
-  ```
-* **Packaging Release Assets**:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File "windows\package_release_assets.ps1"
-  ```
-  All platform output assets are generated in `out/release/`, ready to deploy or upload to GitHub Releases.
-
----
-
-## Documentation & Quick Start Guides
-
-Ready to configure or join a cluster? Refer to:
-* [**INSTRUCTIONS.md**](INSTRUCTIONS.md) — Step-by-step setup guide for Co-Hosts and Administrators.
 
 ---
 
 ## License
-Distributed under the MIT License. See `LICENSE` for more information.
+
+Released under the [MIT License](LICENSE). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for external service terms, compatibility boundaries, and non-affiliation notices covering **Playit.gg**, **Backblaze B2**, **Rclone**, and **PaperMC / Minecraft**.
