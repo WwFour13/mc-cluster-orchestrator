@@ -27,7 +27,7 @@ import java.util.zip.*;
 
 public class ServerLauncher {
 
-    public static final String APP_VERSION = "2.1.13";
+    public static final String APP_VERSION = "2.1.14";
     // Older clients ignore the emergency flag and rely only on lease age.
     private static final String EMERGENCY_LOCK_TIMESTAMP = "9999-12-31T23:59:59Z";
 

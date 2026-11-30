@@ -1,6 +1,6 @@
-# Minecraft Cluster Orchestrator (v2.1.13)
+# Minecraft Cluster Orchestrator (v2.1.14)
 
-[![Version](https://img.shields.io/badge/Version-v2.1.13-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
+[![Version](https://img.shields.io/badge/Version-v2.1.14-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
 [![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps-blue.svg)](pom.xml)
 [![Runtime](https://img.shields.io/badge/Server%20Runtime-Java%2025%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
 [![Tests](https://img.shields.io/badge/Test%20Suites-20%2F20%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
