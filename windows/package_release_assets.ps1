@@ -92,6 +92,12 @@ try {
     if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
         Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetWin -Force
     }
+    if (Test-Path "$RootDir\LICENSE") {
+        Copy-Item -Path "$RootDir\LICENSE" -Destination $targetWin -Force
+    }
+    if (Test-Path "$RootDir\THIRD-PARTY-NOTICES.md") {
+        Copy-Item -Path "$RootDir\THIRD-PARTY-NOTICES.md" -Destination $targetWin -Force
+    }
 
     # Plugins (Pre-package ClusterGuard fail-safe; exclude legacy PlayIt jar)
     if (Test-Path "$RootDir\minecraft-server\plugins") {
@@ -104,10 +110,9 @@ try {
         }
     }
 
-    # Binaries (core.dat, rclone.exe, playit.exe, icon.ico)
+    # Binaries (rclone.exe, playit.exe, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
     $binDir = Join-Path $targetWin "bin"
     New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\core.dat") { Copy-Item -Path "$RootDir\minecraft-server\bin\core.dat" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\rclone.exe") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone.exe" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\playit.exe") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit.exe" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }
@@ -152,6 +157,12 @@ try {
     if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
         Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetMac -Force
     }
+    if (Test-Path "$RootDir\LICENSE") {
+        Copy-Item -Path "$RootDir\LICENSE" -Destination $targetMac -Force
+    }
+    if (Test-Path "$RootDir\THIRD-PARTY-NOTICES.md") {
+        Copy-Item -Path "$RootDir\THIRD-PARTY-NOTICES.md" -Destination $targetMac -Force
+    }
 
     # Plugins
     if (Test-Path "$RootDir\minecraft-server\plugins") {
@@ -162,10 +173,9 @@ try {
         }
     }
 
-    # Binaries
+    # Binaries (rclone, playit, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
     $binDir = Join-Path $targetMac "bin"
     New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\core.dat") { Copy-Item -Path "$RootDir\minecraft-server\bin\core.dat" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\rclone") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\playit") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }
@@ -214,6 +224,12 @@ try {
     if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
         Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetLinux -Force
     }
+    if (Test-Path "$RootDir\LICENSE") {
+        Copy-Item -Path "$RootDir\LICENSE" -Destination $targetLinux -Force
+    }
+    if (Test-Path "$RootDir\THIRD-PARTY-NOTICES.md") {
+        Copy-Item -Path "$RootDir\THIRD-PARTY-NOTICES.md" -Destination $targetLinux -Force
+    }
 
     # Plugins
     if (Test-Path "$RootDir\minecraft-server\plugins") {
@@ -224,10 +240,9 @@ try {
         }
     }
 
-    # Binaries
+    # Binaries (rclone, playit, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
     $binDir = Join-Path $targetLinux "bin"
     New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\core.dat") { Copy-Item -Path "$RootDir\minecraft-server\bin\core.dat" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\rclone") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\playit") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit" -Destination $binDir -Force }
     if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }

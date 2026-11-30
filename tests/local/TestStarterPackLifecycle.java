@@ -106,11 +106,29 @@ public class TestStarterPackLifecycle {
             Files.createDirectories(binDir);
             Files.writeString(binDir.resolve("core.dat"), "MOCK_PAPER_CORE_BINARY", StandardCharsets.UTF_8);
             Files.writeString(binDir.resolve("rclone.exe"), "MOCK_RCLONE_EXE", StandardCharsets.UTF_8);
+            Files.writeString(binDir.resolve("playit.exe"), "MOCK_PLAYIT_EXE", StandardCharsets.UTF_8);
             Files.writeString(binDir.resolve("icon.ico"), "MOCK_ICON", StandardCharsets.UTF_8);
 
+            // Multi-dimension worlds + Paper /config + root YAML configs + legacy PlayIt plugin (should be scrubbed)
+            Path netherRegion = tempSrc.resolve("world_nether").resolve("DIM-1").resolve("region");
+            Path endRegion = tempSrc.resolve("world_the_end").resolve("DIM1").resolve("region");
+            Files.createDirectories(netherRegion);
+            Files.createDirectories(endRegion);
+            Files.writeString(netherRegion.resolve("r.0.0.mca"), "NETHER_CHUNK", StandardCharsets.UTF_8);
+            Files.writeString(endRegion.resolve("r.0.0.mca"), "END_CHUNK", StandardCharsets.UTF_8);
+
+            Path configDir = tempSrc.resolve("config");
+            Files.createDirectories(configDir);
+            Files.writeString(configDir.resolve("paper-global.yml"), "version: 29\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("permissions.yml"), "groups: {}\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("usercache.json"), "[]\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("START_SERVER.command"), "#!/bin/sh\n", StandardCharsets.UTF_8);
+
             Path pluginsDir = tempSrc.resolve("plugins");
-            Files.createDirectories(pluginsDir);
+            Files.createDirectories(pluginsDir.resolve("playit-gg"));
             Files.writeString(pluginsDir.resolve("ClusterGuard.jar"), "MOCK_CLUSTER_GUARD_JAR", StandardCharsets.UTF_8);
+            Files.writeString(pluginsDir.resolve("playit-gg").resolve("config.yml"), "legacy-secret\n", StandardCharsets.UTF_8);
+            Files.writeString(pluginsDir.resolve("playit-legacy.jar"), "LEGACY_JAR\n", StandardCharsets.UTF_8);
 
             Files.writeString(tempSrc.resolve("playit.toml"), "secret_key = \"test_secret_12345\"\n", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("eula.txt"), "eula=false\n", StandardCharsets.UTF_8);
@@ -141,16 +159,25 @@ public class TestStarterPackLifecycle {
                 }
             }
 
-            // Security assertion: config.json must NOT be in the zip
+            // Security & legacy scrub assertions
             assertFalse(zipEntries.contains("config.json"), "SECURITY LEAK: config.json must NEVER be included in starter pack!");
+            assertFalse(zipEntries.contains("plugins/playit-gg/config.yml"), "Legacy plugins/playit-gg must be skipped during export");
+            assertFalse(zipEntries.contains("plugins/playit-legacy.jar"), "Legacy playit plugin JAR must be skipped during export");
 
             // Essential inclusions
             assertTrue(zipEntries.contains("world/level.dat"), "world/level.dat must be included");
             assertTrue(zipEntries.contains("world/region/r.0.0.mca"), "world region files must be included");
+            assertTrue(zipEntries.contains("world_nether/DIM-1/region/r.0.0.mca"), "world_nether region files must be included");
+            assertTrue(zipEntries.contains("world_the_end/DIM1/region/r.0.0.mca"), "world_the_end region files must be included");
+            assertTrue(zipEntries.contains("config/paper-global.yml"), "config/paper-global.yml must be included");
             assertTrue(zipEntries.contains("bin/core.dat"), "bin/core.dat must be included");
             assertTrue(zipEntries.contains("bin/rclone.exe"), "bin/rclone.exe must be included");
+            assertTrue(zipEntries.contains("bin/playit.exe"), "bin/playit.exe must be included");
             assertTrue(zipEntries.contains("plugins/ClusterGuard.jar"), "plugins/ClusterGuard.jar must be included");
             assertTrue(zipEntries.contains("server.properties"), "server.properties must be included");
+            assertTrue(zipEntries.contains("permissions.yml"), "permissions.yml must be included");
+            assertTrue(zipEntries.contains("usercache.json"), "usercache.json must be included");
+            assertTrue(zipEntries.contains("START_SERVER.command"), "START_SERVER.command must be included");
             assertTrue(zipEntries.contains("playit.toml"), "playit.toml must be included");
             assertTrue(zipEntries.contains("manifest.json"), "manifest.json must be included");
             assertTrue(zipEntries.contains(".cluster_session"), ".cluster_session must be included");
@@ -160,13 +187,19 @@ public class TestStarterPackLifecycle {
             String clusterId = ServerLauncher.importStarterPack(tempZip, tempDest, null, msg -> {});
             assertNotNull(clusterId, "Import must return a valid cluster ID");
 
-            // Verify unpacked destination files
+            // Verify unpacked destination files & onboarding readiness (no config.json until co-host enters mc-cluster:// invite key)
+            assertFalse(Files.exists(tempDest.resolve("config.json")),
+                    "Imported GUI cohost pack must leave config.json unset so new co-host onboards with their mc-cluster:// invite key");
             assertTrue(Files.exists(tempDest.resolve("world/level.dat")), "Imported world/level.dat must exist");
+            assertTrue(Files.exists(tempDest.resolve("world_nether/DIM-1/region/r.0.0.mca")), "Imported world_nether must exist");
+            assertTrue(Files.exists(tempDest.resolve("world_the_end/DIM1/region/r.0.0.mca")), "Imported world_the_end must exist");
+            assertTrue(Files.exists(tempDest.resolve("config/paper-global.yml")), "Imported config/paper-global.yml must exist");
             assertEquals(Files.readString(tempDest.resolve("world/level.dat"), StandardCharsets.UTF_8),
                     "MOCK_LEVEL_DAT_CONTENT", "world/level.dat content must match");
 
             assertTrue(Files.exists(tempDest.resolve("world/region/r.0.0.mca")), "Imported region file must exist");
             assertTrue(Files.exists(tempDest.resolve("bin/core.dat")), "Imported bin/core.dat must exist");
+            assertTrue(Files.exists(tempDest.resolve("bin/playit.exe")), "Imported bin/playit.exe must exist");
             assertTrue(Files.exists(tempDest.resolve("plugins/ClusterGuard.jar")), "Imported ClusterGuard must exist");
             assertTrue(Files.exists(tempDest.resolve("playit.toml")), "Imported playit.toml must exist");
 

@@ -10,6 +10,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Locale;
@@ -37,10 +38,12 @@ public class ServerLauncher {
     private static ScheduledExecutorService heartbeatScheduler;
     private static volatile boolean isShuttingDown = false;
     private static final AtomicBoolean cleanupExecuted = new AtomicBoolean(false);
+    private static final AtomicBoolean failStopDispatched = new AtomicBoolean(false);
     private static Thread shutdownHookThread = null;
     private static Process activeMcProcess = null;
     private static Process activePlayitProcess = null;
     private static BufferedWriter activeMcStdin = null;
+    private static volatile Consumer<String> activeFailStopListener = null;
     static final AtomicBoolean remoteStopTriggered = new AtomicBoolean(false);
     static final AtomicLong lastStopSignalCheckMs = new AtomicLong(0);
     private static final AtomicBoolean isPushActive = new AtomicBoolean(false);
@@ -240,6 +243,7 @@ public class ServerLauncher {
         LOCAL_ONLY,
         CLOUD_SYNCED,
         CLOUD_RELEASED_WITHOUT_PUSH,
+        FAILED_RECOVERY_BACKUP,
         FAILED
     }
 
@@ -348,6 +352,34 @@ public class ServerLauncher {
 
     public static void clearCurrentSession() {
         currentSession = null;
+    }
+
+    public static void prepareNewLaunchSession() {
+        cleanupExecuted.set(false);
+        isShuttingDown = false;
+        failStopDispatched.set(false);
+        clearActiveRuntimeProcesses();
+    }
+
+    public static void registerActivePlayitProcess(Process playitProcess) {
+        activePlayitProcess = playitProcess;
+    }
+
+    public static void registerActiveMcProcess(Process mcProcess, BufferedWriter mcStdin) {
+        activeMcProcess = mcProcess;
+        activeMcStdin = mcStdin;
+    }
+
+    public static void registerFailStopListener(Consumer<String> listener) {
+        activeFailStopListener = listener;
+        failStopDispatched.set(false);
+    }
+
+    public static void clearActiveRuntimeProcesses() {
+        activeMcProcess = null;
+        activePlayitProcess = null;
+        activeMcStdin = null;
+        activeFailStopListener = null;
     }
 
     // -------------------------------------------------------------------------
@@ -460,9 +492,12 @@ public class ServerLauncher {
             }
         }
 
-        // Cancel any in-flight cloud autosave push immediately
+        // Cancel any in-flight cloud autosave push and stop scheduler immediately
         if (activeIncrementalPush != null && !activeIncrementalPush.isDone()) {
             activeIncrementalPush.cancel(true);
+        }
+        if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
+            heartbeatScheduler.shutdownNow();
         }
 
         // Promptly stop Playit sidecar to disconnect players immediately
@@ -474,25 +509,36 @@ public class ServerLauncher {
         }
 
         // Stop Minecraft server cleanly if possible, otherwise forcibly
-        if (activeMcStdin != null) {
+        BufferedWriter mcWriter = activeMcStdin;
+        if (mcWriter != null) {
             try {
-                synchronized (activeMcStdin) {
-                    activeMcStdin.write("kick @a [Cluster] Server lease lost. Shutting down safely to prevent world corruption.\n");
-                    activeMcStdin.write("stop\n");
-                    activeMcStdin.flush();
+                synchronized (mcWriter) {
+                    mcWriter.write("kick @a [Cluster] Server lease lost. Shutting down safely to prevent world corruption.\n");
+                    mcWriter.write("stop\n");
+                    mcWriter.flush();
                 }
             } catch (Exception ignored) {}
         }
 
         // Schedule forceful destruction if MC server fails to exit within 15 seconds
-        if (activeMcProcess != null && activeMcProcess.isAlive()) {
+        Process mcProc = activeMcProcess;
+        if (mcProc != null && mcProc.isAlive()) {
             CompletableFuture.runAsync(() -> {
                 try {
-                    boolean finished = activeMcProcess.waitFor(15, TimeUnit.SECONDS);
-                    if (!finished && activeMcProcess.isAlive()) {
+                    boolean finished = mcProc.waitFor(15, TimeUnit.SECONDS);
+                    if (!finished && mcProc.isAlive()) {
                         System.err.println("[FAIL-STOP] Minecraft process did not exit in 15s; forcibly terminating...");
-                        activeMcProcess.destroyForcibly();
+                        mcProc.destroyForcibly();
                     }
+                } catch (Exception ignored) {}
+            });
+        }
+
+        Consumer<String> listener = activeFailStopListener;
+        if (listener != null && failStopDispatched.compareAndSet(false, true)) {
+            CompletableFuture.runAsync(() -> {
+                try {
+                    listener.accept(reason);
                 } catch (Exception ignored) {}
             });
         }
@@ -601,7 +647,10 @@ public class ServerLauncher {
             };
         }
 
-        ensureFilterIntegrity(activeRoot);
+        if (!ensureFilterIntegrity(activeRoot)) {
+            System.err.println("[ERROR] Strict sync filter could not be established. Startup aborted before cloud access.");
+            return;
+        }
 
         if (!forceCli && !isSubcommand && !GraphicsEnvironment.isHeadless()) {
             ClusterGUI.launch(activeRoot);
@@ -835,12 +884,6 @@ public class ServerLauncher {
             }
 
             // Normal Startup Flow
-            if (!Files.exists(coreBinaryPath)) {
-                System.err.println("[ERROR] Server core missing! Expected at: " + coreBinaryPath);
-                System.err.println("Ensure your paper.jar is renamed to core.dat inside the 'bin' folder.");
-                return;
-            }
-
             // Dual-Layer Tunnel Ping Guard: check if a server is actively running on the public address
             String targetServerAddr = extractJsonString(configJson, "server_address");
             if (targetServerAddr == null || targetServerAddr.isEmpty()) {
@@ -1017,8 +1060,36 @@ public class ServerLauncher {
                         return;
                     }
                 }
+                if (!isEmergencyModeActive(rootDir)) {
+                    boolean coreOk = ensureCoreBinarySynchronized(rootDir, rclone, b2Target, cCheck, System.out::println);
+                    if (!coreOk) {
+                        System.err.println("\n========================================================");
+                        System.err.println("[FATAL] Authoritative server core synchronization (bin/core.dat) failed.");
+                        System.err.println("  Aborting launch so this node does not boot with a mismatched or missing core.");
+                        System.err.println("========================================================\n");
+                        cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+                        return;
+                    }
+                }
             } else {
                 System.out.println("[4/6] No cloud sync provider configured. Running in local standalone mode.");
+            }
+
+            if (!Files.isRegularFile(coreBinaryPath)) {
+                System.err.println("[ERROR] Server core is missing after synchronization. Expected at: " + coreBinaryPath);
+                System.err.println("Configure a cluster core pin or install a server JAR as bin/core.dat before launching standalone.");
+                cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+                return;
+            }
+
+            WorldStructureValidationResult structureCheck = validateWorldStructureForSync(rootDir);
+            if (!structureCheck.valid()) {
+                System.err.println("\n========================================================");
+                System.err.println("[STRUCTURE GUARD] UNSYNCED WORLD / DIRECTORY LAYOUT DETECTED!");
+                System.err.println(structureCheck.detailedMessage());
+                System.err.println("========================================================\n");
+                cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+                return;
             }
 
             // 5. Asynchronous Heartbeat, Remote Stop Poller, & In-Game Autosave Dispatcher
@@ -1027,7 +1098,7 @@ public class ServerLauncher {
                 heartbeatScheduler.scheduleAtFixedRate(() -> {
                     try {
                         writeLockFile(lockPath, localHost);
-                        if (hasB2) {
+                        if (hasB2 && !isEmergencyModeActive(rootDir)) {
                             renewHostingLease(rootDir, rclone, b2Target, localHost);
                         }
                     } catch (Exception ignored) {}
@@ -1165,8 +1236,7 @@ public class ServerLauncher {
     }
 
     public static void resetCleanupStateForTesting() {
-        cleanupExecuted.set(false);
-        isShuttingDown = false;
+        prepareNewLaunchSession();
     }
 
     public static synchronized CleanupResult cleanup(Path rootDir, Path lockPath, String rclone, String b2Target,
@@ -1248,8 +1318,10 @@ public class ServerLauncher {
                 System.err.println("  Cloud world push and lock tombstone are SKIPPED to protect successor hosts.");
                 System.err.println("  Local world is preserved non-authoritatively for administrative recovery.");
                 System.err.println("========================================================\n");
-                preserveLocalWorldAsRecovery(rootDir);
-                cleanupResult = CleanupResult.FAILED;
+                boolean recoverySaved = isWorldEmpty(rootDir) || preserveLocalWorldAsRecovery(rootDir) != null;
+                cleanupResult = recoverySaved
+                        ? CleanupResult.FAILED
+                        : CleanupResult.FAILED_RECOVERY_BACKUP;
             } else if (shouldPushWorld && !hosterMotdRestored) {
                 System.err.println("[HOSTER MOTD GUARD] Final cloud push skipped; lock retained because server.properties could not be restored.");
                 cleanupResult = CleanupResult.FAILED;
@@ -1309,6 +1381,7 @@ public class ServerLauncher {
             Files.deleteIfExists(lockPath);
         } catch (IOException ignored) {}
 
+        clearActiveRuntimeProcesses();
         return cleanupResult;
     }
 
@@ -1461,6 +1534,7 @@ public class ServerLauncher {
 
     private static boolean pullFromB2Locked(Path rootDir, String rclone, String b2Target, int staleMin,
                                             boolean force, int knownCloudGen, double knownEstMb) {
+        if (!ensureFilterIntegrity(rootDir)) return false;
         if (!force && isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
             return false;
         }
@@ -1560,7 +1634,6 @@ public class ServerLauncher {
         }
 
         System.out.printf("[B2 Sync] Pulling latest state from Backblaze B2 (Cloud Gen #%d vs Local Gen #%d)...%n", cloudGen, localGen);
-        ensureFilterIntegrity(rootDir);
         Path filterPath = rootDir.resolve("rclone-filter.txt");
         List<String> cmd = new ArrayList<>();
         cmd.add(rclone);
@@ -1572,11 +1645,13 @@ public class ServerLauncher {
             cmd.add(filterPath.toString());
         }
         cmd.add("--exclude");
-        cmd.add("config.json");
+        cmd.add("/config.json");
         cmd.add("--exclude");
-        cmd.add("[template]config.json");
+        cmd.add("/\\[template\\]config.json");
         cmd.add("--exclude");
-        cmd.add("*.template.json");
+        cmd.add("/[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("/*.template.json");
         cmd.add("--exclude");
         cmd.add("playit.toml");
         cmd.add("--exclude");
@@ -1633,6 +1708,7 @@ public class ServerLauncher {
 
     private static boolean pushToB2Locked(Path rootDir, String rclone, String b2Target, String host,
                                           int staleMin, String bwLimit, boolean isNormalTeardown) {
+        if (!ensureFilterIntegrity(rootDir)) return false;
         if (isEmergencyModeActive(rootDir)) {
             if (!isNormalTeardown) {
                 System.err.println("[EMERGENCY MODE] Incremental cloud push blocked; the final push will release the persistent reservation.");
@@ -1677,7 +1753,6 @@ public class ServerLauncher {
             return false;
         }
 
-        ensureFilterIntegrity(rootDir);
         Path filterPath = rootDir.resolve("rclone-filter.txt");
         List<String> cmd = new ArrayList<>();
         cmd.add(rclone);
@@ -1692,11 +1767,13 @@ public class ServerLauncher {
             cmd.add(b2Target + "/world");
         }
         cmd.add("--exclude");
-        cmd.add("config.json");
+        cmd.add("/config.json");
         cmd.add("--exclude");
-        cmd.add("[template]config.json");
+        cmd.add("/\\[template\\]config.json");
         cmd.add("--exclude");
-        cmd.add("*.template.json");
+        cmd.add("/[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("/*.template.json");
         cmd.add("--exclude");
         cmd.add("playit.toml");
         cmd.add("--exclude");
@@ -1732,8 +1809,10 @@ public class ServerLauncher {
         cmd.add("--update");
         cmd.add("--s3-no-head");
         cmd.add("--s3-no-head-object");
-        cmd.add("--bwlimit");
-        cmd.add(bwLimit != null && !bwLimit.isEmpty() ? bwLimit : "10M");
+        if (!isNormalTeardown) {
+            cmd.add("--bwlimit");
+            cmd.add(bwLimit != null && !bwLimit.isEmpty() ? bwLimit : "10M");
+        }
 
         CommandResult res = runCommand(rootDir, cmd.toArray(new String[0]));
         if (res.exitCode == 0) {
@@ -1921,14 +2000,22 @@ public class ServerLauncher {
             Status status,
             String detailMessage,
             String minOrchestratorVersion,
-            String timestamp
+            String timestamp,
+            String coreSource,
+            String mcVersion,
+            int paperBuild,
+            String coreSha256
     ) {
         public CloudGenerationResult(int generation, Status status, String detailMessage) {
-            this(generation, status, detailMessage, null, null);
+            this(generation, status, detailMessage, null, null, null, null, 0, null);
         }
 
         public CloudGenerationResult(int generation, Status status, String detailMessage, String minOrchestratorVersion) {
-            this(generation, status, detailMessage, minOrchestratorVersion, null);
+            this(generation, status, detailMessage, minOrchestratorVersion, null, null, null, 0, null);
+        }
+
+        public CloudGenerationResult(int generation, Status status, String detailMessage, String minOrchestratorVersion, String timestamp) {
+            this(generation, status, detailMessage, minOrchestratorVersion, timestamp, null, null, 0, null);
         }
 
         public enum Status {
@@ -2608,8 +2695,13 @@ public class ServerLauncher {
             }
             String minVer = mObj.getString("min_orchestrator_version");
             String ts = mObj.getString("timestamp");
+            String coreSource = mObj.getString("core_source", "");
+            String mcVersion = mObj.getString("mc_version", "");
+            int paperBuild = mObj.getInt("paper_build", 0);
+            String coreSha256 = mObj.getString("core_sha256", "").toLowerCase(Locale.ROOT);
             if (gen > 0) {
-                return new CloudGenerationResult(gen, CloudGenerationResult.Status.OK, "Verified Cloud Generation #" + gen, minVer, ts);
+                return new CloudGenerationResult(gen, CloudGenerationResult.Status.OK, "Verified Cloud Generation #" + gen,
+                        minVer, ts, coreSource, mcVersion, paperBuild, coreSha256);
             } else {
                 return new CloudGenerationResult(-1, CloudGenerationResult.Status.CORRUPT_JSON, "Corrupted manifest.json in cloud (generation must be a positive integer, got: " + gen + ")");
             }
@@ -2648,9 +2740,32 @@ public class ServerLauncher {
         return checkCloudGeneration(rootDir, rclone, b2Target).generation();
     }
 
+    private static String buildManifestJson(Path rootDir, int gen, String host) {
+        String safeHost = escapeJsonString(host != null ? host : "UnknownHost");
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"generation\":").append(gen)
+                .append(",\"last_host\":\"").append(safeHost).append("\"")
+                .append(",\"timestamp\":\"").append(DateTimeFormatter.ISO_INSTANT.format(Instant.now())).append("\"")
+                .append(",\"orchestrator_version\":\"").append(escapeJsonString(APP_VERSION)).append("\"")
+                .append(",\"min_orchestrator_version\":\"").append(escapeJsonString(APP_VERSION)).append("\"");
+
+        PaperDownloader.CoreMetadata coreMeta = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
+        if (coreMeta != null && coreMeta.coreSha256() != null && !coreMeta.coreSha256().isBlank()) {
+            sb.append(",\"core_source\":\"").append(escapeJsonString(coreMeta.coreSource() != null ? coreMeta.coreSource() : "custom")).append("\"");
+            if (coreMeta.mcVersion() != null && !coreMeta.mcVersion().isBlank()) {
+                sb.append(",\"mc_version\":\"").append(escapeJsonString(coreMeta.mcVersion())).append("\"");
+            }
+            if (coreMeta.paperBuild() > 0) {
+                sb.append(",\"paper_build\":").append(coreMeta.paperBuild());
+            }
+            sb.append(",\"core_sha256\":\"").append(escapeJsonString(coreMeta.coreSha256())).append("\"");
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+
     public static boolean writeCloudGeneration(Path rootDir, String rclone, String b2Target, int gen, String host) {
-        String json = String.format("{\"generation\":%d,\"last_host\":\"%s\",\"timestamp\":\"%s\",\"orchestrator_version\":\"%s\",\"min_orchestrator_version\":\"%s\"}",
-                gen, host, DateTimeFormatter.ISO_INSTANT.format(Instant.now()), APP_VERSION, APP_VERSION);
+        String json = buildManifestJson(rootDir, gen, host);
         CommandResult res = runCommandWithInput(15, json, rootDir, rclone, "rcat", b2Target + "/manifest.json", "--s3-no-head", "--s3-no-head-object");
         if (res.exitCode != 0) {
             System.err.println("[SAFETY GUARD] Failed to write manifest.json to cloud (Code: " + res.exitCode + "): " + res.stderr);
@@ -2663,6 +2778,34 @@ public class ServerLauncher {
             return false;
         }
         return true;
+    }
+
+    public static boolean publishInitialManifestIfFresh(Path rootDir, String rclone, String b2Target, String host) {
+        if (rootDir == null || rclone == null || b2Target == null || b2Target.isBlank()) return false;
+        CloudGenerationResult check = checkCloudGeneration(rootDir, rclone, b2Target);
+        if (check.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
+            return false;
+        }
+        PaperDownloader.CoreMetadata coreMeta = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
+        if (coreMeta != null && !"paper".equalsIgnoreCase(coreMeta.coreSource())) {
+            Path coreDat = rootDir.resolve("bin").resolve("core.dat");
+            if (Files.isRegularFile(coreDat)) {
+                CommandResult uploadRes = runCommand(rootDir, rclone, "copyto",
+                        coreDat.toAbsolutePath().toString(),
+                        b2Target + "/dist/bin/core.dat",
+                        "--s3-no-head", "--s3-no-head-object");
+                if (uploadRes.exitCode != 0) {
+                    System.err.println("[WARN] Failed to upload custom server core to cloud dist: " + uploadRes.stderr);
+                    return false;
+                }
+            }
+        }
+        if (writeCloudGeneration(rootDir, rclone, b2Target, 1, host)) {
+            writeLocalGeneration(rootDir, 1);
+            System.out.println("[Core Pin] Initialized cloud manifest.json (Gen #1) with cluster core metadata.");
+            return true;
+        }
+        return false;
     }
 
     public static String readCloudMinVersion(Path rootDir, String rclone, String b2Target) {
@@ -2731,94 +2874,524 @@ public class ServerLauncher {
         } catch (Exception ignored) {}
         // Dual Persistence: Also write local manifest.json so generation memory survives even if sessionFile is removed
         try {
-            String mJson = String.format("{\"generation\":%d,\"last_host\":\"%s\",\"timestamp\":\"%s\",\"orchestrator_version\":\"%s\",\"min_orchestrator_version\":\"%s\"}",
-                    gen, getHostName(), DateTimeFormatter.ISO_INSTANT.format(Instant.now()), APP_VERSION, APP_VERSION);
+            String mJson = buildManifestJson(rootDir, gen, getHostName());
             Files.writeString(manifestFile, mJson, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (Exception ignored) {}
     }
 
-    public static void ensureFilterIntegrity(Path rootDir) {
-        if (rootDir == null) return;
-        Path filterPath = rootDir.resolve("rclone-filter.txt");
-        try {
-            if (Files.exists(filterPath)) {
-                String content = Files.readString(filterPath, StandardCharsets.UTF_8);
-                boolean changed = false;
-                if (!content.contains("config.json")) {
-                    content = "- config.json\n- [template]config.json\n- *.toml\n" + content;
-                    changed = true;
-                    System.out.println("[Filter Guard] Automatically hardened local rclone-filter.txt with credentials exclusion.");
-                }
-                if (!content.contains("*.zip")) {
-                    if (content.contains("+ /**")) {
-                        content = content.replace("+ /**", "- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- *-cohost-files*\n- /backups/**\n+ /**");
-                    } else {
-                        content += "\n- *.zip\n- *.tar*\n- *.7z\n- *.rar\n- cohost-files*\n- *-cohost-files*\n- /backups/**\n";
-                    }
-                    changed = true;
-                    System.out.println("[Filter Guard] Automatically hardened local rclone-filter.txt with archive exclusions.");
-                }
-                if (changed) {
-                    Files.writeString(filterPath, content, StandardCharsets.UTF_8);
-                }
-            } else {
-                String defaultFilter = """
-# Exclude local and cache directories
-- /backups/**
-- /bin/**
-- /cache/**
-- /logs/**
-- /.paper/**
-- /libraries/**
-- /versions/**
-
-# Allow orchestrator self-updates from cloud
-+ /START_SERVER.bat
-+ /START_SERVER.command
-+ /rclone-filter.txt
-
-# Exclude local credentials, locks, metadata, and scripts
-- config.json
-- [template]config.json
-- *.template.json
-- .server_active.lock
+    private static final String DEFAULT_STRICT_ALLOW_FILTER = """
+# 1. Strictly exclude local secrets, sessions, locks, caches, archives & runtime binaries first
+- /config.json
+- /\\[template\\]config.json
+- /[template]config.json
+- /*.template.json
+- playit.toml
+- *.toml
 - .cluster_session
+- .emergency_host.json
 - .lost_host_recovery.json
+- .server_active.lock
 - cluster.lock
 - session.lock
 - **/session.lock
 - remote_stop.signal
+- ServerLauncher.jar
 - ServerLauncher.jar.update
-- *.update
-- *.bat
-- *.sh
-- *.command
-- *.ps1
 - *.jar
+- *.update
+- *.tmp
+- *.log
 - *.zip
 - *.tar*
 - *.7z
 - *.rar
 - cohost-files*
+- *-cohost-files*
 - *.class
 - *.exe
 - *.lnk
+- /backups/**
+- /bin/**
+- /cache/**
+- /logs/**
+- /crash-reports/**
+- /.paper/**
+- /libraries/**
+- /versions/**
 - /tools/**
 - /windows/**
 - /mac-linux/**
-- rclone-filter.txt
-
-# Exclude legacy Java PlayIt plugin artifacts
 - /plugins/*playit*
 - /plugins/playit-gg/**
 
-# Include everything else (world, plugins, configs, manifest.json)
-+ /**
+# 2. Allow root startup wrappers before script exclusions
++ /START_SERVER.bat
++ /START_SERVER.command
++ /rclone-filter.txt
+- *.bat
+- *.sh
+- *.command
+- *.ps1
+- rclone-filter.txt
+
+# 3. Allow-list cluster world data, plugins, and server configuration
++ /manifest.json
++ /world/**
++ /world_nether/**
++ /world_the_end/**
++ /world*/**
++ /plugins/**
++ /config/**
++ /server.properties
++ /bukkit.yml
++ /spigot.yml
++ /commands.yml
++ /permissions.yml
++ /help.yml
++ /paper.yml
++ /wepif.yml
++ /admin-dist-filter.txt
++ /ops.json
++ /whitelist.json
++ /banned-players.json
++ /banned-ips.json
++ /usercache.json
++ /eula.txt
++ /server-icon.png
+
+# 4. Default-deny everything else dropped in root or unapproved folders
+- *
 """;
-                Files.writeString(filterPath, defaultFilter.trim() + "\n", StandardCharsets.UTF_8);
-                System.out.println("[Filter Guard] Initialized master rclone-filter.txt template.");
+
+    private static final Set<String> ALLOWED_FILTER_INCLUDES = Set.of(
+            "+ /START_SERVER.bat",
+            "+ /START_SERVER.command",
+            "+ /rclone-filter.txt",
+            "+ /manifest.json",
+            "+ /world/**",
+            "+ /world_nether/**",
+            "+ /world_the_end/**",
+            "+ /world*/**",
+            "+ /plugins/**",
+            "+ /config/**",
+            "+ /server.properties",
+            "+ /bukkit.yml",
+            "+ /spigot.yml",
+            "+ /commands.yml",
+            "+ /permissions.yml",
+            "+ /help.yml",
+            "+ /paper.yml",
+            "+ /wepif.yml",
+            "+ /admin-dist-filter.txt",
+            "+ /ops.json",
+            "+ /whitelist.json",
+            "+ /banned-players.json",
+            "+ /banned-ips.json",
+            "+ /usercache.json",
+            "+ /eula.txt",
+            "+ /server-icon.png");
+
+    private static final List<String> REQUIRED_FILTER_EXCLUDES = List.of(
+            "- /config.json",
+            "- /\\[template\\]config.json",
+            "- /[template]config.json",
+            "- /*.template.json",
+            "- playit.toml",
+            "- *.toml",
+            "- .cluster_session",
+            "- .emergency_host.json",
+            "- .lost_host_recovery.json",
+            "- .server_active.lock",
+            "- cluster.lock",
+            "- session.lock",
+            "- **/session.lock",
+            "- remote_stop.signal",
+            "- ServerLauncher.jar",
+            "- ServerLauncher.jar.update",
+            "- *.jar",
+            "- *.update",
+            "- *.tmp",
+            "- *.log",
+            "- *.zip",
+            "- *.tar*",
+            "- *.7z",
+            "- *.rar",
+            "- cohost-files*",
+            "- *-cohost-files*",
+            "- *.class",
+            "- *.exe",
+            "- *.lnk",
+            "- /backups/**",
+            "- /plugins/*playit*",
+            "- /plugins/playit-gg/**");
+
+    public static boolean ensureFilterIntegrity(Path rootDir) {
+        if (rootDir == null) {
+            System.err.println("[Filter Guard] Cannot verify sync filter without a workspace path.");
+            return false;
+        }
+        Path filterPath = rootDir.resolve("rclone-filter.txt");
+        try {
+            if (!Files.exists(filterPath)) {
+                writeStrictFilter(filterPath, "Initialized strict default-deny sync allow-list.");
+            } else {
+                String content = Files.readString(filterPath, StandardCharsets.UTF_8);
+                boolean legacyCatchAll = content.lines().map(String::trim).anyMatch("+ /**"::equals);
+                if (legacyCatchAll) {
+                    writeStrictFilter(filterPath, "Migrated legacy permissive filter to strict default-deny allow-list.");
+                } else if (!isStrictSyncFilter(content)) {
+                    System.err.println("[Filter Guard] Existing rclone-filter.txt is not a verified strict allow-list. Cloud sync is blocked; replace it with the current template.");
+                    return false;
+                }
             }
-        } catch (Exception ignored) {}
+
+            String verifiedContent = Files.readString(filterPath, StandardCharsets.UTF_8);
+            if (!isStrictSyncFilter(verifiedContent)) {
+                System.err.println("[Filter Guard] Sync filter read-back did not pass strict allow-list validation. Cloud sync is blocked.");
+                return false;
+            }
+            return true;
+        } catch (IOException e) {
+            System.err.println("[Filter Guard] Could not create, read, or verify rclone-filter.txt; cloud sync is blocked: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void writeStrictFilter(Path filterPath, String successMessage) throws IOException {
+        Files.writeString(filterPath, DEFAULT_STRICT_ALLOW_FILTER.trim() + "\n", StandardCharsets.UTF_8);
+        System.out.println("[Filter Guard] " + successMessage);
+    }
+
+    private static boolean isStrictSyncFilter(String content) {
+        List<String> rules = content.lines()
+                .map(String::trim)
+                .filter(line -> !line.isEmpty() && !line.startsWith("#") && !line.startsWith(";"))
+                .toList();
+        if (rules.isEmpty() || !"- *".equals(rules.get(rules.size() - 1))) {
+            return false;
+        }
+
+        int firstInclude = rules.size();
+        for (int i = 0; i < rules.size(); i++) {
+            String rule = rules.get(i);
+            if (rule.startsWith("+ ")) {
+                firstInclude = Math.min(firstInclude, i);
+                if (!ALLOWED_FILTER_INCLUDES.contains(rule)) return false;
+            }
+        }
+        if (firstInclude == rules.size()) return false;
+
+        for (String requiredExclude : REQUIRED_FILTER_EXCLUDES) {
+            int excludeIndex = rules.indexOf(requiredExclude);
+            if (excludeIndex < 0 || excludeIndex >= firstInclude) return false;
+        }
+        return true;
+    }
+
+    public record WorldStructureValidationResult(
+            boolean valid,
+            List<String> issues,
+            String detailedMessage
+    ) {}
+
+    private static final Set<String> IGNORED_NON_WORLD_ROOT_DIRS = Set.of(
+            "backups", "bin", "cache", "logs", "crash-reports", ".paper",
+            "libraries", "versions", "tools", "windows", "mac-linux",
+            "dist", "plugins", "config", ".git", ".stfolder", ".stversions", ".gradle"
+    );
+
+    private static final Set<String> MODDED_OR_UNSYNCED_SPECIAL_DIRS = Set.of(
+            "mods", "kubejs", "defaultconfigs", "datapacks"
+    );
+
+    private static final Set<String> WORLD_MARKER_FILES = Set.of(
+            "level.dat", "level.dat_old", "uid.dat"
+    );
+
+    private static final Set<String> WORLD_MARKER_DIRS = Set.of(
+            "region", "entities", "poi", "DIM-1", "DIM1", "dimensions",
+            "playerdata", "datapacks", "stats", "advancements"
+    );
+
+    /**
+     * Validates that all detected Minecraft world dimensions, server.properties level-name targets,
+     * and modded/root directories inside {@code rootDir} are covered by the active rclone-filter.txt rules.
+     * Prevents hosting cleanly when plugins, mods, or server configs create unsyncable world structures.
+     */
+    public static WorldStructureValidationResult validateWorldStructureForSync(Path rootDir) {
+        if (rootDir == null || !Files.isDirectory(rootDir)) {
+            return new WorldStructureValidationResult(false,
+                    List.of("Workspace directory does not exist: " + rootDir),
+                    "Server workspace directory is invalid. Contact your cluster Admin.");
+        }
+
+        List<String> issues = new ArrayList<>();
+        if (!ensureFilterIntegrity(rootDir)) {
+            issues.add("rclone-filter.txt failed strict allow-list validation (Filter Guard rejected unverified filter rules).");
+            return new WorldStructureValidationResult(false, Collections.unmodifiableList(issues),
+                    buildStructureValidationMessage(issues));
+        }
+
+        List<String> filterRules;
+        List<String> distRules = Collections.emptyList();
+        try {
+            filterRules = parseRcloneFilterRules(rootDir.resolve("rclone-filter.txt"));
+            Path distFilter = rootDir.resolve("admin-dist-filter.txt");
+            if (Files.isRegularFile(distFilter)) {
+                distRules = parseRcloneFilterRules(distFilter);
+            }
+        } catch (IOException e) {
+            issues.add("Could not read rclone-filter.txt: " + e.getMessage());
+            return new WorldStructureValidationResult(false, Collections.unmodifiableList(issues),
+                    buildStructureValidationMessage(issues));
+        }
+
+        // 1. Detect world/dimension artifacts unpacked directly at server root instead of world/
+        List<String> rootMarkersFound = new ArrayList<>();
+        for (String mf : WORLD_MARKER_FILES) {
+            Path p = rootDir.resolve(mf);
+            if (Files.isRegularFile(p) && !matchesRcloneRules(mf, filterRules)) {
+                rootMarkersFound.add(mf);
+            }
+        }
+        for (String md : WORLD_MARKER_DIRS) {
+            Path p = rootDir.resolve(md);
+            if (Files.isDirectory(p) && hasAnyEntries(p)) {
+                boolean coveredByWorldFilter = matchesRcloneRules(md + "/sample.dat", filterRules);
+                if (!coveredByWorldFilter) {
+                    if ("datapacks".equals(md)) {
+                        issues.add("Root 'datapacks/' directory sits outside 'world/datapacks/' and is excluded by rclone-filter.txt.");
+                    } else {
+                        rootMarkersFound.add(md + "/");
+                    }
+                }
+            }
+        }
+        if (!rootMarkersFound.isEmpty()) {
+            issues.add("Unpacked world data in server root (" + String.join(", ", rootMarkersFound)
+                    + ") instead of inside 'world/'; rclone-filter.txt will NOT sync these files.");
+        }
+
+        // 2. Check server.properties level-name target against rclone-filter.txt
+        Path propsPath = rootDir.resolve("server.properties");
+        if (Files.isRegularFile(propsPath)) {
+            try {
+                Properties props = loadServerProperties(propsPath);
+                String levelName = props.getProperty("level-name", "").trim();
+                if (!levelName.isEmpty()) {
+                    String normalizedLevel = levelName.replace('\\', '/').replaceAll("^/+|/+$", "");
+                    if (!matchesRcloneRules(normalizedLevel + "/level.dat", filterRules)) {
+                        issues.add("server.properties sets 'level-name=" + levelName
+                                + "', which does not match rclone-filter.txt ('+ /world*/**') and will NOT sync.");
+                    }
+                }
+            } catch (IOException ignored) {}
+        }
+
+        // 3. Scan top-level subdirectories for uncovered dimensions (plugins/mods) or modded dirs
+        try (var stream = Files.list(rootDir)) {
+            List<Path> topDirs = stream
+                    .filter(Files::isDirectory)
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+            for (Path dir : topDirs) {
+                String dirName = dir.getFileName().toString();
+                String lower = dirName.toLowerCase(Locale.ROOT);
+                if (IGNORED_NON_WORLD_ROOT_DIRS.contains(lower)) {
+                    continue;
+                }
+                if (MODDED_OR_UNSYNCED_SPECIAL_DIRS.contains(lower)) {
+                    if ("datapacks".equals(lower)) {
+                        continue; // Already inspected under root marker check above
+                    }
+                    if (hasAnyEntries(dir)) {
+                        String probe = "mods".equals(lower) ? dirName + "/mod-sample.jar" : dirName + "/sample.cfg";
+                        boolean inWorldSync = matchesRcloneRules(probe, filterRules);
+                        boolean inDistSync = !distRules.isEmpty() && matchesRcloneRules(probe, distRules);
+                        if (!inWorldSync && !inDistSync) {
+                            issues.add("Unsupported modded/external directory '" + dirName
+                                    + "/' is blocked by default-deny sync filters and will not sync across hosts.");
+                        }
+                    }
+                    continue;
+                }
+
+                if (containsWorldOrDimensionArtifacts(dir)) {
+                    boolean covered = matchesRcloneRules(dirName + "/level.dat", filterRules)
+                            && matchesRcloneRules(dirName + "/region/r.0.0.mca", filterRules);
+                    if (!covered) {
+                        issues.add("Uncovered world/dimension directory '" + dirName
+                                + "/' contains world data outside rclone-filter.txt and will be skipped by cloud sync.");
+                    }
+                }
+            }
+        } catch (IOException e) {
+            issues.add("Failed to inspect server root directories: " + e.getMessage());
+        }
+
+        return new WorldStructureValidationResult(
+                issues.isEmpty(),
+                Collections.unmodifiableList(issues),
+                buildStructureValidationMessage(issues)
+        );
+    }
+
+    private static boolean containsWorldOrDimensionArtifacts(Path dir) {
+        for (String mf : WORLD_MARKER_FILES) {
+            if (Files.isRegularFile(dir.resolve(mf))) return true;
+        }
+        for (String md : WORLD_MARKER_DIRS) {
+            if (Files.isDirectory(dir.resolve(md))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasAnyEntries(Path dir) {
+        try (var s = Files.list(dir)) {
+            return s.findAny().isPresent();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static String buildStructureValidationMessage(List<String> issues) {
+        if (issues.isEmpty()) return "Server directory layout matches rclone-filter.txt coverage.";
+        StringBuilder sb = new StringBuilder();
+        sb.append("Detected directory or dimension structures that are NOT covered by rclone-filter.txt:\n");
+        for (String issue : issues) {
+            sb.append("  • ").append(issue).append("\n");
+        }
+        sb.append("\nLaunch was aborted to prevent unsynced world progress or silent data loss.\n")
+          .append("Action Required: Contact your cluster Admin before hosting.\n\n")
+          .append("How an Admin can resolve this:\n")
+          .append("  1. Keep server.properties 'level-name=world' and name plugin multi-worlds starting with 'world_' ")
+          .append("(e.g. world_lobby, world_creative), or keep datapack/mod dimensions inside 'world/dimensions/'.\n")
+          .append("  2. Note: Manually editing rclone-filter.txt alone with custom '+' rules will be blocked by Filter Guard ")
+          .append("unless ServerLauncher ALLOWED_FILTER_INCLUDES + templates/rclone-filter.txt are updated, rebuilt, and pushed via SYNC CONFIGS & PLUGINS.");
+        return sb.toString();
+    }
+
+    private static List<String> resolveSyncableWorldDirectories(Path rootDir) {
+        List<String> dirs = new ArrayList<>();
+        if (rootDir == null || !Files.isDirectory(rootDir)) return dirs;
+        List<String> rules = Collections.emptyList();
+        try {
+            Path filterPath = rootDir.resolve("rclone-filter.txt");
+            if (Files.isRegularFile(filterPath)) {
+                rules = parseRcloneFilterRules(filterPath);
+            }
+        } catch (IOException ignored) {}
+
+        try (var stream = Files.list(rootDir)) {
+            List<Path> candidates = stream
+                    .filter(Files::isDirectory)
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+            for (Path candidate : candidates) {
+                String name = candidate.getFileName().toString();
+                if (name.startsWith("world")) {
+                    if (rules.isEmpty() || matchesRcloneRules(name + "/level.dat", rules)) {
+                        dirs.add(name);
+                    }
+                }
+            }
+        } catch (IOException ignored) {}
+        return dirs;
+    }
+
+    public static List<String> parseRcloneFilterRules(Path filterFile) throws IOException {
+        List<String> rules = new ArrayList<>();
+        for (String raw : Files.readAllLines(filterFile, StandardCharsets.UTF_8)) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+            if (line.startsWith("+ ") || line.startsWith("- ")) {
+                rules.add(line);
+            }
+        }
+        return rules;
+    }
+
+    public static boolean matchesRcloneFilterFile(Path filterFile, String relativePath) throws IOException {
+        return matchesRcloneRules(relativePath, parseRcloneFilterRules(filterFile));
+    }
+
+    public static boolean matchesRcloneRules(String relPath, List<String> rules) {
+        String normalized = relPath.replace('\\', '/').replaceAll("^/+", "");
+        String rooted = "/" + normalized;
+        String[] segments = normalized.split("/");
+        for (String rule : rules) {
+            boolean isInclude = rule.startsWith("+ ");
+            String pattern = rule.substring(2).trim();
+            if (matchesSingleRcloneRule(normalized, rooted, segments, pattern)) {
+                return isInclude;
+            }
+        }
+        return true;
+    }
+
+    private static boolean matchesSingleRcloneRule(String relPath, String rootedPath, String[] segments, String pattern) {
+        if (pattern.startsWith("/")) {
+            return compileRcloneGlob(pattern).matcher(rootedPath).matches();
+        }
+        if (pattern.contains("/")) {
+            return compileRcloneGlob(pattern).matcher(relPath).matches();
+        }
+        Pattern segRegex = compileRcloneGlob(pattern);
+        for (String seg : segments) {
+            if (segRegex.matcher(seg).matches()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Pattern compileRcloneGlob(String glob) {
+        StringBuilder regex = new StringBuilder("^");
+        int i = 0;
+        while (i < glob.length()) {
+            char c = glob.charAt(i);
+            if (c == '\\' && i + 1 < glob.length()) {
+                char next = glob.charAt(i + 1);
+                if ("\\.^$|()[]{}+*?".indexOf(next) >= 0) {
+                    regex.append('\\');
+                }
+                regex.append(next);
+                i += 2;
+            } else if (c == '[') {
+                int close = glob.indexOf(']', i + 1);
+                if (close > i + 1) {
+                    regex.append(glob, i, close + 1);
+                    i = close + 1;
+                } else {
+                    regex.append("\\[");
+                    i++;
+                }
+            } else if (c == '*') {
+                if (i + 1 < glob.length() && glob.charAt(i + 1) == '*') {
+                    if (i + 2 < glob.length() && glob.charAt(i + 2) == '/') {
+                        regex.append("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        regex.append(".*");
+                        i += 2;
+                    }
+                } else {
+                    regex.append("[^/]*");
+                    i++;
+                }
+            } else if (c == '?') {
+                regex.append("[^/]");
+                i++;
+            } else {
+                if ("\\.^$|(){}+]".indexOf(c) >= 0) {
+                    regex.append('\\');
+                }
+                regex.append(c);
+                i++;
+            }
+        }
+        regex.append('$');
+        return Pattern.compile(regex.toString());
     }
 
     public static void triggerIncrementalPush(Path rootDir, String rclone, String b2Target, String bwLimit, BufferedWriter mcStdin) {
@@ -2880,12 +3453,29 @@ public class ServerLauncher {
                 }
 
                 String limit = (bwLimit != null && !bwLimit.isEmpty()) ? bwLimit : "10M";
-                CommandResult r = runCommand(rootDir, rclone, "copy", "world", b2Target + "/world", 
-                        "--fast-list", "--use-server-modtime", "--update", "--s3-no-head", "--s3-no-head-object", "--bwlimit", limit);
-                if (r.exitCode == 0) {
-                    System.out.println("[Autosave] Incremental world snapshot synced to Backblaze B2.");
-                } else {
-                    System.err.println("[Autosave] Warning: Incremental sync exited with code " + r.exitCode);
+                List<String> worldDimNames = resolveSyncableWorldDirectories(rootDir);
+                if (worldDimNames.isEmpty() && Files.exists(rootDir.resolve("world"))) {
+                    worldDimNames = List.of("world");
+                }
+                boolean allOk = true;
+                List<String> syncedDims = new ArrayList<>();
+                for (String dimName : worldDimNames) {
+                    CommandResult r = runCommand(rootDir, rclone, "copy", dimName, b2Target + "/" + dimName,
+                            "--exclude", "**/session.lock",
+                            "--exclude", "session.lock",
+                            "--exclude", "*.tmp",
+                            "--exclude", "*.log",
+                            "--fast-list", "--use-server-modtime", "--update", "--s3-no-head", "--s3-no-head-object",
+                            "--bwlimit", limit);
+                    if (r.exitCode == 0) {
+                        syncedDims.add(dimName);
+                    } else {
+                        allOk = false;
+                        System.err.println("[Autosave] Warning: Incremental sync for '" + dimName + "' exited with code " + r.exitCode);
+                    }
+                }
+                if (allOk && !syncedDims.isEmpty()) {
+                    System.out.println("[Autosave] Incremental world snapshot synced to Backblaze B2 (" + String.join(", ", syncedDims) + ").");
                 }
             } finally {
                 if (mcStdin != null) {
@@ -3120,7 +3710,70 @@ public class ServerLauncher {
     public static boolean publishAdminUpdate(Path rootDir, String rclone, String b2Target) {
         synchronized (HOSTER_MOTD_TRANSFER_LOCK) {
             if (!ensureHosterMotdSafeForTransfer(rootDir, "administrative cloud publish")) return false;
-            return publishAdminUpdateLocked(rootDir, rclone, b2Target);
+            boolean maintenanceLockAcquired = false;
+            boolean maintenanceLockReleased = true;
+            boolean publishSucceeded = false;
+            String maintenanceLockId = null;
+            ScheduledExecutorService maintenanceHeartbeat = null;
+            try {
+                if (currentSession == null) {
+                    int staleMin = 12;
+                    Path configPath = rootDir != null ? rootDir.resolve("config.json") : null;
+                    if (configPath != null && Files.exists(configPath)) {
+                        try {
+                            staleMin = extractJsonInt(Files.readString(configPath), "stale_timeout_minutes", 12);
+                        } catch (IOException e) {
+                            System.err.println("[ADMIN PUBLISH] Could not read the lock timeout from config.json: " + e.getMessage());
+                            return false;
+                        }
+                    }
+                    staleMin = Math.max(1, staleMin);
+                    int heartbeatSeconds = getEffectiveHeartbeatSeconds(staleMin, 30);
+                    if (!acquireCloudLock(rootDir, rclone, b2Target, getHostName(), staleMin, heartbeatSeconds)) {
+                        System.err.println("[ADMIN PUBLISH] Could not acquire a verified maintenance lock; publish aborted.");
+                        return false;
+                    }
+                    maintenanceLockAcquired = true;
+                    maintenanceLockId = getActiveLockId();
+                    maintenanceHeartbeat = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                        Thread thread = new Thread(runnable, "admin-publish-lease-heartbeat");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+                    ScheduledExecutorService heartbeatScheduler = maintenanceHeartbeat;
+                    heartbeatScheduler.scheduleAtFixedRate(
+                            () -> renewHostingLease(rootDir, rclone, b2Target, getHostName()),
+                            heartbeatSeconds, heartbeatSeconds, TimeUnit.SECONDS);
+                }
+                publishSucceeded = publishAdminUpdateLocked(rootDir, rclone, b2Target);
+            } finally {
+                boolean heartbeatStopped = true;
+                if (maintenanceHeartbeat != null) {
+                    maintenanceHeartbeat.shutdownNow();
+                    try {
+                        heartbeatStopped = maintenanceHeartbeat.awaitTermination(20, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        heartbeatStopped = false;
+                    }
+                }
+                if (maintenanceLockAcquired) {
+                    HostingSession session = currentSession;
+                    if (heartbeatStopped && session != null && session.getState() == SessionState.ACTIVE
+                            && session.isLeaseValid()) {
+                        maintenanceLockReleased = releaseCloudLock(rootDir, rclone, b2Target, maintenanceLockId);
+                        if (maintenanceLockReleased) {
+                            clearCurrentSession();
+                            clearActiveRuntimeProcesses();
+                        } else {
+                            System.err.println("[ADMIN PUBLISH] Publish finished, but maintenance lock release could not be verified; the cluster may remain locked until lease expiry.");
+                        }
+                    } else {
+                        System.err.println("[ADMIN PUBLISH] Maintenance lock retained because heartbeat or ownership was not verified.");
+                    }
+                }
+            }
+            return publishSucceeded && maintenanceLockReleased;
         }
     }
 
@@ -3157,9 +3810,24 @@ public class ServerLauncher {
             return false;
         }
 
-        // Step 2: Synchronize runtime server assets (plugins, core.dat, configs, daemons) to b2Target/dist.
+        // Step 2: Synchronize runtime server assets (plugins, custom core.dat if needed, configs, daemons) to b2Target/dist.
         // rclone copy is idempotent; a partial failure here is safe to retry.
-        System.out.println("[2/3] Synchronizing runtime server assets (plugins, core, configs, daemons) to B2...");
+        PaperDownloader.CoreMetadata coreMeta = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
+        if (coreMeta != null && !"paper".equalsIgnoreCase(coreMeta.coreSource())) {
+            Path coreDat = rootDir.resolve("bin").resolve("core.dat");
+            if (Files.isRegularFile(coreDat)) {
+                System.out.println("[2/3] Uploading custom server binary (bin/core.dat) to cloud dist channel...");
+                CommandResult coreUpload = runCommand(rootDir, rclone, "copyto",
+                        coreDat.toAbsolutePath().toString(),
+                        b2Target + "/dist/bin/core.dat",
+                        "--s3-no-head", "--s3-no-head-object");
+                if (coreUpload.exitCode != 0) {
+                    System.err.println("[ERROR] Failed to upload custom server binary to B2 dist: " + coreUpload.stderr);
+                    return false;
+                }
+            }
+        }
+        System.out.println("[2/3] Synchronizing runtime server assets (plugins, configs, daemons) to B2...");
         Path filterPath = rootDir.resolve("admin-dist-filter.txt");
         String[] cmd;
         if (Files.exists(filterPath)) {
@@ -3240,6 +3908,156 @@ public class ServerLauncher {
         } else if (isQuotaExceeded(res)) {
             System.err.println("[QUOTA GUARD] Admin distribution sync halted: Backblaze B2 daily download quota exceeded.");
             purgeTemporaryFiles(rootDir);
+        }
+    }
+
+    /**
+     * Verifies that local bin/core.dat exists and matches the authoritative cluster core pinned in cloud manifest.json.
+     * If missing or mismatched (e.g., new co-host without bundled core.dat, or Admin updated Paper/custom JAR),
+     * forcibly downloads and SHA-256-verifies the matching JAR into a staging file and atomically replaces bin/core.dat.
+     * Fails closed if the pinned core cannot be downloaded or verified.
+     */
+    public static boolean ensureCoreBinarySynchronized(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            CloudGenerationResult cloudCheck,
+            java.util.function.Consumer<String> logger
+    ) {
+        if (rootDir == null) return false;
+        java.util.function.Consumer<String> log = logger != null ? logger : System.out::println;
+        Path binDir = rootDir.resolve("bin");
+        Path coreDat = binDir.resolve("core.dat");
+
+        if (cloudCheck == null || cloudCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET) {
+            if (Files.isRegularFile(coreDat)) return true;
+            log.accept("[Core Sync] Server binary missing (bin/core.dat) and cloud manifest has no pinned core yet.");
+            return false;
+        }
+
+        String expectedSha = cloudCheck.coreSha256() != null ? cloudCheck.coreSha256().trim().toLowerCase(Locale.ROOT) : "";
+        String mcVersion = cloudCheck.mcVersion() != null ? cloudCheck.mcVersion().trim() : "";
+        int paperBuild = cloudCheck.paperBuild();
+        String coreSource = cloudCheck.coreSource() != null ? cloudCheck.coreSource().trim() : "";
+
+        // Legacy manifests created before core pinning carry no core metadata.
+        if (expectedSha.isEmpty() && mcVersion.isEmpty() && paperBuild <= 0) {
+            if (Files.isRegularFile(coreDat)) {
+                return true;
+            }
+            if (downloadCustomCoreFromCloudDist(rootDir, rclone, b2Target, "", coreSource, mcVersion, paperBuild, log)) {
+                return true;
+            }
+            log.accept("[Core Sync] Server binary missing (bin/core.dat) and cluster manifest has no pinned Paper version.");
+            return false;
+        }
+
+        try {
+            String localSha = Files.isRegularFile(coreDat) ? PaperDownloader.sha256Hex(coreDat) : "";
+            if (!expectedSha.isEmpty() && expectedSha.equalsIgnoreCase(localSha)) {
+                PaperDownloader.CoreMetadata existingState = PaperDownloader.readCoreState(rootDir);
+                if (existingState == null || !expectedSha.equalsIgnoreCase(existingState.coreSha256())) {
+                    PaperDownloader.writeCoreState(rootDir, new PaperDownloader.CoreMetadata(
+                            !coreSource.isEmpty() ? coreSource : (paperBuild > 0 ? "paper" : "custom"),
+                            mcVersion, paperBuild, localSha,
+                            DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+                }
+                return true;
+            }
+
+            if (expectedSha.isEmpty() && Files.isRegularFile(coreDat)) {
+                PaperDownloader.CoreMetadata existingState = PaperDownloader.readCoreState(rootDir);
+                if (existingState != null && mcVersion.equalsIgnoreCase(existingState.mcVersion())
+                        && (paperBuild <= 0 || paperBuild == existingState.paperBuild())) {
+                    return true;
+                }
+            }
+
+            log.accept(Files.isRegularFile(coreDat)
+                    ? "[Core Sync] Updating bin/core.dat (local core differs from cluster manifest pin: "
+                            + (!mcVersion.isEmpty() ? "MC " + mcVersion + (paperBuild > 0 ? " #" + paperBuild : "") : "SHA mismatch") + ")..."
+                    : "[Core Sync] bin/core.dat missing locally; provisioning cluster server core"
+                            + (!mcVersion.isEmpty() ? " (MC " + mcVersion + (paperBuild > 0 ? " #" + paperBuild : "") + ")" : "") + "...");
+
+            // 1. Official PaperMC build: download directly from PaperMC Fill v3 API (zero B2 egress!)
+            if ("paper".equalsIgnoreCase(coreSource) && !mcVersion.isEmpty()) {
+                try {
+                    PaperDownloader.downloadPaperBuild(rootDir, mcVersion, paperBuild, expectedSha.isEmpty() ? null : expectedSha, log);
+                    String updatedSha = Files.isRegularFile(coreDat) ? PaperDownloader.sha256Hex(coreDat) : "";
+                    if (Files.isRegularFile(coreDat) && (expectedSha.isEmpty() || expectedSha.equalsIgnoreCase(updatedSha))) {
+                        return true;
+                    }
+                } catch (Exception paperEx) {
+                    log.accept("[Core Sync] PaperMC Fill v3 fetch failed (" + paperEx.getMessage() + "); checking cloud /dist fallback...");
+                }
+            }
+
+            // 2. Custom JAR (or PaperMC API fallback): fetch from B2 /dist/bin/core.dat and enforce SHA-256 verification
+            if (downloadCustomCoreFromCloudDist(rootDir, rclone, b2Target, expectedSha, coreSource, mcVersion, paperBuild, log)) {
+                return true;
+            }
+
+            log.accept("[Core Sync] FAIL-CLOSED: Unable to acquire or verify authoritative bin/core.dat matching cloud manifest.");
+            return false;
+        } catch (Exception e) {
+            log.accept("[Core Sync] FAIL-CLOSED error during server core synchronization: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean downloadCustomCoreFromCloudDist(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String expectedSha,
+            String coreSource,
+            String mcVersion,
+            int paperBuild,
+            java.util.function.Consumer<String> log
+    ) {
+        if (rclone == null || b2Target == null || b2Target.isBlank()) return false;
+        // Zero-Class-B listing check before attempting copyto
+        CommandResult lsRes = runCommand(15, rootDir, rclone, "lsf", b2Target + "/dist/bin", "--files-only", "--include", "/core.dat", "--retries", "1");
+        if (lsRes.exitCode != 0 || lsRes.stdout == null || !lsRes.stdout.contains("core.dat")) {
+            return false;
+        }
+
+        Path binDir = rootDir.resolve("bin");
+        Path coreDat = binDir.resolve("core.dat");
+        Path tempCore = binDir.resolve("core.dat.sync." + UUID.randomUUID().toString().substring(0, 8) + ".tmp");
+        try {
+            Files.createDirectories(binDir);
+            log.accept("[Core Sync] Pulling server core binary from cloud dist channel (/dist/bin/core.dat)...");
+            CommandResult copyRes = runCommand(rootDir, rclone, "copyto",
+                    b2Target + "/dist/bin/core.dat",
+                    tempCore.toAbsolutePath().toString(),
+                    "--use-server-modtime");
+            if (copyRes.exitCode != 0 || !Files.isRegularFile(tempCore)) {
+                log.accept("[Core Sync] Cloud dist core download failed (exit " + copyRes.exitCode + ").");
+                return false;
+            }
+
+            String downloadedSha = PaperDownloader.sha256Hex(tempCore);
+            if (expectedSha != null && !expectedSha.isEmpty() && !expectedSha.equalsIgnoreCase(downloadedSha)) {
+                log.accept("[Core Sync] INTEGRITY ERROR: Downloaded cloud dist core.dat SHA-256 (" + downloadedSha
+                        + ") does not match manifest pin (" + expectedSha + ")!");
+                return false;
+            }
+
+            PaperDownloader.CoreMetadata syncedMeta = new PaperDownloader.CoreMetadata(
+                    !coreSource.isEmpty() ? coreSource : "custom",
+                    mcVersion != null ? mcVersion : "",
+                    paperBuild,
+                    downloadedSha,
+                    DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
+            PaperDownloader.commitCoreBinaryAndState(rootDir, tempCore, coreDat, syncedMeta);
+            log.accept("[Core Sync] Synchronized bin/core.dat from cloud dist channel [SHA-256 verified].");
+            return true;
+        } catch (Exception e) {
+            log.accept("[Core Sync] Error installing cloud dist core.dat: " + e.getMessage());
+            return false;
+        } finally {
+            try { Files.deleteIfExists(tempCore); } catch (Exception ignored) {}
         }
     }
 
@@ -3980,12 +4798,28 @@ public class ServerLauncher {
         return true;
     }
 
+    public static boolean isHostingSessionValidForLaunch(Path rootDir) {
+        HostingSession session = currentSession;
+        if (session != null) {
+            if (session.getState() == SessionState.LOST) {
+                failStopActiveHosting(rootDir, "Hosting lease was already lost before Minecraft process launch.");
+                return false;
+            }
+            if (!session.isLeaseValid()) {
+                failStopActiveHosting(rootDir, "Lease expired before Minecraft process launch.");
+                return false;
+            }
+        }
+        return !hasDivergentMarker(rootDir);
+    }
+
     public static double estimateEgressMb(Path rootDir, String rclone, String b2Target) {
         return estimateEgressMb(rootDir, rclone, b2Target, -1);
     }
 
     public static double estimateEgressMb(Path rootDir, String rclone, String b2Target, int knownCloudGen) {
         if (b2Target == null || b2Target.isEmpty()) return 0.0;
+        if (!ensureFilterIntegrity(rootDir)) return Double.POSITIVE_INFINITY;
 
         // In-memory zero-egress short-circuit: If local generation matches cloud generation and world exists, egress is 0 MB
         int localGen = readLocalGeneration(rootDir);
@@ -3994,7 +4828,6 @@ public class ServerLauncher {
             return 0.0;
         }
 
-        ensureFilterIntegrity(rootDir);
         Path filterPath = rootDir.resolve("rclone-filter.txt");
         List<String> cmd = new ArrayList<>();
         cmd.add(rclone);
@@ -4006,11 +4839,13 @@ public class ServerLauncher {
             cmd.add(filterPath.toString());
         }
         cmd.add("--exclude");
-        cmd.add("config.json");
+        cmd.add("/config.json");
         cmd.add("--exclude");
-        cmd.add("[template]config.json");
+        cmd.add("/\\[template\\]config.json");
         cmd.add("--exclude");
-        cmd.add("*.template.json");
+        cmd.add("/[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("/*.template.json");
         cmd.add("--exclude");
         cmd.add("playit.toml");
         cmd.add("--exclude");
@@ -4082,41 +4917,62 @@ public class ServerLauncher {
         try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(destZipPath)))) {
             zos.setLevel(Deflater.DEFAULT_COMPRESSION);
 
-            // 1. Export world/ directory
-            Path worldDir = rootDir.resolve("world");
-            if (Files.exists(worldDir)) {
-                logger.accept("[Co-host Sync] Packaging world save data...");
-                addDirectoryToZip(worldDir, "world", zos, logger);
+            // 1. Export all world* dimensions (world, world_nether, world_the_end, world_*, etc.)
+            try (var stream = Files.list(rootDir)) {
+                List<Path> worldDirs = stream
+                        .filter(Files::isDirectory)
+                        .filter(p -> p.getFileName().toString().startsWith("world"))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .toList();
+                for (Path worldDir : worldDirs) {
+                    String dimName = worldDir.getFileName().toString();
+                    logger.accept("[Co-host Sync] Packaging " + dimName + "/ save data...");
+                    addDirectoryToZip(worldDir, dimName, zos, logger);
+                }
             }
 
-            // 2. Export plugins/ directory
+            // 2. Export Paper /config/ & /plugins/ directories (scrubbing legacy playit plugin artifacts)
+            Path configDir = rootDir.resolve("config");
+            if (Files.isDirectory(configDir)) {
+                logger.accept("[Co-host Sync] Packaging Paper server config/ overrides...");
+                addDirectoryToZip(configDir, "config", zos, logger);
+            }
             Path pluginsDir = rootDir.resolve("plugins");
             if (Files.exists(pluginsDir)) {
                 logger.accept("[Co-host Sync] Packaging plugins and configurations...");
                 addDirectoryToZip(pluginsDir, "plugins", zos, logger);
             }
 
-            // 3. Export bin/ directory executables
+            // 3. Export bin/ directory executables, Playit daemon, Rclone & core state
             Path coreDat = rootDir.resolve("bin").resolve("core.dat");
             if (Files.exists(coreDat)) {
                 logger.accept("[Co-host Sync] Packaging core.dat (Paper server runtime)...");
                 addFileToZip(coreDat, "bin/core.dat", zos);
             }
-            Path rcloneExe = rootDir.resolve("bin").resolve("rclone.exe");
-            if (Files.exists(rcloneExe)) {
-                logger.accept("[Co-host Sync] Packaging rclone.exe (Cloud sync binary)...");
-                addFileToZip(rcloneExe, "bin/rclone.exe", zos);
+            Path coreState = rootDir.resolve(PaperDownloader.CORE_STATE_RELATIVE_PATH);
+            if (Files.exists(coreState)) {
+                addFileToZip(coreState, PaperDownloader.CORE_STATE_RELATIVE_PATH, zos);
             }
-            Path iconIco = rootDir.resolve("bin").resolve("icon.ico");
-            if (Files.exists(iconIco)) {
-                addFileToZip(iconIco, "bin/icon.ico", zos);
+            String[] binHelpers = {"rclone.exe", "rclone", "playit.exe", "playit", "icon.ico"};
+            for (String binHelper : binHelpers) {
+                Path helperPath = rootDir.resolve("bin").resolve(binHelper);
+                if (Files.isRegularFile(helperPath)) {
+                    logger.accept("[Co-host Sync] Packaging bin/" + binHelper + "...");
+                    addFileToZip(helperPath, "bin/" + binHelper, zos);
+                }
+            }
+            Path toolsDir = rootDir.resolve("tools");
+            if (Files.isDirectory(toolsDir)) {
+                addDirectoryToZip(toolsDir, "tools", zos, logger);
             }
 
             // 4. Export configuration, executables and server properties (Excluding config.json to protect cloud keys)
             String[] configFiles = {
                     "server.properties", "server-icon.png", "spigot.yml",
-                    "bukkit.yml", "commands.yml", "ops.json", "whitelist.json", "banned-players.json",
-                    "banned-ips.json", "eula.txt", "LAUNCH_ORCHESTRATOR.bat", "START_SERVER.bat",
+                    "bukkit.yml", "commands.yml", "permissions.yml", "help.yml", "paper.yml", "wepif.yml",
+                    "ops.json", "whitelist.json", "banned-players.json", "banned-ips.json", "usercache.json",
+                    "eula.txt", "LAUNCH_ORCHESTRATOR.bat", "LAUNCH_ORCHESTRATOR.command", "LAUNCH_ORCHESTRATOR.sh",
+                    "START_SERVER.bat", "START_SERVER.command", "Setup_Desktop_Shortcut.bat", "Setup_Mac_App.command",
                     "rclone-filter.txt", "admin-dist-filter.txt", "MinecraftCluster.exe", "ServerLauncher.jar",
                     "playit.toml", ".cluster_session"
             };
@@ -4164,8 +5020,13 @@ public class ServerLauncher {
                     String rel = dir.relativize(path).toString().replace('\\', '/');
                     String entryName = baseEntryName + "/" + rel;
 
-                    // Skip temp and log files
-                    if (entryName.endsWith(".tmp") || entryName.endsWith(".log") || entryName.contains(".rclone-tmp")) {
+                    // Skip temp, lock, log, and legacy PlayIt plugin files
+                    String lowerEntry = entryName.toLowerCase(Locale.ROOT);
+                    String fileName = path.getFileName().toString().toLowerCase(Locale.ROOT);
+                    if (entryName.endsWith(".tmp") || entryName.endsWith(".log") || entryName.contains(".rclone-tmp")
+                            || "session.lock".equals(fileName)
+                            || ("plugins".equals(baseEntryName) && (lowerEntry.startsWith("plugins/playit-gg/")
+                                    || (!rel.contains("/") && fileName.contains("playit"))))) {
                         return;
                     }
 

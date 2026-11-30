@@ -1,46 +1,86 @@
-# Exclude local and cache directories
-- /backups/**
-- /bin/**
-- /cache/**
-- /logs/**
-- /.paper/**
-- /libraries/**
-- /versions/**
+# ========================================================
+# MC Cluster Orchestrator - Default-Deny Sync Filter
+# First matching rule wins (exclusions MUST precede includes)
+# ========================================================
 
-# Allow orchestrator self-updates from cloud
-+ /START_SERVER.bat
-+ /START_SERVER.command
-+ /rclone-filter.txt
-
-# Exclude local credentials, locks, metadata, and scripts
-- config.json
-- [template]config.json
-- *.template.json
-- .server_active.lock
+# 1. Strictly exclude local secrets, sessions, locks, caches, archives & runtime binaries first
+- /config.json
+- /\[template\]config.json
+- /[template]config.json
+- /*.template.json
+- playit.toml
+- *.toml
 - .cluster_session
+- .emergency_host.json
+- .lost_host_recovery.json
+- .server_active.lock
 - cluster.lock
 - session.lock
 - **/session.lock
 - remote_stop.signal
+- ServerLauncher.jar
 - ServerLauncher.jar.update
+- *.jar
 - *.update
+- *.tmp
+- *.log
+- *.zip
+- *.tar*
+- *.7z
+- *.rar
+- cohost-files*
+- *-cohost-files*
+- *.class
+- *.exe
+- *.lnk
+- /backups/**
+- /bin/**
+- /cache/**
+- /logs/**
+- /crash-reports/**
+- /.paper/**
+- /libraries/**
+- /versions/**
+- /tools/**
+- /windows/**
+- /mac-linux/**
+- /plugins/*playit*
+- /plugins/playit-gg/**
+
+# 2. Allow root startup wrappers before script exclusions
++ /START_SERVER.bat
++ /START_SERVER.command
++ /rclone-filter.txt
 - *.bat
 - *.sh
 - *.command
 - *.ps1
-- *.jar
-- *.zip
-- *.class
-- *.exe
-- *.lnk
-- /tools/**
-- /windows/**
-- /mac-linux/**
 - rclone-filter.txt
 
-# Exclude legacy Java PlayIt plugin artifacts
-- /plugins/*playit*
-- /plugins/playit-gg/**
+# 3. Allow-list cluster world data, plugins, and server configuration
++ /manifest.json
++ /world/**
++ /world_nether/**
++ /world_the_end/**
++ /world*/**
++ /plugins/**
++ /config/**
++ /server.properties
++ /bukkit.yml
++ /spigot.yml
++ /commands.yml
++ /permissions.yml
++ /help.yml
++ /paper.yml
++ /wepif.yml
++ /admin-dist-filter.txt
++ /ops.json
++ /whitelist.json
++ /banned-players.json
++ /banned-ips.json
++ /usercache.json
++ /eula.txt
++ /server-icon.png
 
-# Include everything else (world, plugins, configs, manifest.json)
-+ /**
+# 4. Default-deny everything else dropped in root or unapproved folders
+- *

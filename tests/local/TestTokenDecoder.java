@@ -37,7 +37,7 @@ public class TestTokenDecoder {
                 System.err.println("[ERROR] No config.json found to generate a fallback token. Exiting.");
                 return;
             }
-            System.out.println("[INFO] Generated Baseline Token: " + tokenInput);
+            System.out.println("[INFO] Generated Baseline Token: " + maskToken(tokenInput));
         }
 
         System.out.println("\n--------------------------------------------------------------------------------");
@@ -58,13 +58,16 @@ public class TestTokenDecoder {
         System.out.println("\n--------------------------------------------------------------------------------");
         System.out.println(" 3. EXTRACTED & SANITIZED CONFIGURATION FIELDS");
         System.out.println("--------------------------------------------------------------------------------");
-        System.out.printf("  * Bucket Name        : %s%n", config.bucket());
-        System.out.printf("  * Application Key ID : %s (Length: %d chars | Alphanumeric: %s)%n",
-                config.keyId(), config.keyId().length(), config.keyId().matches("^[a-zA-Z0-9]+$") ? "YES [CLEAN]" : "NO [DIRTY]");
-        System.out.printf("  * Application Key    : %s (Length: %d chars)%n", maskKey(config.appKey()), config.appKey().length());
+        System.out.printf("  * Bucket Name        : %s%n", redactSecret(config.bucket()));
+        System.out.printf("  * Application Key ID : %s (Alphanumeric: %s)%n",
+                redactSecret(config.keyId()), config.keyId().matches("^[a-zA-Z0-9]+$") ? "YES [CLEAN]" : "NO [DIRTY]");
+        System.out.printf("  * Application Key    : %s%n", redactSecret(config.appKey()));
         System.out.printf("  * Stale Timeout (Min): %d minutes%n", config.staleMinutes());
         System.out.printf("  * Bandwidth Limit    : %s%n", config.bandwidthLimit());
-        System.out.printf("  * Public Domain / IP : %s%n", config.domain() != null ? config.domain() : "(None provided)");
+        System.out.printf("  * Public Domain / IP : %s%n",
+                (config.domain() != null && !config.domain().isEmpty()) ? redactSecret(config.domain()) : "(None provided)");
+        System.out.printf("  * Auth / Tunnel Token: %s%n",
+                (config.token() != null && !config.token().isEmpty()) ? redactSecret(config.token()) : "(None provided)");
 
         System.out.println("\n--------------------------------------------------------------------------------");
         System.out.println(" 4. LIVE BACKBLAZE B2 AUTHENTICATION & MANIFEST PROBE");
@@ -137,8 +140,8 @@ public class TestTokenDecoder {
                 System.out.println("  [OK] Standard Base64 decode successful.");
             }
             String json = new String(bytes, StandardCharsets.UTF_8);
-            System.out.println("  [Payload JSON Preview]:");
-            System.out.println("    " + json);
+            System.out.println("  [Sanitized Payload Schema Preview]:");
+            System.out.println("    " + redactJsonPayload(json));
         } catch (Exception ex) {
             System.err.println("  [ERROR] Failed to decode raw Base64 payload: " + ex.getMessage());
         }
@@ -165,7 +168,7 @@ public class TestTokenDecoder {
         System.out.println("  * Rclone Binary: " + rclone);
 
         String b2Target = ServerLauncher.getB2Remote(config.bucket(), config.keyId(), config.appKey(), null);
-        System.out.println("  * B2 Remote Target: " + maskB2Target(b2Target));
+        System.out.println("  * B2 Remote Target: " + redactKnownSecrets(maskB2Target(b2Target), config));
 
         System.out.println("\n  [1/2] Probing Backblaze B2 root connectivity ('rclone lsd')...");
         ServerLauncher.CommandResult lsdRes = ServerLauncher.runCommand(15, rootDir, rclone, "lsd", b2Target);
@@ -174,10 +177,10 @@ public class TestTokenDecoder {
         } else {
             System.err.println("  [FAILED] Backblaze B2 authentication check failed (Exit code " + lsdRes.exitCode() + "):");
             if (!lsdRes.stderr().isEmpty()) {
-                System.err.println("    STDERR: " + lsdRes.stderr());
+                System.err.println("    STDERR: " + redactKnownSecrets(lsdRes.stderr(), config));
             }
             if (!lsdRes.stdout().isEmpty()) {
-                System.err.println("    STDOUT: " + lsdRes.stdout());
+                System.err.println("    STDOUT: " + redactKnownSecrets(lsdRes.stdout(), config));
             }
             return;
         }
@@ -211,10 +214,60 @@ public class TestTokenDecoder {
         }
     }
 
-    private static String maskKey(String key) {
-        if (key == null) return "null";
-        if (key.length() <= 8) return "********";
-        return key.substring(0, 4) + "..." + key.substring(key.length() - 4);
+    public static String maskToken(String tokenStr) {
+        if (tokenStr == null || tokenStr.isBlank()) return "(empty)";
+        String trimmed = tokenStr.trim();
+        return trimmed.startsWith(ClusterToken.PREFIX)
+                ? ClusterToken.PREFIX + "<redacted, " + (trimmed.length() - ClusterToken.PREFIX.length()) + " payload chars>"
+                : "<redacted, " + trimmed.length() + " chars>";
+    }
+
+    public static String redactSecret(String value) {
+        if (value == null) return "null";
+        if (value.isEmpty()) return "(empty)";
+        return "<redacted, " + value.length() + " chars>";
+    }
+
+    public static String redactJsonPayload(String json) {
+        if (json == null || json.isBlank()) return "(empty)";
+        MiniJson.JsonObject parsed = MiniJson.parseObject(json);
+        if (parsed == null) {
+            return "<unparseable payload redacted, " + json.length() + " chars>";
+        }
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (String key : parsed.keySet()) {
+            if (!first) sb.append(", ");
+            first = false;
+            Object val = parsed.get(key);
+            String lowerKey = key.toLowerCase(java.util.Locale.ROOT);
+            boolean sensitive = lowerKey.contains("bucket") || lowerKey.contains("key")
+                    || lowerKey.contains("secret") || lowerKey.contains("token")
+                    || lowerKey.contains("domain") || lowerKey.contains("pass");
+            sb.append('"').append(key).append("\": ");
+            if (val == null) {
+                sb.append("null");
+            } else if (sensitive) {
+                sb.append('"').append(redactSecret(val.toString())).append('"');
+            } else if (val instanceof Number || val instanceof Boolean) {
+                sb.append(val);
+            } else {
+                sb.append('"').append(val).append('"');
+            }
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String redactKnownSecrets(String text, ClusterToken.ClusterConfig cfg) {
+        if (text == null || cfg == null) return text;
+        String out = text;
+        for (String s : new String[]{cfg.appKey(), cfg.keyId(), cfg.token(), cfg.bucket(), cfg.domain()}) {
+            if (s != null && !s.isEmpty()) {
+                out = out.replace(s, "<redacted>");
+            }
+        }
+        return out;
     }
 
     private static String maskB2Target(String target) {

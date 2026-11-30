@@ -85,6 +85,7 @@ public class ClusterGUI extends JFrame {
     private ModernButton adminRemoteStopBtn;
     private ModernButton adminForceUnlockBtn;
     private JLabel adminGenLabel;
+    private JLabel adminCoreLabel;
     private JLabel adminCloudLabel;
     private ModernButton refreshCloudBtn;
 
@@ -120,6 +121,10 @@ public class ClusterGUI extends JFrame {
     private final AtomicBoolean isPollingCloud = new AtomicBoolean(false);
     private final AtomicBoolean isPollingEmergencyReservation = new AtomicBoolean(false);
     private final AtomicBoolean emergencyPushInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean coreUpdateInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean launchLeaseLost = new AtomicBoolean(false);
+    private final AtomicBoolean launchWorkerActive = new AtomicBoolean(false);
+    private final AtomicBoolean launchAborted = new AtomicBoolean(false);
     private volatile boolean emergencyPushAvailable = false;
 
     public ClusterGUI(Path rootDir) {
@@ -932,11 +937,11 @@ public class ClusterGUI extends JFrame {
         starterPackCard.add(textStack, BorderLayout.NORTH);
         starterPackCard.add(starterActions, BorderLayout.SOUTH);
 
-        // Section 2: Operational Controls (Remote Stop, Force Unlock, & Cloud Config Sync)
+        // Section 2: Operational Controls (Remote Stop, Force Unlock, Core Update, & Cloud Config Sync)
         ModernCard opsCard = new ModernCard();
-        opsCard.setLayout(new GridLayout(4, 1, 0, 10));
+        opsCard.setLayout(new GridLayout(5, 1, 0, 10));
         opsCard.setBorder(new EmptyBorder(14, 18, 14, 18));
-        opsCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 275));
+        opsCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 345));
 
         // Sub-Card A: Remote Stop
         JPanel stopRow = new JPanel(new BorderLayout(12, 0));
@@ -992,7 +997,7 @@ public class ClusterGUI extends JFrame {
         JLabel syncDistTitle = new JLabel("Push Server Runtime, Plugins & Configurations");
         syncDistTitle.setFont(new Font("Segoe UI", Font.BOLD, 12));
         syncDistTitle.setForeground(COLOR_TEXT_PRIMARY);
-        JLabel syncDistDesc = new JLabel("Uploads plugins/, server.properties, spigot/bukkit configs, and binaries to the cluster cloud.");
+        JLabel syncDistDesc = new JLabel("Uploads plugins/, server.properties, spigot/bukkit configs, and custom binaries to the cluster cloud.");
         syncDistDesc.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         syncDistDesc.setForeground(COLOR_TEXT_MUTED);
         syncDistInfo.add(syncDistTitle);
@@ -1000,6 +1005,27 @@ public class ClusterGUI extends JFrame {
 
         syncDistRow.add(adminSyncDistBtn, BorderLayout.WEST);
         syncDistRow.add(syncDistInfo, BorderLayout.CENTER);
+
+        // Sub-Card C2: Update / Switch Minecraft Server Core (PaperMC or Custom JAR)
+        JPanel updateCoreRow = new JPanel(new BorderLayout(12, 0));
+        updateCoreRow.setOpaque(false);
+        ModernButton adminUpdateCoreBtn = new ModernButton("UPDATE PAPER CORE", COLOR_EMERALD, Color.WHITE, 12, 8);
+        adminUpdateCoreBtn.setPreferredSize(new Dimension(240, 42));
+        adminUpdateCoreBtn.addActionListener(e -> handleUpdateCoreDialog(adminUpdateCoreBtn));
+
+        JPanel updateCoreInfo = new JPanel(new GridLayout(2, 1, 0, 2));
+        updateCoreInfo.setOpaque(false);
+        JLabel updateCoreTitle = new JLabel("Update / Switch Minecraft Server Core (PaperMC / Custom JAR)");
+        updateCoreTitle.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        updateCoreTitle.setForeground(COLOR_TEXT_PRIMARY);
+        JLabel updateCoreDesc = new JLabel("Upgrades bin/core.dat and pins its SHA-256 in cloud manifest.json, forcing co-hosts to match on next boot.");
+        updateCoreDesc.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        updateCoreDesc.setForeground(COLOR_TEXT_MUTED);
+        updateCoreInfo.add(updateCoreTitle);
+        updateCoreInfo.add(updateCoreDesc);
+
+        updateCoreRow.add(adminUpdateCoreBtn, BorderLayout.WEST);
+        updateCoreRow.add(updateCoreInfo, BorderLayout.CENTER);
 
         // Sub-Card D: Cloud Storage Cleanup
         JPanel cleanStorageRow = new JPanel(new BorderLayout(12, 0));
@@ -1025,24 +1051,30 @@ public class ClusterGUI extends JFrame {
         opsCard.add(stopRow);
         opsCard.add(unlockRow);
         opsCard.add(syncDistRow);
+        opsCard.add(updateCoreRow);
         opsCard.add(cleanStorageRow);
 
         // Section 3: World State & Storage Shortcuts
         ModernCard stateCard = new ModernCard();
         stateCard.setLayout(new BorderLayout(12, 0));
         stateCard.setBorder(new EmptyBorder(14, 18, 14, 18));
-        stateCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 95));
+        stateCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 118));
 
-        JPanel statsStack = new JPanel(new GridLayout(2, 1, 0, 4));
+        JPanel statsStack = new JPanel(new GridLayout(3, 1, 0, 4));
         statsStack.setOpaque(false);
         adminGenLabel = new JLabel("Active World Generation: Checking cloud status...");
         adminGenLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
         adminGenLabel.setForeground(COLOR_TEXT_PRIMARY);
 
+        adminCoreLabel = new JLabel("Server Core Binary: Checking bin/core.dat...");
+        adminCoreLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        adminCoreLabel.setForeground(COLOR_TEXT_MUTED);
+
         adminCloudLabel = new JLabel("Cloud Provider: Backblaze B2 (Isolated Bucket) | Anti-Collision OCC Active");
         adminCloudLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
         adminCloudLabel.setForeground(COLOR_TEXT_MUTED);
         statsStack.add(adminGenLabel);
+        statsStack.add(adminCoreLabel);
         statsStack.add(adminCloudLabel);
 
         JPanel folderActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
@@ -1107,6 +1139,28 @@ public class ClusterGUI extends JFrame {
             adminGenLabel.setToolTipText(cloudCheck.detailMessage());
             adminCloudLabel.setText("Cloud Error: " + cloudCheck.detailMessage());
             adminCloudLabel.setForeground(COLOR_ROSE);
+        }
+        if (adminCoreLabel != null) {
+            PaperDownloader.CoreMetadata localCore = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
+            String localSummary = localCore != null
+                    ? (localCore.isOfficialPaper()
+                            ? "Paper " + localCore.mcVersion() + " #" + localCore.paperBuild()
+                            : "Custom JAR" + (localCore.mcVersion() != null && !localCore.mcVersion().isEmpty() ? " (" + localCore.mcVersion() + ")" : ""))
+                    : "Not installed locally (downloads on boot)";
+            String cloudSha = cloudCheck.coreSha256() != null ? cloudCheck.coreSha256() : "";
+            String cloudVer = cloudCheck.mcVersion() != null ? cloudCheck.mcVersion() : "";
+            if (!cloudSha.isEmpty()) {
+                String cloudSummary = ("paper".equalsIgnoreCase(cloudCheck.coreSource()) && !cloudVer.isEmpty())
+                        ? "Paper " + cloudVer + (cloudCheck.paperBuild() > 0 ? " #" + cloudCheck.paperBuild() : "")
+                        : "Custom" + (!cloudVer.isEmpty() ? " (" + cloudVer + ")" : "");
+                boolean matches = localCore != null && cloudSha.equalsIgnoreCase(localCore.coreSha256());
+                String shortSha = cloudSha.substring(0, Math.min(8, cloudSha.length()));
+                adminCoreLabel.setText("Server Core: Local [" + localSummary + "] | Cloud Pin [" + cloudSummary + ", sha:" + shortSha + "]");
+                adminCoreLabel.setForeground(matches ? COLOR_EMERALD : COLOR_AMBER);
+            } else {
+                adminCoreLabel.setText("Server Core: Local [" + localSummary + "] | Cloud Pin: Unpinned (legacy manifest)");
+                adminCoreLabel.setForeground(COLOR_TEXT_MUTED);
+            }
         }
     }
 
@@ -1664,6 +1718,19 @@ public class ClusterGUI extends JFrame {
 
         JComboBox<String> versionCombo = new JComboBox<>(PaperDownloader.SUPPORTED_VERSIONS);
         styleDarkComboBox(versionCombo);
+        workerPool.submit(() -> {
+            java.util.List<String> dynamicVersions = PaperDownloader.fetchAvailableVersions();
+            if (dynamicVersions != null && !dynamicVersions.isEmpty()) {
+                SwingUtilities.invokeLater(() -> {
+                    Object currentSelection = versionCombo.getSelectedItem();
+                    DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>(dynamicVersions.toArray(new String[0]));
+                    versionCombo.setModel(model);
+                    if (currentSelection != null && dynamicVersions.contains(currentSelection.toString())) {
+                        versionCombo.setSelectedItem(currentSelection);
+                    }
+                });
+            }
+        });
 
         JRadioButton adoptRadio = new JRadioButton("ADOPT AN EXISTING SERVER (Convert local world, Paper server, and plugins)");
         adoptRadio.setForeground(COLOR_TEXT_PRIMARY);
@@ -1759,6 +1826,14 @@ public class ClusterGUI extends JFrame {
                     }
 
                     saveInitialConfig(bucket, keyId, appKey, host, "8G");
+                    SwingUtilities.invokeLater(() -> note.setText("Pinning cluster core version in cloud manifest..."));
+                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, null);
+                    if (!ServerLauncher.publishInitialManifestIfFresh(rootDir, rclone, b2Target, host)) {
+                        throw new IOException("Could not verify that the initial cloud manifest and server-core pin were published. "
+                                + "The local configuration was saved, but no co-host invite was issued. Check B2 connectivity and retry.");
+                    }
+
                     ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(bucket, keyId, appKey, 10, "10M", null, null);
                     String token = ClusterToken.encode(tokenCfg);
 
@@ -1833,7 +1908,7 @@ public class ClusterGUI extends JFrame {
         tokenField.setFont(new Font("Consolas", Font.PLAIN, 12));
         tokenField.setPreferredSize(new Dimension(0, 36));
 
-        JLabel joinFeedbackLbl = new JLabel("Paste your mc-cluster:// invite token provided by the admin");
+        JLabel joinFeedbackLbl = new JLabel("Paste your mc-cluster:// invite token provided by the admin (Paper server core auto-syncs on launch)");
         joinFeedbackLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         joinFeedbackLbl.setForeground(COLOR_TEXT_MUTED);
 
@@ -2046,9 +2121,33 @@ public class ClusterGUI extends JFrame {
     }
 
     private void launchServerSession() {
+        if (coreUpdateInProgress.get()) {
+            JOptionPane.showMessageDialog(this,
+                    "Wait for the server core update to finish before starting the cluster.",
+                    "Core Update In Progress", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         if (isServerRunning) return;
         isServerRunning = true;
         isServerStopping = false;
+        launchLeaseLost.set(false);
+        launchAborted.set(false);
+        launchWorkerActive.set(true);
+        ServerLauncher.prepareNewLaunchSession();
+        ServerLauncher.registerFailStopListener(reason -> {
+            launchLeaseLost.set(true);
+            SwingUtilities.invokeLater(() -> {
+                isServerStopping = true;
+                primaryActionBtn.setText("LEASE LOST - STOPPING...");
+                primaryActionBtn.setEnabled(false);
+                if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
+                    heartbeatScheduler.shutdownNow();
+                }
+                showServerStoppingRadarStatus();
+                appendConsoleLog("[FAIL-STOP] Cloud lease lost: " + reason);
+                appendConsoleLog("[FAIL-STOP] Halting Playit tunnel & Minecraft server; local recovery status will be reported after shutdown.");
+            });
+        });
         if (clusterSelector != null) clusterSelector.setEnabled(false);
 
         primaryActionBtn.setText("IGNITING ENGINE...");
@@ -2267,7 +2366,7 @@ public class ClusterGUI extends JFrame {
                     }, 0, heartbeatSec, TimeUnit.SECONDS);
                 }
 
-                // Milestone 3: World Sync & Anti-Split-Brain Gate
+                // Milestone 3: World Sync, Admin Distribution & Mandatory Core Binary Verification
                 updateMilestoneStep(2, "3. Verifying Cloud...", COLOR_AMBER, 55);
                 appendConsoleLog("[Step 3/5] Verifying cloud generation & assessing bandwidth...");
                 if (isEmergency) {
@@ -2341,9 +2440,39 @@ public class ClusterGUI extends JFrame {
                         appendConsoleLog(String.format("[B2 Sync] Inbound synchronization completed (%.1f MB).", estMb));
                         updateMilestoneStep(2, "3. Synchronized", COLOR_EMERALD, 65);
                     }
+
+                    // Mandatory Server Core Verification / Forced Update (runs even on 0 MB world bypass)
+                    updateMilestoneStep(2, "3. Verifying Core JAR...", COLOR_AMBER, 70);
+                    boolean coreSynced = ServerLauncher.ensureCoreBinarySynchronized(rootDir, rclone, b2Target, cloudCheck, this::appendConsoleLog);
+                    if (!coreSynced) {
+                        ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target);
+                        Files.deleteIfExists(lockPath);
+                        abortLaunch("SERVER CORE SYNCHRONIZATION FAILED (LAUNCH BLOCKED)\n\n" +
+                                "Could not acquire or SHA-256 verify bin/core.dat matching the cluster manifest.\n" +
+                                "Launch has been halted so this node does not run an incompatible or outdated Minecraft core.");
+                        return;
+                    }
+                    if (abortLaunchIfLeaseLost("after server core sync")) return;
+                    updateMilestoneStep(2, "3. Core Verified", COLOR_EMERALD, 75);
                 }
 
                 // Playit Sidecar Daemon
+                if (!Files.isRegularFile(rootDir.resolve("bin").resolve("core.dat"))) {
+                    abortLaunch("SERVER CORE MISSING (LAUNCH BLOCKED)\n\n" +
+                            "No bin/core.dat is available after cloud synchronization. Emergency and standalone launches require a locally installed server JAR.");
+                    return;
+                }
+                ServerLauncher.WorldStructureValidationResult structCheck = ServerLauncher.validateWorldStructureForSync(rootDir);
+                if (!structCheck.valid()) {
+                    appendConsoleLog("[STRUCTURE GUARD] " + structCheck.detailedMessage());
+                    if (!isEmergency && b2Target != null) {
+                        ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target);
+                    }
+                    Files.deleteIfExists(lockPath);
+                    abortLaunch("UNSYNCED DIRECTORY OR DIMENSION STRUCTURE (LAUNCH BLOCKED)\n\n" + structCheck.detailedMessage());
+                    return;
+                }
+                if (abortLaunchIfLeaseLost("before Playit startup")) return;
                 ServerLauncher.purgeLegacyPlayitPlugin(rootDir);
                 String playitBin = ServerLauncher.findPlayit(rootDir);
                 if (playitBin != null) {
@@ -2353,6 +2482,10 @@ public class ClusterGUI extends JFrame {
                         pb.directory(rootDir.toFile());
                         pb.redirectErrorStream(true);
                         activePlayitProcess = pb.start();
+                        ServerLauncher.registerActivePlayitProcess(activePlayitProcess);
+                        if (!ServerLauncher.isHostingSessionValidForLaunch(rootDir) || launchLeaseLost.get()) {
+                            ServerLauncher.failStopActiveHosting(rootDir, "Lease lost while Playit was starting.");
+                        }
                         Process startedPlayitProcess = activePlayitProcess;
                         workerPool.submit(() -> {
                             ServerLauncher.PlayitOutputFilter outputFilter = new ServerLauncher.PlayitOutputFilter();
@@ -2457,9 +2590,14 @@ public class ClusterGUI extends JFrame {
                 mcPb.directory(rootDir.toFile());
                 mcPb.redirectErrorStream(true);
 
+                if (abortLaunchIfLeaseLost("before Minecraft startup")) return;
                 ServerLauncher.applyHosterMotd(rootDir, localHost);
                 activeMcProcess = mcPb.start();
                 activeMcStdin = new BufferedWriter(new OutputStreamWriter(activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
+                ServerLauncher.registerActiveMcProcess(activeMcProcess, activeMcStdin);
+                if (!ServerLauncher.isHostingSessionValidForLaunch(rootDir) || launchLeaseLost.get()) {
+                    ServerLauncher.failStopActiveHosting(rootDir, "Lease lost while Minecraft was starting.");
+                }
 
                 SwingUtilities.invokeLater(() -> {
                     primaryActionBtn.setText("■  SAFE SHUTDOWN & CLOUD PUSH");
@@ -2493,15 +2631,48 @@ public class ClusterGUI extends JFrame {
                 activeMcProcess.waitFor();
                 cleanupPostShutdown(lockPath, rclone, b2Target, localHost, staleMin, bwLimit);
 
-            } catch (Exception ex) {
-                appendConsoleLog("[ERROR] Engine failure: " + ex.getMessage());
-                abortLaunch(ex.getMessage());
+            } catch (Throwable t) {
+                if (!launchAborted.get()) {
+                    String detail = t.getClass().getSimpleName()
+                            + (t.getMessage() != null && !t.getMessage().isBlank() ? ": " + t.getMessage() : "");
+                    appendConsoleLog("[ERROR] Engine failure: " + detail);
+                    abortLaunch(detail);
+                }
+            } finally {
+                launchWorkerActive.set(false);
             }
         });
     }
 
+    private boolean abortLaunchIfLeaseLost(String stage) {
+        if (launchAborted.get()) return true;
+        boolean sessionValid = ServerLauncher.isHostingSessionValidForLaunch(rootDir);
+        if (sessionValid && !launchLeaseLost.get()) return false;
+
+        boolean worldEmpty = ServerLauncher.isWorldEmpty(rootDir);
+        Path recoveryCopy = worldEmpty ? null : ServerLauncher.preserveLocalWorldAsRecovery(rootDir);
+        String recoveryStatus = worldEmpty
+                ? "No non-empty world was present to quarantine."
+                : recoveryCopy != null
+                        ? "A recovery copy was saved to " + recoveryCopy.toAbsolutePath() + "."
+                        : "The recovery copy could not be created; the original world remains in world/. Do not delete it.";
+        String reason = "CLOUD LEASE LOST DURING STARTUP\n\n" +
+                "The hosting lease was lost " + stage + ". Minecraft will not be allowed to continue starting.\n\n" +
+                recoveryStatus + "\n\nCloud upload and lock release were skipped to protect the cluster.";
+        appendConsoleLog("[FAIL-STOP] Launch cancelled at " + stage + ". " + recoveryStatus);
+        abortLaunch(reason);
+        return true;
+    }
+
     private void terminateServerSession() {
         if (!isServerRunning) return;
+        Process mcProc = activeMcProcess;
+        BufferedWriter mcStdin = activeMcStdin;
+        if (mcProc == null || !mcProc.isAlive() || mcStdin == null) {
+            appendConsoleLog("[GUI] PaperMC is not active yet; aborting startup and releasing cloud lock...");
+            abortLaunch("Launch cancelled before PaperMC started.", !launchWorkerActive.get(), false);
+            return;
+        }
         isServerStopping = true;
         primaryActionBtn.setText("SHUTTING DOWN...");
         primaryActionBtn.setEnabled(false);
@@ -2511,9 +2682,9 @@ public class ClusterGUI extends JFrame {
 
         workerPool.submit(() -> {
             try {
-                if (activeMcStdin != null) {
-                    activeMcStdin.write("stop\n");
-                    activeMcStdin.flush();
+                synchronized (mcStdin) {
+                    mcStdin.write("stop\n");
+                    mcStdin.flush();
                 }
             } catch (Exception ignored) {}
         });
@@ -2530,12 +2701,21 @@ public class ClusterGUI extends JFrame {
         if (activePlayitProcess != null && activePlayitProcess.isAlive()) {
             try {
                 activePlayitProcess.destroy();
-                activePlayitProcess.waitFor(5, TimeUnit.SECONDS);
+                if (!activePlayitProcess.waitFor(5, TimeUnit.SECONDS)) {
+                    activePlayitProcess.destroyForcibly();
+                    activePlayitProcess.waitFor(2, TimeUnit.SECONDS);
+                }
             } catch (Exception ignored) {}
         }
 
+        boolean lostSessionStop = ServerLauncher.hasDivergentMarker(rootDir);
+        boolean lostWorldNeedsBackup = lostSessionStop && !ServerLauncher.isWorldEmpty(rootDir);
         ServerLauncher.CleanupResult cleanupResult = ServerLauncher.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, bwLimit,
                 null, null, true);
+        activeMcProcess = null;
+        activePlayitProcess = null;
+        activeMcStdin = null;
+        ServerLauncher.clearActiveRuntimeProcesses();
 
         isServerRunning = false;
         isServerStopping = false;
@@ -2560,6 +2740,26 @@ public class ClusterGUI extends JFrame {
                 appendConsoleLog("[SUCCESS] Server stopped cleanly. Progress remains on this device; no cloud sync was configured.");
             } else if (cleanupResult == ServerLauncher.CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH) {
                 appendConsoleLog("[WARN] Server stopped and cloud lock released, but world progress was not pushed.");
+            } else if (cleanupResult == ServerLauncher.CleanupResult.FAILED_RECOVERY_BACKUP) {
+                appendConsoleLog("[FAIL-STOP] Cloud upload/release was skipped, and the recovery backup failed. The original world remains in world/; do not delete it.");
+                JOptionPane.showMessageDialog(this,
+                        "Your hosting session lost cloud lease ownership and was fail-stopped.\n\n" +
+                        "• Cloud upload and lock release were skipped to protect the cluster.\n" +
+                        "• The recovery backup could not be created.\n" +
+                        "• The original world remains in world/. Do not delete it; make a manual copy before recovery.",
+                        "Recovery Backup Failed", JOptionPane.ERROR_MESSAGE);
+            } else if (lostSessionStop) {
+                appendConsoleLog(lostWorldNeedsBackup
+                        ? "[FAIL-STOP] Session stopped due to lost cloud lease. Divergent world was quarantined into backups/ and NOT pushed."
+                        : "[FAIL-STOP] Session stopped due to lost cloud lease. No non-empty divergent world needed backup; cloud push/release was skipped.");
+                JOptionPane.showMessageDialog(this,
+                        "Your hosting session lost cloud lease ownership and was fail-stopped to prevent split-brain.\n\n" +
+                        "• Cloud upload and lock release were skipped to protect the cluster.\n" +
+                        (lostWorldNeedsBackup
+                                ? "• Your local world copy was quarantined safely inside backups/.\n"
+                                : "• No non-empty local world required quarantine.\n") +
+                        "• Restarting later will sync cleanly from Backblaze B2.",
+                        "Session Lease Lost (Fail-Stop)", JOptionPane.WARNING_MESSAGE);
             } else {
                 appendConsoleLog("[WARN] Server stopped, but cloud synchronization or lock release failed or was skipped.");
                 if (emergencySession) pollEmergencyReservationReachability();
@@ -2590,6 +2790,11 @@ public class ClusterGUI extends JFrame {
     }
 
     private void abortLaunch(String reason) {
+        abortLaunch(reason, true, false);
+    }
+
+    private void abortLaunch(String reason, boolean showDialog, boolean waitForLockRelease) {
+        launchAborted.set(true);
         isServerRunning = false;
         isServerStopping = false;
         if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
@@ -2620,26 +2825,18 @@ public class ClusterGUI extends JFrame {
         } catch (IOException e) {
             appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties after launch abort: " + e.getMessage());
         }
+        activeMcProcess = null;
+        activePlayitProcess = null;
+        activeMcStdin = null;
+        ServerLauncher.clearActiveRuntimeProcesses();
         String lockIdToRelease = ServerLauncher.getActiveLockId();
         if (lockIdToRelease != null && !lockIdToRelease.isEmpty()) {
-            workerPool.submit(() -> {
+            Future<?> releaseFuture = workerPool.submit(() -> releaseActiveCloudLockSync(lockIdToRelease));
+            if (waitForLockRelease) {
                 try {
-                    Files.deleteIfExists(rootDir.resolve(".server_active.lock"));
-                    Path cfg = rootDir.resolve("config.json");
-                    if (Files.exists(cfg)) {
-                        String json = Files.readString(cfg);
-                        String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
-                        String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
-                        String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                        if (bucket != null && keyId != null && appKey != null) {
-                            String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
-                            String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
-                            String rclone = ServerLauncher.findRclone(rootDir);
-                            ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target, lockIdToRelease);
-                        }
-                    }
+                    releaseFuture.get(8, TimeUnit.SECONDS);
                 } catch (Exception ignored) {}
-            });
+            }
         } else {
             try {
                 Files.deleteIfExists(rootDir.resolve(".server_active.lock"));
@@ -2651,8 +2848,29 @@ public class ClusterGUI extends JFrame {
             resetMilestones();
             invalidateCloudCache();
             refreshCloudLockStatus(true);
-            JOptionPane.showMessageDialog(this, "Could not start server:\n" + reason, "Launch Aborted", JOptionPane.WARNING_MESSAGE);
+            if (showDialog) {
+                JOptionPane.showMessageDialog(this, "Could not start server:\n" + reason, "Launch Aborted", JOptionPane.WARNING_MESSAGE);
+            }
         });
+    }
+
+    private void releaseActiveCloudLockSync(String lockIdToRelease) {
+        try {
+            Files.deleteIfExists(rootDir.resolve(".server_active.lock"));
+            Path cfg = rootDir.resolve("config.json");
+            if (Files.exists(cfg)) {
+                String json = Files.readString(cfg);
+                String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
+                String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
+                String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
+                if (bucket != null && keyId != null && appKey != null) {
+                    String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
+                    String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
+                    String rclone = ServerLauncher.findRclone(rootDir);
+                    ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target, lockIdToRelease);
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     private void dispatchConsoleCommand() {
@@ -3069,6 +3287,261 @@ public class ClusterGUI extends JFrame {
         });
     }
 
+    private void handleUpdateCoreDialog(ModernButton btn) {
+        if (isServerRunning) {
+            JOptionPane.showMessageDialog(this,
+                    "Stop the running Minecraft server before switching or updating bin/core.dat.",
+                    "Server Active", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        JDialog dialog = new JDialog(this, "Update / Switch Server Core (PaperMC / Custom JAR)", true);
+        dialog.setSize(520, 320);
+        dialog.setLocationRelativeTo(this);
+        dialog.getContentPane().setBackground(COLOR_BG_DARK);
+        dialog.setLayout(new BorderLayout(12, 12));
+        ((JPanel) dialog.getContentPane()).setBorder(new EmptyBorder(18, 22, 18, 22));
+
+        PaperDownloader.CoreMetadata currentMeta = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
+        String currentDesc = currentMeta != null
+                ? ("Current local core: " + (currentMeta.isOfficialPaper()
+                        ? "Paper " + currentMeta.mcVersion() + " Build #" + currentMeta.paperBuild()
+                        : "Custom JAR (" + currentMeta.mcVersion() + ")"))
+                : "Current local core: Missing (not yet installed)";
+
+        JLabel headerLbl = new JLabel("<html><b>" + currentDesc + "</b><br/>Choose a new PaperMC version (latest build) or browse a custom server JAR.</html>");
+        headerLbl.setForeground(COLOR_TEXT_PRIMARY);
+        headerLbl.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+
+        JRadioButton paperRadio = new JRadioButton("Official PaperMC Build (PaperMC Fill v3 API - Recommended)", true);
+        paperRadio.setForeground(COLOR_TEXT_PRIMARY);
+        paperRadio.setOpaque(false);
+
+        JComboBox<String> verCombo = new JComboBox<>(PaperDownloader.SUPPORTED_VERSIONS);
+        styleDarkComboBox(verCombo);
+        if (currentMeta != null && currentMeta.mcVersion() != null && !currentMeta.mcVersion().isEmpty()) {
+            verCombo.setSelectedItem(currentMeta.mcVersion());
+        }
+        workerPool.submit(() -> {
+            java.util.List<String> versions = PaperDownloader.fetchAvailableVersions();
+            if (versions != null && !versions.isEmpty()) {
+                SwingUtilities.invokeLater(() -> {
+                    Object sel = verCombo.getSelectedItem();
+                    verCombo.setModel(new DefaultComboBoxModel<>(versions.toArray(new String[0])));
+                    if (sel != null && versions.contains(sel.toString())) {
+                        verCombo.setSelectedItem(sel);
+                    }
+                });
+            }
+        });
+
+        JRadioButton customRadio = new JRadioButton("Custom Server JAR (Purpur / Fabric / Local Paper Build)");
+        customRadio.setForeground(COLOR_TEXT_PRIMARY);
+        customRadio.setOpaque(false);
+
+        ButtonGroup grp = new ButtonGroup();
+        grp.add(paperRadio);
+        grp.add(customRadio);
+
+        JPanel jarRow = new JPanel(new BorderLayout(8, 0));
+        jarRow.setOpaque(false);
+        JTextField jarPathField = createDarkTextField("Select .jar file...");
+        ModernButton browseJarBtn = new ModernButton("Browse...", COLOR_BG_CARD, COLOR_TEXT_PRIMARY, 11, 6);
+        browseJarBtn.addActionListener(ev -> {
+            JFileChooser fc = new JFileChooser(rootDir.toFile());
+            fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("Server JAR Files (*.jar)", "jar"));
+            if (fc.showOpenDialog(dialog) == JFileChooser.APPROVE_OPTION) {
+                jarPathField.setText(fc.getSelectedFile().getAbsolutePath());
+                customRadio.setSelected(true);
+            }
+        });
+        jarRow.add(jarPathField, BorderLayout.CENTER);
+        jarRow.add(browseJarBtn, BorderLayout.EAST);
+
+        JPanel bodyPanel = new JPanel(new GridLayout(4, 1, 0, 8));
+        bodyPanel.setOpaque(false);
+        bodyPanel.add(paperRadio);
+        bodyPanel.add(verCombo);
+        bodyPanel.add(customRadio);
+        bodyPanel.add(jarRow);
+
+        JPanel footerPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        footerPanel.setOpaque(false);
+        ModernButton cancelBtn = new ModernButton("Cancel", COLOR_BG_CARD, COLOR_TEXT_MUTED, 12, 6);
+        cancelBtn.addActionListener(ev -> dialog.dispose());
+        ModernButton applyBtn = new ModernButton("UPDATE & PUBLISH CORE", COLOR_EMERALD, Color.WHITE, 12, 8);
+
+        applyBtn.addActionListener(ev -> {
+            boolean usePaper = paperRadio.isSelected();
+            String chosenVer = verCombo.getSelectedItem() != null ? verCombo.getSelectedItem().toString().trim() : "";
+            String customJarText = jarPathField.getText().trim();
+            if (!usePaper && customJarText.isEmpty()) {
+                JOptionPane.showMessageDialog(dialog, "Please select a custom .jar file.", "Missing File", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (isServerRunning || !coreUpdateInProgress.compareAndSet(false, true)) {
+                JOptionPane.showMessageDialog(dialog,
+                        "Stop the running server and wait for any active core update before continuing.",
+                        "Cluster Busy", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            dialog.dispose();
+
+            if (clusterSelector != null) clusterSelector.setEnabled(false);
+            btn.setEnabled(false);
+            btn.setText("UPDATING CORE...");
+            appendConsoleLog("[CORE UPDATE] Starting administrative server core update...");
+
+            workerPool.submit(() -> {
+                ScheduledExecutorService maintenanceHeartbeat = null;
+                boolean maintenanceLockAcquired = false;
+                String maintenanceLockId = null;
+                String maintenanceRclone = null;
+                String maintenanceB2Target = null;
+                AtomicBoolean maintenanceLeaseLost = new AtomicBoolean(false);
+                PaperDownloader.CoreMetadata publishedMeta = null;
+                String failureMessage = null;
+                try {
+                    Path cfg = rootDir.resolve("config.json");
+                    if (!Files.exists(cfg)) {
+                        throw new IOException("config.json is missing. Cannot determine the cluster target.");
+                    }
+                    String json = Files.readString(cfg);
+                    String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
+                    String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
+                    String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
+                    String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
+                    int staleMin = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 12);
+                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
+                    maintenanceRclone = rclone;
+                    maintenanceB2Target = b2Target;
+                    String maintenanceHost = ServerLauncher.getHostName();
+
+                    if (!ServerLauncher.acquireCloudLock(rootDir, rclone, b2Target, maintenanceHost, staleMin,
+                            ServerLauncher.getEffectiveHeartbeatSeconds(staleMin, 30))) {
+                        throw new IOException("Could not acquire and verify the cluster maintenance lock. "
+                                + "Another host may be active, or cloud lock status could not be verified. "
+                                + "Request Remote Stop and retry after the host has shut down.");
+                    }
+                    maintenanceLockAcquired = true;
+                    maintenanceLockId = ServerLauncher.getActiveLockId();
+                    ServerLauncher.registerFailStopListener(reason -> {
+                        maintenanceLeaseLost.set(true);
+                        appendConsoleLog("[CORE UPDATE] Maintenance lease lost: " + reason);
+                    });
+                    int heartbeatSeconds = ServerLauncher.getEffectiveHeartbeatSeconds(staleMin, 30);
+                    maintenanceHeartbeat = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                        Thread thread = new Thread(runnable, "core-update-lease-heartbeat");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+                    ScheduledExecutorService heartbeatScheduler = maintenanceHeartbeat;
+                    heartbeatScheduler.scheduleAtFixedRate(() -> {
+                        if (!ServerLauncher.renewHostingLease(rootDir, rclone, b2Target, maintenanceHost)) {
+                            maintenanceLeaseLost.set(true);
+                        }
+                    }, heartbeatSeconds, heartbeatSeconds, TimeUnit.SECONDS);
+
+                    PaperDownloader.CoreMetadata newMeta;
+                    if (usePaper) {
+                        newMeta = PaperDownloader.downloadPaperBuild(rootDir, chosenVer, -1, null, this::appendConsoleLog);
+                    } else {
+                        newMeta = PaperDownloader.installCustomCoreJar(rootDir, Paths.get(customJarText), null, this::appendConsoleLog);
+                    }
+
+                    ServerLauncher.HostingSession session = ServerLauncher.getCurrentSession();
+                    if (maintenanceLeaseLost.get() || session == null
+                            || session.getState() != ServerLauncher.SessionState.ACTIVE
+                            || !session.isLeaseValid()) {
+                        throw new IOException("The cluster maintenance lease was lost during the core download. "
+                                + "The core was not published; the cloud reservation was retained for safety.");
+                    }
+                    if (!ServerLauncher.publishAdminUpdate(rootDir, rclone, b2Target)) {
+                        throw new IOException("The local core changed, but publishing the core pin to Backblaze B2 failed.");
+                    }
+                    publishedMeta = newMeta;
+                    appendConsoleLog("[CORE UPDATE] Pinned new server core ("
+                            + (newMeta.isOfficialPaper() ? "Paper " + newMeta.mcVersion() + " #" + newMeta.paperBuild() : "Custom JAR")
+                            + ") to cloud manifest.json.");
+                } catch (Exception ex) {
+                    failureMessage = ex.getMessage();
+                    appendConsoleLog("[ERROR] Core update failed: " + failureMessage);
+                } finally {
+                    boolean heartbeatStopped = true;
+                    if (maintenanceHeartbeat != null) {
+                        maintenanceHeartbeat.shutdownNow();
+                        try {
+                            heartbeatStopped = maintenanceHeartbeat.awaitTermination(20, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            heartbeatStopped = false;
+                        }
+                    }
+
+                    boolean maintenanceLockReleased = !maintenanceLockAcquired;
+                    if (maintenanceLockAcquired) {
+                        ServerLauncher.HostingSession session = ServerLauncher.getCurrentSession();
+                        if (!heartbeatStopped || maintenanceLeaseLost.get() || session == null
+                                || session.getState() != ServerLauncher.SessionState.ACTIVE
+                                || !session.isLeaseValid()) {
+                            appendConsoleLog("[CORE UPDATE] Maintenance lock was retained because its heartbeat/ownership was not verified.");
+                        } else {
+                            maintenanceLockReleased = ServerLauncher.releaseCloudLock(
+                                    rootDir, maintenanceRclone, maintenanceB2Target, maintenanceLockId);
+                            if (maintenanceLockReleased) {
+                                ServerLauncher.clearCurrentSession();
+                                ServerLauncher.clearActiveRuntimeProcesses();
+                            } else {
+                                appendConsoleLog("[CORE UPDATE] Could not verify maintenance lock release; the cluster may remain locked until the lease expires.");
+                            }
+                        }
+                    }
+
+                    coreUpdateInProgress.set(false);
+                    PaperDownloader.CoreMetadata completedMeta = publishedMeta;
+                    String completedFailure = failureMessage;
+                    boolean completedLockAcquired = maintenanceLockAcquired;
+                    boolean completedLockReleased = maintenanceLockReleased;
+                    SwingUtilities.invokeLater(() -> {
+                        btn.setText("UPDATE PAPER CORE");
+                        btn.setEnabled(true);
+                        if (clusterSelector != null) clusterSelector.setEnabled(true);
+                        if (completedLockAcquired) {
+                            invalidateCloudCache();
+                            refreshCloudLockStatus(true);
+                        }
+                        if (completedMeta != null) {
+                            String coreDescription = completedMeta.isOfficialPaper()
+                                    ? "Active Core: Paper " + completedMeta.mcVersion() + " Build #" + completedMeta.paperBuild() + "\n"
+                                    : "Active Core: Custom JAR (" + completedMeta.coreSha256().substring(0, 8) + "...)\n";
+                            String message = "Server core updated and pinned in cloud manifest.json.\n"
+                                    + coreDescription
+                                    + "\nAll co-hosts will sync this exact JAR before their next boot.";
+                            if (!completedLockReleased) {
+                                message += "\n\nWARNING: The maintenance lock release was not verified. Do not start another host until the cluster lock is confirmed clear.";
+                            }
+                            JOptionPane.showMessageDialog(this, message,
+                                    completedLockReleased ? "Core Update Published" : "Core Published; Lock Retained",
+                                    completedLockReleased ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
+                        } else if (completedFailure != null) {
+                            JOptionPane.showMessageDialog(this, "Core update failed:\n" + completedFailure,
+                                    "Core Update Error", JOptionPane.ERROR_MESSAGE);
+                        }
+                    });
+                }
+            });
+        });
+
+        footerPanel.add(cancelBtn);
+        footerPanel.add(applyBtn);
+
+        dialog.add(headerLbl, BorderLayout.NORTH);
+        dialog.add(bodyPanel, BorderLayout.CENTER);
+        dialog.add(footerPanel, BorderLayout.SOUTH);
+        dialog.setVisible(true);
+    }
+
     private void handlePublishAdminDistribution(ModernButton btn) {
         int confirm = JOptionPane.showConfirmDialog(this,
                 "This will upload your local plugins/, server.properties, spigot/bukkit configs,\n" +
@@ -3369,19 +3842,42 @@ public class ClusterGUI extends JFrame {
     }
 
     private void handleWindowClose() {
-        if (liveRadarTimer != null) {
-            try { liveRadarTimer.stop(); } catch (Exception ignored) {}
-        }
-        if (isServerRunning) {
-            int confirm = JOptionPane.showConfirmDialog(this,
-                    "Minecraft server is actively running!\nClosing the window will shut down the server and sync your world to the cloud.\n\nExit now?",
-                    "Server Active", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
-            if (confirm == JOptionPane.YES_OPTION) {
-                terminateServerSession();
+        if (!isServerRunning) {
+            if (liveRadarTimer != null) {
+                try { liveRadarTimer.stop(); } catch (Exception ignored) {}
             }
-        } else {
             dispose();
             System.exit(0);
+            return;
+        }
+        Process mcProc = activeMcProcess;
+        if (mcProc == null || !mcProc.isAlive() || activeMcStdin == null) {
+            int confirm = JOptionPane.showConfirmDialog(this,
+                    "PaperMC is not actively running yet (startup is still in progress or stalled).\n"
+                    + "Closing now will abort the launch, release any acquired cloud lock, and exit.\n\nExit now?",
+                    "Cancel Launch & Exit", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (confirm == JOptionPane.YES_OPTION) {
+                if (liveRadarTimer != null) {
+                    try { liveRadarTimer.stop(); } catch (Exception ignored) {}
+                }
+                workerPool.submit(() -> {
+                    abortLaunch("Launch cancelled via window close before PaperMC started.", false, true);
+                    SwingUtilities.invokeLater(() -> {
+                        dispose();
+                        System.exit(0);
+                    });
+                });
+            }
+            return;
+        }
+        int confirm = JOptionPane.showConfirmDialog(this,
+                "Minecraft server is actively running!\nClosing the window will shut down the server and sync your world to the cloud.\n\nExit now?",
+                "Server Active", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (confirm == JOptionPane.YES_OPTION) {
+            if (liveRadarTimer != null) {
+                try { liveRadarTimer.stop(); } catch (Exception ignored) {}
+            }
+            terminateServerSession();
         }
     }
 

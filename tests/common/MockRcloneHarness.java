@@ -16,6 +16,8 @@ public class MockRcloneHarness {
     public static final Path LOCK_VERSION_FILE = Paths.get(TMP, "mc_mock_lock_version.txt");
     // Interleaved-successor hook: if present, its contents replace the lock file on the NEXT rcat write
     public static final Path LOCK_REPLACE_ON_WRITE_FILE = Paths.get(TMP, "mc_mock_lock_replace.json");
+    // Dist channel core.dat backing file (simulates b2Target/dist/bin/core.dat)
+    public static final Path DIST_CORE_FILE = Paths.get(TMP, "mc_mock_dist_core.dat");
 
     public static void setup() throws IOException {
         reset();
@@ -38,6 +40,7 @@ public class MockRcloneHarness {
         if (Files.exists(MANIFEST_FILE)) Files.delete(MANIFEST_FILE);
         if (Files.exists(LOCK_VERSION_FILE)) Files.delete(LOCK_VERSION_FILE);
         if (Files.exists(LOCK_REPLACE_ON_WRITE_FILE)) Files.delete(LOCK_REPLACE_ON_WRITE_FILE);
+        if (Files.exists(DIST_CORE_FILE)) Files.delete(DIST_CORE_FILE);
     }
 
     public static void teardown() {
@@ -49,6 +52,7 @@ public class MockRcloneHarness {
             if (Files.exists(MANIFEST_FILE)) Files.delete(MANIFEST_FILE);
             if (Files.exists(LOCK_VERSION_FILE)) Files.delete(LOCK_VERSION_FILE);
             if (Files.exists(LOCK_REPLACE_ON_WRITE_FILE)) Files.delete(LOCK_REPLACE_ON_WRITE_FILE);
+            if (Files.exists(DIST_CORE_FILE)) Files.delete(DIST_CORE_FILE);
             if (Files.exists(BAT_FILE)) Files.delete(BAT_FILE);
         } catch (Exception ignored) {}
     }
@@ -186,10 +190,35 @@ public class MockRcloneHarness {
                         if (Files.exists(LOCK_FILE)) {
                             System.out.println("cluster.lock");
                         }
+                    } else if (fullInvocation.contains("/dist/bin") && fullInvocation.contains("core.dat")) {
+                        if (Files.exists(DIST_CORE_FILE)) {
+                            System.out.println("core.dat");
+                        }
+                    }
+                } else if ("copyto".equals(cmd)) {
+                    String src = args.length > 1 ? args[1] : "";
+                    String dest = args.length > 2 ? args[2] : "";
+                    if (dest.endsWith("/dist/bin/core.dat")) {
+                        if (rules.containsKey("distCoreUploadExitCode")) {
+                            System.exit(Integer.parseInt(rules.getProperty("distCoreUploadExitCode")));
+                        }
+                        Files.copy(Paths.get(src), DIST_CORE_FILE, StandardCopyOption.REPLACE_EXISTING);
+                    } else if (src.endsWith("/dist/bin/core.dat")) {
+                        if (!Files.exists(DIST_CORE_FILE)) {
+                            System.err.println("Object not found");
+                            System.exit(3);
+                        }
+                        Path destPath = Paths.get(dest);
+                        if (destPath.getParent() != null) Files.createDirectories(destPath.getParent());
+                        Files.copy(DIST_CORE_FILE, destPath, StandardCopyOption.REPLACE_EXISTING);
                     }
                 } else if ("cat".equals(cmd)) {
                     String target = args.length > 1 ? args[1] : "";
                     if (target.contains("manifest.json")) {
+                        if ("true".equalsIgnoreCase(rules.getProperty("manifestMissing")) && !Files.exists(MANIFEST_FILE)) {
+                            System.err.println("Object not found");
+                            System.exit(3);
+                        }
                         if (Files.exists(MANIFEST_FILE)) {
                             System.out.println(Files.readString(MANIFEST_FILE, StandardCharsets.UTF_8).trim());
                         } else {

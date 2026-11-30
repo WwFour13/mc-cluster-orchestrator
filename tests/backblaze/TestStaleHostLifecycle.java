@@ -1,9 +1,17 @@
+import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class TestStaleHostLifecycle {
 
@@ -229,6 +237,162 @@ public class TestStaleHostLifecycle {
                 System.out.println("  ✓ PASS: Repeated and concurrent failStopActiveHosting() invocations are idempotent");
             } else {
                 System.err.println("  ✗ FAIL: Idempotency failed for session state!");
+                failures++;
+            }
+
+            // Case 11: Registered external (GUI) child processes and fail-stop listener fire cleanly on heartbeat loss
+            MockRcloneHarness.reset();
+            Files.deleteIfExists(tempServerDir.resolve(".lost_host_recovery.json"));
+            ServerLauncher.prepareNewLaunchSession();
+            AtomicBoolean mockPlayitDestroyed = new AtomicBoolean(false);
+            AtomicBoolean mockMcRunning = new AtomicBoolean(true);
+            StringWriter mcStdinBuffer = new StringWriter();
+            AtomicInteger listenerInvocations = new AtomicInteger(0);
+
+            Process mockPlayit = new Process() {
+                @Override public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
+                @Override public InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public int waitFor() { return 0; }
+                @Override public boolean waitFor(long timeout, TimeUnit unit) { return true; }
+                @Override public int exitValue() { return 0; }
+                @Override public void destroy() { mockPlayitDestroyed.set(true); }
+                @Override public Process destroyForcibly() { mockPlayitDestroyed.set(true); return this; }
+                @Override public boolean isAlive() { return !mockPlayitDestroyed.get(); }
+            };
+            Process mockMc = new Process() {
+                @Override public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
+                @Override public InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public int waitFor() { return 0; }
+                @Override public boolean waitFor(long timeout, TimeUnit unit) { return !mockMcRunning.get(); }
+                @Override public int exitValue() { return 0; }
+                @Override public void destroy() { mockMcRunning.set(false); }
+                @Override public Process destroyForcibly() { mockMcRunning.set(false); return this; }
+                @Override public boolean isAlive() { return mockMcRunning.get(); }
+            };
+
+            ServerLauncher.HostingSession guiSession = new ServerLauncher.HostingSession("lock-gui-registered", "HostAlpha", 12, 300);
+            ServerLauncher.setCurrentSession(guiSession);
+            ServerLauncher.registerActivePlayitProcess(mockPlayit);
+            ServerLauncher.registerActiveMcProcess(mockMc, new BufferedWriter(mcStdinBuffer));
+            ServerLauncher.registerFailStopListener(reason -> listenerInvocations.incrementAndGet());
+
+            MockRcloneHarness.setLockJson(String.format("{\"host\":\"CompetingHost\",\"lock_id\":\"foreign-gui-lock\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
+            boolean guiLeaseLost = !ServerLauncher.renewHostingLease(tempServerDir, mockRclone, b2Target, "HostAlpha");
+            long waitDeadline = System.currentTimeMillis() + 2000L;
+            while (listenerInvocations.get() == 0 && System.currentTimeMillis() < waitDeadline) {
+                try { Thread.sleep(20); } catch (InterruptedException ignored) {}
+            }
+            // Repeated fail-stop call should not double-fire listener
+            ServerLauncher.failStopActiveHosting(tempServerDir, "Duplicate after listener fire");
+            try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+
+            String sentCommands = mcStdinBuffer.toString();
+            if (guiLeaseLost && guiSession.getState() == ServerLauncher.SessionState.LOST
+                    && mockPlayitDestroyed.get()
+                    && sentCommands.contains("kick @a") && sentCommands.contains("stop")
+                    && listenerInvocations.get() == 1) {
+                System.out.println("  ✓ PASS: External (GUI) Playit + Paper handles and single-fire listener triggered cleanly on LOST lease");
+            } else {
+                System.err.println("  ✗ FAIL: External fail-stop registration failed (lost=" + guiLeaseLost
+                        + ", playit=" + mockPlayitDestroyed.get()
+                        + ", listener=" + listenerInvocations.get()
+                        + ", stdin=" + sentCommands.replace("\n", "\\n") + ")");
+                failures++;
+            }
+
+            // Case 11b: A lease lost before the Minecraft process is launched must close the launch gate
+            ServerLauncher.prepareNewLaunchSession();
+            Files.deleteIfExists(tempServerDir.resolve(".lost_host_recovery.json"));
+            ServerLauncher.HostingSession preLaunchLostSession =
+                    new ServerLauncher.HostingSession("lock-prelaunch-lost", "HostAlpha", 12, 300);
+            ServerLauncher.setCurrentSession(preLaunchLostSession);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"CompetingHost\",\"lock_id\":\"foreign-prelaunch-lock\",\"released\":false,\"timestamp\":\"%s\"}",
+                    nowIso));
+            boolean preLaunchHeartbeatRejected = !ServerLauncher.renewHostingLease(
+                    tempServerDir, mockRclone, b2Target, "HostAlpha");
+            AtomicBoolean minecraftStartAttempted = new AtomicBoolean(false);
+            if (ServerLauncher.isHostingSessionValidForLaunch(tempServerDir)) {
+                minecraftStartAttempted.set(true);
+            }
+            if (preLaunchHeartbeatRejected && !minecraftStartAttempted.get()) {
+                System.out.println("  ✓ PASS: Lost lease before Paper startup closed the final launch gate");
+            } else {
+                System.err.println("  ✗ FAIL: Lost pre-launch heartbeat did not close the Paper start gate (heartbeatRejected="
+                    + preLaunchHeartbeatRejected + ", startAttempted=" + minecraftStartAttempted.get() + ")");
+                failures++;
+            }
+
+            // Case 11c: Fail-stop cleanup reports when the local recovery copy could not be created
+            Path backupFailureRoot = Files.createTempDirectory("mc-recovery-backup-failure-");
+            Path backupFailureWorld = Files.createDirectories(backupFailureRoot.resolve("world"));
+            Files.writeString(backupFailureWorld.resolve("level.dat"), "test divergent world", StandardCharsets.UTF_8);
+            Files.writeString(backupFailureRoot.resolve("backups"), "prevent backup directory creation", StandardCharsets.UTF_8);
+            ServerLauncher.markLocalWorldDivergent(backupFailureRoot, "Simulated backup failure", "lock-backup-failure");
+            ServerLauncher.prepareNewLaunchSession();
+            ServerLauncher.setCurrentSession(new ServerLauncher.HostingSession(
+                    "lock-backup-failure", "HostAlpha", 12, 300));
+            ServerLauncher.getCurrentSession().transitionToLost("Simulated backup failure.");
+            MockRcloneHarness.reset();
+            ServerLauncher.CleanupResult backupFailureResult = ServerLauncher.cleanup(
+                    backupFailureRoot, backupFailureRoot.resolve(".server_active.lock"),
+                    mockRclone, b2Target, "HostAlpha", 12, "10M", null, null, true);
+            if (backupFailureResult == ServerLauncher.CleanupResult.FAILED_RECOVERY_BACKUP
+                    && Files.exists(backupFailureWorld.resolve("level.dat"))) {
+                System.out.println("  ✓ PASS: Cleanup reports failed recovery backup and retains the original world");
+            } else {
+                System.err.println("  ✗ FAIL: Recovery backup failure was not reported accurately (result="
+                    + backupFailureResult + ")");
+                failures++;
+            }
+            ServerLauncher.clearCurrentSession();
+            try (java.util.stream.Stream<Path> walk = Files.walk(backupFailureRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { Files.deleteIfExists(path); } catch (IOException ignored) {}
+                });
+            }
+
+            // Case 12: Multi-session GUI lifecycle reset allows consecutive cleanups
+            ServerLauncher.prepareNewLaunchSession();
+            ServerLauncher.clearCurrentSession();
+            Files.deleteIfExists(tempServerDir.resolve(".lost_host_recovery.json"));
+            ServerLauncher.CleanupResult firstCycle = ServerLauncher.cleanup(
+                    tempServerDir, tempServerDir.resolve(".server_active.lock"), null, null,
+                    "HostAlpha", 12, "10M", null, null, true);
+            ServerLauncher.prepareNewLaunchSession();
+            ServerLauncher.CleanupResult secondCycle = ServerLauncher.cleanup(
+                    tempServerDir, tempServerDir.resolve(".server_active.lock"), null, null,
+                    "HostAlpha", 12, "10M", null, null, true);
+            if (firstCycle == ServerLauncher.CleanupResult.LOCAL_ONLY
+                    && secondCycle == ServerLauncher.CleanupResult.LOCAL_ONLY) {
+                System.out.println("  ✓ PASS: prepareNewLaunchSession() cleanly resets cleanup state across sequential sessions");
+            } else {
+                System.err.println("  ✗ FAIL: Sequential cleanup failed after prepareNewLaunchSession (first=" + firstCycle + ", second=" + secondCycle + ")");
+                failures++;
+            }
+
+            // Case 13: Final teardown push omits --bwlimit while mid-game / non-teardown push retains it
+            MockRcloneHarness.reset();
+            ServerLauncher.HostingSession bwSession = new ServerLauncher.HostingSession("lock-bw-check", "HostAlpha", 12, 300);
+            ServerLauncher.setCurrentSession(bwSession);
+            Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":27}", StandardCharsets.UTF_8);
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":27,\"last_host\":\"HostAlpha\",\"min_orchestrator_version\":\"2.1.13\"}");
+            boolean finalTeardownOk = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, "10M", true);
+            String finalCopyCmd = MockRcloneHarness.getRecordedInvocations().stream()
+                    .filter(inv -> inv.startsWith("copy")).findFirst().orElse("");
+            MockRcloneHarness.reset();
+            Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":27}", StandardCharsets.UTF_8);
+            boolean nonTeardownOk = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, "10M", false);
+            String nonTeardownCmd = MockRcloneHarness.getRecordedInvocations().stream()
+                    .filter(inv -> inv.startsWith("copy")).findFirst().orElse("");
+            if (finalTeardownOk && !finalCopyCmd.contains("--bwlimit")
+                    && nonTeardownOk && nonTeardownCmd.contains("--bwlimit 10M")) {
+                System.out.println("  ✓ PASS: Final shutdown push omits '--bwlimit' while mid-game/CLI non-teardown push enforces it");
+            } else {
+                System.err.println("  ✗ FAIL: Bandwidth cap teardown condition failed! (finalCmd=" + finalCopyCmd + ", midCmd=" + nonTeardownCmd + ")");
                 failures++;
             }
 

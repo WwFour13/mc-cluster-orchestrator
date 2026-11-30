@@ -3,10 +3,13 @@
 # Used by 'publish-update' and 'syncAdminDistribution'
 # ========================================================
 
-# Exclude local secrets, sessions, locks, and world data
-- config.json
-- [template]config.json
-- *.template.json
+# Exclude local secrets, sessions, locks, caches, and world data
+- /config.json
+- /\[template\]config.json
+- /[template]config.json
+- /*.template.json
+- playit.toml
+- *.toml
 - .server_active.lock
 - .cluster_session
 - cluster.lock
@@ -14,16 +17,23 @@
 - **/session.lock
 - remote_stop.signal
 - /world/**
+- /world*/**
 - /backups/**
+- /bin/**
 - /cache/**
 - /logs/**
+- /crash-reports/**
 - /.paper/**
 - /libraries/**
 - /versions/**
+- *.tmp
+- *.log
 - *.update
 - /ServerLauncher.jar
+- /plugins/*playit*
+- /plugins/playit-gg/**
 
-# Include runtime executables, scripts, plugins, and configs
+# Include runtime scripts, plugins, and configs
 + /LAUNCH_ORCHESTRATOR.bat
 + /LAUNCH_ORCHESTRATOR.command
 + /LAUNCH_ORCHESTRATOR.sh
@@ -37,6 +47,10 @@
 + /spigot.yml
 + /bukkit.yml
 + /commands.yml
++ /permissions.yml
++ /help.yml
++ /paper.yml
++ /wepif.yml
 + /config/**
 + /plugins/**
 + /tools/**

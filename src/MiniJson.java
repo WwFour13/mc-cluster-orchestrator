@@ -223,6 +223,18 @@ public class MiniJson {
         throw new ParseException("Expected JSON object but got: " + (parsed != null ? parsed.getClass().getSimpleName() : "null"));
     }
 
+    @SuppressWarnings("unchecked")
+    public static List<Object> parseArrayStrict(String text) throws ParseException {
+        if (text == null) throw new ParseException("Input is null");
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) throw new ParseException("Input is empty");
+        Object parsed = new Parser(trimmed, true).parseTopLevel();
+        if (parsed instanceof List<?> list) {
+            return (List<Object>) list;
+        }
+        throw new ParseException("Expected JSON array but got: " + (parsed != null ? parsed.getClass().getSimpleName() : "null"));
+    }
+
     private static class Parser {
         private final String src;
         private final int len;
