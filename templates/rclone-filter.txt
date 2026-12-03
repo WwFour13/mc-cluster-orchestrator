@@ -47,9 +47,7 @@
 - /plugins/*playit*
 - /plugins/playit-gg/**
 
-# 2. Allow root startup wrappers before script exclusions
-+ /START_SERVER.bat
-+ /START_SERVER.command
+# 2. Allow strict sync filter itself before script exclusions
 + /rclone-filter.txt
 - *.bat
 - *.sh

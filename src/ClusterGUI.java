@@ -165,8 +165,20 @@ public class ClusterGUI extends JFrame {
 
         initGitHubUpdatePolling();
         checkJava25OnStartup();
+        ensureToolsOnStartupAsync();
         ServerLauncher.purgeLegacyPlayitPlugin(rootDir);
         initLiveRadarPolling();
+    }
+
+    private void ensureToolsOnStartupAsync() {
+        workerPool.submit(() -> ToolDownloader.ensureToolsInstalled(
+                rootDir, msg -> SwingUtilities.invokeLater(() -> appendConsoleLog(msg))));
+    }
+
+    private String ensureAndFindRclone(Path workspace) {
+        ToolDownloader.ensureRcloneInstalled(
+                workspace, msg -> SwingUtilities.invokeLater(() -> appendConsoleLog(msg)));
+        return ServerLauncher.findRclone(workspace);
     }
 
     private boolean isConfigured() {
@@ -624,7 +636,7 @@ public class ClusterGUI extends JFrame {
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
-                String rclone = ServerLauncher.findRclone(workspace);
+                String rclone = ensureAndFindRclone(workspace);
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
                 reachable = ServerLauncher.isEmergencyCloudReservationReachable(workspace, rclone, b2Target);
             } catch (Exception ignored) {
@@ -660,7 +672,7 @@ public class ClusterGUI extends JFrame {
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
-                String rclone = ServerLauncher.findRclone(workspace);
+                String rclone = ensureAndFindRclone(workspace);
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
                 int staleMin = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 12);
                 String bwLimit = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
@@ -1827,7 +1839,7 @@ public class ClusterGUI extends JFrame {
 
                     saveInitialConfig(bucket, keyId, appKey, host, "8G");
                     SwingUtilities.invokeLater(() -> note.setText("Pinning cluster core version in cloud manifest..."));
-                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String rclone = ensureAndFindRclone(rootDir);
                     String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, null);
                     if (!ServerLauncher.publishInitialManifestIfFresh(rootDir, rclone, b2Target, host)) {
                         throw new IOException("Could not verify that the initial cloud manifest and server-core pin were published. "
@@ -2179,6 +2191,15 @@ public class ClusterGUI extends JFrame {
                 String bwLimit = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
                 if (bwLimit == null || bwLimit.isEmpty()) bwLimit = "10M";
 
+                ToolDownloader.ProvisionResult toolRes = ToolDownloader.ensureToolsInstalled(
+                        rootDir, msg -> SwingUtilities.invokeLater(() -> appendConsoleLog(msg)));
+                if (!toolRes.rcloneAvailable()) {
+                    appendConsoleLog("[ABORT] Missing required cloud sync binary (rclone).");
+                    abortLaunch("SYNC TOOL UNAVAILABLE (LAUNCH BLOCKED)\n\n" +
+                            "Could not locate or download a verified rclone binary.\n" +
+                            (toolRes.errorMessage() != null ? toolRes.errorMessage() : "Check internet access and retry."));
+                    return;
+                }
                 String rclone = ServerLauncher.findRclone(rootDir);
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
@@ -2866,7 +2887,7 @@ public class ClusterGUI extends JFrame {
                 if (bucket != null && keyId != null && appKey != null) {
                     String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                     String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
-                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String rclone = ensureAndFindRclone(rootDir);
                     ServerLauncher.releaseCloudLock(rootDir, rclone, b2Target, lockIdToRelease);
                 }
             }
@@ -3033,7 +3054,7 @@ public class ClusterGUI extends JFrame {
                 String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                String rclone = ServerLauncher.findRclone(rootDir);
+                String rclone = ensureAndFindRclone(rootDir);
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
 
@@ -3229,7 +3250,7 @@ public class ClusterGUI extends JFrame {
                 String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                String rclone = ServerLauncher.findRclone(rootDir);
+                String rclone = ensureAndFindRclone(rootDir);
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
 
@@ -3260,7 +3281,7 @@ public class ClusterGUI extends JFrame {
                     String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
                     String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                     String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String rclone = ensureAndFindRclone(rootDir);
                     String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                     String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
                     unlocked = ServerLauncher.forceReleaseCloudLock(rootDir, rclone, b2Target);
@@ -3412,7 +3433,7 @@ public class ClusterGUI extends JFrame {
                     String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
                     String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                     int staleMin = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 12);
-                    String rclone = ServerLauncher.findRclone(rootDir);
+                    String rclone = ensureAndFindRclone(rootDir);
                     String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
                     maintenanceRclone = rclone;
                     maintenanceB2Target = b2Target;
@@ -3566,7 +3587,7 @@ public class ClusterGUI extends JFrame {
                 String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                String rclone = ServerLauncher.findRclone(rootDir);
+                String rclone = ensureAndFindRclone(rootDir);
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
 
@@ -3629,7 +3650,7 @@ public class ClusterGUI extends JFrame {
                 String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
                 String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
                 String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-                String rclone = ServerLauncher.findRclone(rootDir);
+                String rclone = ensureAndFindRclone(rootDir);
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
 
@@ -4174,7 +4195,7 @@ public class ClusterGUI extends JFrame {
             final String finalClusterName = clusterName;
             appendConsoleLog("[Co-host Sync] Importing cluster into " + targetDir + "...");
 
-            ProgressModal modal = new ProgressModal(this, "Importing Co-Host Starter Pack", "Unpacking world files, plugins, and binaries (0 MB egress)...", COLOR_AMBER);
+            ProgressModal modal = new ProgressModal(this, "Importing Co-Host Sync Pack", "Unpacking world files and cluster configs (0 MB cloud egress)...", COLOR_AMBER);
             modal.showAsync();
 
             workerPool.submit(() -> {

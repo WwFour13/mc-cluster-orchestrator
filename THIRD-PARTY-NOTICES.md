@@ -4,15 +4,15 @@ Minecraft Cluster Orchestrator is original orchestration software licensed under
 
 **Source Repository vs. Pre-Built Release Bundles:**
 * **Source Repository (Git)**: Tracks only original source code, build/packaging scripts, and templates; no third-party service backends, Minecraft game assets, or external runtime binaries are committed to Git.
-* **GitHub Release Archives**: Pre-built Release ZIPs packaged via [`windows/package_release_assets.ps1`](windows/package_release_assets.ps1) bundle unmodified external CLI helper executables (`playit` / `playit.exe`, `rclone` / `rclone.exe`) inside `bin/` alongside `LICENSE` and `THIRD-PARTY-NOTICES.md` for zero-setup player onboarding. Release ZIPs do **not** bundle `core.dat` (PaperMC / Minecraft server core); Admins select their server core dynamically at setup/update time, and co-hosts automatically download the exact pinned build cleanly before boot.
-* **Local Co-Host Sync Packs**: Peer-to-peer sync ZIPs exported locally by an operator via `ServerLauncher` (`exportStarterPack`) or local packager scripts may bundle your local `bin/core.dat` and `bin/rclone.exe` for zero-B2-egress peer initialization.
-* **No Re-Licensing**: Bundling or invoking external binaries or APIs does **not** re-license them under this project's MIT License. Every third-party tool, runtime core, and cloud/tunnel service remains governed exclusively by its own upstream license and Terms of Service, provided on an "AS-IS" basis without warranty from this project.
+* **Release Archives**: Release ZIPs contain **zero third-party binaries** (`LICENSE`, `THIRD-PARTY-NOTICES.md`, templates, and first-party launchers/plugins only). External helper binaries (`rclone` / `rclone.exe`, and `playit` / `playit.exe` on Windows/Linux) plus `core.dat` (PaperMC / Minecraft server core) are fetched dynamically on demand with SHA-256 verification during installation / first launch (`playit` on macOS resolves from `bin/` or system `PATH`).
+* **Local Co-Host Sync Packs**: Lean peer-to-peer sync ZIPs exported via `ServerLauncher` (`exportStarterPack`) never bundle `rclone`, `playit`, `ServerLauncher.jar`, or official Paper `core.dat`; they bundle `bin/core.dat` only for custom non-Paper cores.
+* **No Re-Licensing**: Provisioning, bundling custom server cores, or invoking external binaries or APIs does **not** re-license them under this project's MIT License. Every third-party tool, runtime core, and cloud/tunnel service remains governed exclusively by its own upstream license and Terms of Service, provided on an "AS-IS" basis without warranty from this project.
 
 ---
 
 ## 1. Playit.gg (L4 Anycast Tunneling)
-* **Integration Scope**: The orchestrator bundles `playit` / `playit.exe` (`playit-cloud/playit-agent`, v0.15.26) inside pre-built GitHub Release archives (and invokes it locally) while reading Playit-issued tunnel metadata (`playit.toml` / `playit tunnels list`) solely on the operator's host machine.
-* **Service Terms & Redistribution**: The Playit agent binary (`playit` / `playit.exe`), Anycast relays, tunnel claims, and service availability remain solely subject to [Playit.gg](https://playit.gg)'s own Terms of Service and the upstream **BSD 2-Clause License** below. No Playit software or uptime is guaranteed or warranted by this project.
+* **Integration Scope**: The orchestrator automatically downloads unmodified `playit` / `playit.exe` binaries from official `playit-cloud/playit-agent` (`v0.15.26`) releases with SHA-256 verification on Windows and Linux during installation/startup (or resolves existing binaries in `bin/` / system `PATH`), and reads Playit-issued tunnel metadata (`playit.toml` / `playit tunnels list`) solely on the operator's host machine. Zero Playit binaries are committed in Git or bundled in GitHub Release archives.
+* **Service Terms & Upstream License**: The Playit agent binary (`playit` / `playit.exe`), Anycast relays, tunnel claims, and service availability remain solely subject to [Playit.gg](https://playit.gg)'s own Terms of Service and the upstream **BSD 2-Clause License** below. No Playit software or uptime is guaranteed or warranted by this project.
 * **Non-Affiliation**: This project is an independent open-source tool and is **not** affiliated with, endorsed by, or sponsored by Playit.gg or Developed Methods LLC.
 
 ```text
@@ -53,8 +53,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ---
 
 ## 3. Rclone (External Transfer Binary)
-* **Integration Scope**: File transfers and cloud queries execute by invoking `rclone` / `rclone.exe` (`https://rclone.org/`, v1.75.2, MIT License), which is bundled unmodified inside pre-built Release archives and optionally in local Co-Host Sync Packs.
-* **Upstream License & Usage Boundary**: Rclone remains a separate open-source project governed by its own upstream **MIT License** below (preserved without modification or re-licensing alongside [`LICENSE`](LICENSE) inside every Release archive); B2 credentials are passed via process environment variables (`RCLONE_CONFIG_*`) rather than source-bundled secrets.
+* **Integration Scope**: File transfers and cloud queries execute by invoking `rclone` / `rclone.exe` (`https://rclone.org/`, `v1.75.2`, MIT License), which the orchestrator fetches dynamically with SHA-256 verification from official upstream releases on installation/startup (or resolves from local `bin/` / system `PATH`). Zero Rclone binaries are committed in Git or bundled in GitHub Release archives or lean Co-Host Sync Packs.
+* **Upstream License & Usage Boundary**: Rclone remains a separate open-source project governed by its own upstream **MIT License** below; B2 credentials are passed exclusively via process environment variables (`RCLONE_CONFIG_*`) rather than source-bundled secrets.
 
 ```text
 MIT License (rclone/rclone)

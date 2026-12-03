@@ -27,7 +27,7 @@ import java.util.zip.*;
 
 public class ServerLauncher {
 
-    public static final String APP_VERSION = "2.1.14";
+    public static final String APP_VERSION = "2.1.15";
     // Older clients ignore the emergency flag and rely only on lease age.
     private static final String EMERGENCY_LOCK_TIMESTAMP = "9999-12-31T23:59:59Z";
 
@@ -640,6 +640,16 @@ public class ServerLauncher {
         boolean isSubcommand = false;
         if (args.length > 0 && !args[0].startsWith("-")) {
             String cmd = args[0].toLowerCase();
+            if ("install-tools".equals(cmd) || "bootstrap-tools".equals(cmd)) {
+                ToolDownloader.ProvisionResult toolRes = ToolDownloader.ensureToolsInstalled(activeRoot, System.out::println);
+                if (!toolRes.rcloneAvailable()) {
+                    if (toolRes.errorMessage() != null && !toolRes.errorMessage().isBlank()) {
+                        System.err.println("[ERROR] " + toolRes.errorMessage());
+                    }
+                    System.exit(1);
+                }
+                return;
+            }
             isSubcommand = switch (cmd) {
                 case "pull", "push", "publish-update", "publish", "push-update", "push-launcher",
                      "update", "unlock", "remote-stop", "cancel-stop", "status", "export-starterpack", "import-starterpack", "cleanup" -> true;
@@ -697,6 +707,26 @@ public class ServerLauncher {
             boolean hasB2 = (b2Bucket != null && !b2Bucket.isEmpty() && !b2Bucket.startsWith("YOUR_")
                     && b2KeyId != null && !b2KeyId.isEmpty() && !b2KeyId.startsWith("YOUR_")
                     && b2AppKey != null && !b2AppKey.isEmpty() && !b2AppKey.startsWith("YOUR_"));
+
+            if (!isSubcommand) {
+                ToolDownloader.ProvisionResult toolRes = ToolDownloader.ensureToolsInstalled(rootDir, System.out::println);
+                if (hasB2 && !toolRes.rcloneAvailable()) {
+                    System.err.println("[ERROR] Could not locate or download verified rclone binary: "
+                            + (toolRes.errorMessage() != null ? toolRes.errorMessage() : "unknown error"));
+                    System.exit(1);
+                    return;
+                }
+            } else if (hasB2 && args.length > 0) {
+                String cliCmd = args[0].toLowerCase();
+                if (!"update".equals(cliCmd) && !"push-launcher".equals(cliCmd)
+                        && !"export-starterpack".equals(cliCmd) && !"import-starterpack".equals(cliCmd)) {
+                    if (!ToolDownloader.ensureRcloneInstalled(rootDir, System.out::println)) {
+                        System.err.println("[ERROR] Could not locate or download verified rclone binary.");
+                        System.exit(1);
+                        return;
+                    }
+                }
+            }
 
             String rclone = findRclone(rootDir);
             String b2Target = hasB2 ? getB2Remote(b2Bucket, b2KeyId, b2AppKey, b2Endpoint) : null;
@@ -878,7 +908,7 @@ public class ServerLauncher {
                         return;
 
                     default:
-                        System.err.println("[ERROR] Unknown argument: " + cmd + " (Available: pull, push, publish-update, push-launcher, update, unlock, status, remote-stop, cancel-stop, export-starterpack, import-starterpack)");
+                        System.err.println("[ERROR] Unknown argument: " + cmd + " (Available: pull, push, publish-update, push-launcher, update, install-tools, unlock, status, remote-stop, cancel-stop, export-starterpack, import-starterpack)");
                         return;
                 }
             }
@@ -2924,9 +2954,7 @@ public class ServerLauncher {
 - /plugins/*playit*
 - /plugins/playit-gg/**
 
-# 2. Allow root startup wrappers before script exclusions
-+ /START_SERVER.bat
-+ /START_SERVER.command
+# 2. Allow strict sync filter itself before script exclusions
 + /rclone-filter.txt
 - *.bat
 - *.sh
@@ -2964,8 +2992,6 @@ public class ServerLauncher {
 """;
 
     private static final Set<String> ALLOWED_FILTER_INCLUDES = Set.of(
-            "+ /START_SERVER.bat",
-            "+ /START_SERVER.command",
             "+ /rclone-filter.txt",
             "+ /manifest.json",
             "+ /world/**",
@@ -3025,6 +3051,10 @@ public class ServerLauncher {
             "- /plugins/*playit*",
             "- /plugins/playit-gg/**");
 
+    private static final Set<String> RETIRED_FILTER_INCLUDES = Set.of(
+            "+ /START_SERVER.bat",
+            "+ /START_SERVER.command");
+
     public static boolean ensureFilterIntegrity(Path rootDir) {
         if (rootDir == null) {
             System.err.println("[Filter Guard] Cannot verify sync filter without a workspace path.");
@@ -3039,6 +3069,8 @@ public class ServerLauncher {
                 boolean legacyCatchAll = content.lines().map(String::trim).anyMatch("+ /**"::equals);
                 if (legacyCatchAll) {
                     writeStrictFilter(filterPath, "Migrated legacy permissive filter to strict default-deny allow-list.");
+                } else if (hasOnlyRetiredScriptIncludes(content)) {
+                    writeStrictFilter(filterPath, "Migrated retired wrapper rules from strict sync allow-list.");
                 } else if (!isStrictSyncFilter(content)) {
                     System.err.println("[Filter Guard] Existing rclone-filter.txt is not a verified strict allow-list. Cloud sync is blocked; replace it with the current template.");
                     return false;
@@ -3055,6 +3087,15 @@ public class ServerLauncher {
             System.err.println("[Filter Guard] Could not create, read, or verify rclone-filter.txt; cloud sync is blocked: " + e.getMessage());
             return false;
         }
+    }
+
+    private static boolean hasOnlyRetiredScriptIncludes(String content) {
+        boolean hasRetired = content.lines().map(String::trim).anyMatch(RETIRED_FILTER_INCLUDES::contains);
+        if (!hasRetired) return false;
+        String stripped = String.join("\n", content.lines()
+                .filter(line -> !RETIRED_FILTER_INCLUDES.contains(line.trim()))
+                .toList());
+        return isStrictSyncFilter(stripped);
     }
 
     private static void writeStrictFilter(Path filterPath, String successMessage) throws IOException {
@@ -3493,29 +3534,29 @@ public class ServerLauncher {
     }
 
     public static String findPlayit(Path rootDir) {
-        boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        boolean isWindows = "windows".equals(ToolDownloader.normalizeOs(null));
         String exeName = isWindows ? "playit.exe" : "playit";
 
         // 1. rootDir/bin/playit.exe
         Path p = rootDir.resolve("bin").resolve(exeName);
-        if (Files.exists(p)) return p.toAbsolutePath().toString();
+        if (ToolDownloader.isUsableBinary(p, null)) return p.toAbsolutePath().toString();
 
         // 2. rootDir/playit.exe
         p = rootDir.resolve(exeName);
-        if (Files.exists(p)) return p.toAbsolutePath().toString();
+        if (ToolDownloader.isUsableBinary(p, null)) return p.toAbsolutePath().toString();
 
         // 3. rootDir/tools/playit.exe
         p = rootDir.resolve("tools").resolve(exeName);
-        if (Files.exists(p)) return p.toAbsolutePath().toString();
+        if (ToolDownloader.isUsableBinary(p, null)) return p.toAbsolutePath().toString();
 
         // 4. jarDir/bin or jarDir root
         try {
             Path jarDir = getRunningJarPath().getParent();
             if (jarDir != null) {
                 p = jarDir.resolve("bin").resolve(exeName);
-                if (Files.exists(p)) return p.toAbsolutePath().toString();
+                if (ToolDownloader.isUsableBinary(p, null)) return p.toAbsolutePath().toString();
                 p = jarDir.resolve(exeName);
-                if (Files.exists(p)) return p.toAbsolutePath().toString();
+                if (ToolDownloader.isUsableBinary(p, null)) return p.toAbsolutePath().toString();
             }
         } catch (Exception ignored) {}
 
@@ -3525,7 +3566,8 @@ public class ServerLauncher {
             Process proc = new ProcessBuilder(cmd, "playit").start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
                 String line = r.readLine();
-                if (line != null && !line.trim().isEmpty() && Files.exists(Paths.get(line.trim()))) {
+                if (line != null && !line.trim().isEmpty()
+                        && ToolDownloader.isUsableBinary(Paths.get(line.trim()), null)) {
                     return line.trim();
                 }
             }
@@ -3879,7 +3921,7 @@ public class ServerLauncher {
         System.out.println("[SUCCESS] Cluster update published successfully to Backblaze B2!");
         System.out.println("  Cloud channel: " + b2Target + "/dist");
         System.out.println("  World files, save generations, and active locks were untouched.");
-        System.out.println("  Next time any hoster boots via START_SERVER, their machine");
+        System.out.println("  Next time any hoster launches the cluster, their machine");
         System.out.println("  will silently pull the new core, plugins, configs, and binaries.");
         System.out.println("========================================================\n");
         return true;
@@ -4080,13 +4122,13 @@ public class ServerLauncher {
     }
 
     public static String findRclone(Path rootDir) {
-        boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        boolean isWindows = "windows".equals(ToolDownloader.normalizeOs(null));
         Path localBin = rootDir.resolve("bin").resolve(isWindows ? "rclone.exe" : "rclone");
-        if (Files.exists(localBin)) {
+        if (ToolDownloader.isUsableBinary(localBin, null)) {
             return localBin.toAbsolutePath().toString();
         }
         Path jarBin = getRunningJarPath().getParent().resolve("bin").resolve(isWindows ? "rclone.exe" : "rclone");
-        if (Files.exists(jarBin)) {
+        if (ToolDownloader.isUsableBinary(jarBin, null)) {
             return jarBin.toAbsolutePath().toString();
         }
         String cmd = isWindows ? "where" : "which";
@@ -4094,7 +4136,8 @@ public class ServerLauncher {
             Process p = new ProcessBuilder(cmd, "rclone").start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line = r.readLine();
-                if (line != null && !line.trim().isEmpty() && Files.exists(Paths.get(line.trim()))) {
+                if (line != null && !line.trim().isEmpty()
+                        && ToolDownloader.isUsableBinary(Paths.get(line.trim()), null)) {
                     return line.trim();
                 }
             }
@@ -4943,38 +4986,33 @@ public class ServerLauncher {
                 addDirectoryToZip(pluginsDir, "plugins", zos, logger);
             }
 
-            // 3. Export bin/ directory executables, Playit daemon, Rclone & core state
-            Path coreDat = rootDir.resolve("bin").resolve("core.dat");
-            if (Files.exists(coreDat)) {
-                logger.accept("[Co-host Sync] Packaging core.dat (Paper server runtime)...");
-                addFileToZip(coreDat, "bin/core.dat", zos);
-            }
+            // 3. Export core state metadata, and bundle bin/core.dat ONLY for custom non-Paper cores.
+            // Official Paper cores & runtime helpers (rclone, playit, launchers, scripts) are already
+            // installed locally via release packages or auto-fetched from PaperMC API via manifest.json.
+            PaperDownloader.CoreMetadata coreMeta = PaperDownloader.resolveEffectiveCoreMetadata(rootDir);
             Path coreState = rootDir.resolve(PaperDownloader.CORE_STATE_RELATIVE_PATH);
             if (Files.exists(coreState)) {
                 addFileToZip(coreState, PaperDownloader.CORE_STATE_RELATIVE_PATH, zos);
             }
-            String[] binHelpers = {"rclone.exe", "rclone", "playit.exe", "playit", "icon.ico"};
-            for (String binHelper : binHelpers) {
-                Path helperPath = rootDir.resolve("bin").resolve(binHelper);
-                if (Files.isRegularFile(helperPath)) {
-                    logger.accept("[Co-host Sync] Packaging bin/" + binHelper + "...");
-                    addFileToZip(helperPath, "bin/" + binHelper, zos);
+            Path coreDat = rootDir.resolve("bin").resolve("core.dat");
+            boolean officialPaperCore = coreMeta != null && "paper".equalsIgnoreCase(coreMeta.coreSource());
+            if (Files.exists(coreDat)) {
+                if (officialPaperCore) {
+                    logger.accept("[Co-host Sync] Omitting bin/core.dat (official Paper core auto-fetches from PaperMC API via manifest.json).");
+                } else {
+                    logger.accept("[Co-host Sync] Packaging custom core.dat (non-Paper server runtime)...");
+                    addFileToZip(coreDat, "bin/core.dat", zos);
                 }
             }
-            Path toolsDir = rootDir.resolve("tools");
-            if (Files.isDirectory(toolsDir)) {
-                addDirectoryToZip(toolsDir, "tools", zos, logger);
-            }
 
-            // 4. Export configuration, executables and server properties (Excluding config.json to protect cloud keys)
+            // 4. Export cluster configuration & world metadata (excluding config.json, launchers, scripts, .cluster_session & native binaries)
+            // .cluster_session is derived cleanly from manifest.json on import/in-place update; playit.toml preserves the shared tunnel.
             String[] configFiles = {
                     "server.properties", "server-icon.png", "spigot.yml",
                     "bukkit.yml", "commands.yml", "permissions.yml", "help.yml", "paper.yml", "wepif.yml",
                     "ops.json", "whitelist.json", "banned-players.json", "banned-ips.json", "usercache.json",
-                    "eula.txt", "LAUNCH_ORCHESTRATOR.bat", "LAUNCH_ORCHESTRATOR.command", "LAUNCH_ORCHESTRATOR.sh",
-                    "START_SERVER.bat", "START_SERVER.command", "Setup_Desktop_Shortcut.bat", "Setup_Mac_App.command",
-                    "rclone-filter.txt", "admin-dist-filter.txt", "MinecraftCluster.exe", "ServerLauncher.jar",
-                    "playit.toml", ".cluster_session"
+                    "eula.txt", "rclone-filter.txt", "admin-dist-filter.txt",
+                    "playit.toml"
             };
 
             for (String fName : configFiles) {
@@ -5260,7 +5298,12 @@ public class ServerLauncher {
         return name;
     }
 
-    public static String importStarterPack(Path zipPath, Path targetDir, ClusterRegistry registry, java.util.function.Consumer<String> logger) throws IOException {
+    public static String importStarterPack(
+            Path zipPath,
+            Path targetDir,
+            ClusterRegistry registry,
+            java.util.function.Consumer<String> logger
+    ) throws IOException {
         if (logger == null) logger = System.out::println;
         logger.accept("[Starter Pack] Unpacking starter pack from " + zipPath + "...");
 

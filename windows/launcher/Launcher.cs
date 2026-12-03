@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -49,8 +50,8 @@ namespace MinecraftCluster
                 if (string.IsNullOrEmpty(javaBin))
                 {
                     DialogResult res = MessageBox.Show(
-                        "A compatible Java runtime (Java 21 or 17 LTS) was not detected on your system.\n\n" +
-                        "Java is required to run the Minecraft server and cluster orchestrator.\n\n" +
+                        "Java 21 or newer was not detected on your system.\n\n" +
+                        "Java 21 is required to run the cluster orchestrator. Hosting PaperMC 26.3 also requires Java 25 or newer.\n\n" +
                         "Would you like to open the official Java download page now?",
                         "Java Runtime Required",
                         MessageBoxButtons.YesNo,
@@ -179,7 +180,7 @@ namespace MinecraftCluster
                     try
                     {
                         string candidate = Path.Combine(dir.Trim(), preferredName);
-                        if (File.Exists(candidate)) return candidate;
+                        if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
                     }
                     catch { }
                 }
@@ -190,7 +191,7 @@ namespace MinecraftCluster
                     try
                     {
                         string candidate = Path.Combine(dir.Trim(), fallbackName);
-                        if (File.Exists(candidate)) return candidate;
+                        if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
                     }
                     catch { }
                 }
@@ -201,9 +202,9 @@ namespace MinecraftCluster
             if (!string.IsNullOrEmpty(javaHome))
             {
                 string candidate = Path.Combine(javaHome, "bin", preferredName);
-                if (File.Exists(candidate)) return candidate;
+                if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
                 candidate = Path.Combine(javaHome, "bin", fallbackName);
-                if (File.Exists(candidate)) return candidate;
+                if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
             }
 
             // 3. Probe common Windows JDK install locations
@@ -223,7 +224,7 @@ namespace MinecraftCluster
                         foreach (string subDir in Directory.GetDirectories(root))
                         {
                             string binPath = Path.Combine(subDir, "bin", preferredName);
-                            if (File.Exists(binPath)) return binPath;
+                            if (File.Exists(binPath) && IsJavaAtLeast(binPath, 21)) return binPath;
                         }
                     }
                     catch { }
@@ -231,6 +232,37 @@ namespace MinecraftCluster
             }
 
             return null;
+        }
+
+        private static bool IsJavaAtLeast(string javaPath, int minimumMajor)
+        {
+            try
+            {
+                string versionProbe = javaPath.EndsWith("javaw.exe", StringComparison.OrdinalIgnoreCase)
+                    ? Path.Combine(Path.GetDirectoryName(javaPath), "java.exe")
+                    : javaPath;
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = versionProbe,
+                    Arguments = "-version",
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process process = Process.Start(psi))
+                {
+                    if (process == null) return false;
+                    string output = process.StandardError.ReadToEnd();
+                    if (!process.WaitForExit(5000)) return false;
+
+                    Match match = Regex.Match(output, "version\\s+\"?([0-9]+)");
+                    return match.Success && int.Parse(match.Groups[1].Value) >= minimumMajor;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

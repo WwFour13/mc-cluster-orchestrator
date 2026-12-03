@@ -1,18 +1,18 @@
-# Minecraft Cluster Orchestrator (v2.1.14)
+# Minecraft Cluster Orchestrator (v2.1.15)
 
-[![Version](https://img.shields.io/badge/Version-v2.1.14-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
+[![Version](https://img.shields.io/badge/Version-v2.1.15-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
 [![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps-blue.svg)](pom.xml)
 [![Runtime](https://img.shields.io/badge/Server%20Runtime-Java%2025%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
-[![Tests](https://img.shields.io/badge/Test%20Suites-20%2F20%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
+[![Tests](https://img.shields.io/badge/Test%20Suites-21%2F21%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
 [![Storage](https://img.shields.io/badge/Backend-Backblaze%20B2%20Free%20Tier-purple.svg)]()
 [![Tunnel](https://img.shields.io/badge/Network-Playit.gg%20Anycast%20L4-red.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 
 A **decentralized, fail-closed peer orchestration engine** for co-hosting stateful Minecraft Paper servers across friends' Windows, macOS, and Linux machines — engineered to run at **$0/month with zero credit card requirements**, **zero router port-forwarding or player VPNs**, and **fail-closed lease guards that narrow split-brain races** over commodity object storage (`Backblaze B2`, with residual no-CAS race boundaries documented below) and Anycast L4 tunneling (`Playit.gg`).
 
-> **Setup & Operator Runbooks**: Looking to onboard a new cluster or co-host? See [**INSTRUCTIONS.md**](INSTRUCTIONS.md).
+> **Documentation**: For setup and operator runbooks see [**INSTRUCTIONS.md**](INSTRUCTIONS.md). For the finite strict-inclusion file inventory across workspaces, Backblaze B2, Co-Host Sync ZIPs, and Releases see [**STRUCTURE.md**](STRUCTURE.md).
 >
-> **License & Binary Distribution Transparency**: The source code in this Git repository is released under the [MIT License](LICENSE) with **zero third-party binaries committed to Git**. Pre-built GitHub Release ZIPs include [LICENSE](LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and unmodified helper executables (`rclone` / `rclone.exe` and `playit` / `playit.exe`) in `bin/` for zero-setup convenience; **PaperMC (`core.dat`) is intentionally excluded from GitHub Releases** and is instead fetched dynamically per cluster Minecraft version with SHA-256 verification.
+> **License & Binary Distribution Transparency**: Both the Git repository and GitHub Release ZIPs contain **zero third-party binaries** ([LICENSE](LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), templates, and first-party binaries/scripts only). Helper executables (`rclone` `v1.75.2` and `playit` `v0.15.26` on Windows/Linux) and **PaperMC (`core.dat`)** are fetched dynamically with fail-closed SHA-256 verification during installation / first run rather than bundled inside Release archives. Rclone is required for cloud hosting; Playit is optional, and setup provides official download and placement instructions if its tunnel binary is unavailable.
 
 ---
 
@@ -30,7 +30,7 @@ To solve these constraints without external cloud databases or third-party Java 
 2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`HostingSession`) and irreversible `ACTIVE -> LOST` transitions.
 3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads.
 4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
-5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core SHA-256 sync, and leak checks execute deterministically in memory across **20 automated test suites** with zero external network calls.
+5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool SHA-256 sync, and leak checks execute deterministically in memory across **21 automated test suites** with zero external network calls.
 
 ---
 
@@ -79,7 +79,7 @@ flowchart TB
 | **Paper Fail-Safe Plugin** | [ClusterGuard.java](cluster-guard/src/main/java/com/cluster/guard/ClusterGuard.java) | Enforces `-Dcluster.safe_launch=true` on server boot (`onLoad` -> `Bukkit.shutdown()`) and cancels uncoordinated `/restart`, `/reset`, `/reload`, `/rl` commands. |
 | **Cluster Invite Codec** | [ClusterToken.java](src/ClusterToken.java) | Encodes/decodes URL-safe Base64 `mc-cluster://...` onboarding tokens containing bucket access keys, bandwidth limits, and tunnel config. |
 | **Workspace Registry** | [ClusterRegistry.java](src/ClusterRegistry.java) | Persists multi-cluster host profiles in `~/.minecraft-cluster/clusters.json`. |
-| **Updater & Core Fetcher** | [GitHubUpdateChecker.java](src/GitHubUpdateChecker.java), [PaperDownloader.java](src/PaperDownloader.java) | Polls GitHub Releases SemVer tags, enumerates all PaperMC versions via Fill v3 API (`https://fill.papermc.io/v3`), verifies SHA-256 checksums, and pins `bin/core.dat` state in `bin/.core_state.json`. |
+| **Updater & Fetchers** | [GitHubUpdateChecker.java](src/GitHubUpdateChecker.java), [PaperDownloader.java](src/PaperDownloader.java), [ToolDownloader.java](src/ToolDownloader.java) | Polls GitHub Releases SemVer tags, enumerates PaperMC builds via Fill v3 API (`https://fill.papermc.io/v3`) pinning `bin/core.dat` in `bin/.core_state.json`, and fetches pinned `rclone` / `playit` binaries with SHA-256 verification on installation/startup. |
 
 ---
 
@@ -224,7 +224,7 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 ## Security, Parsing & Filesystem Hardening
 
 * **Process-Isolated Secrets (`RCLONE_ENV`)**: B2 key IDs, application keys, and S3 endpoints are never passed on `rclone` CLI argument strings (preventing OS process-list exposure); they are injected solely via `ProcessBuilder.environment()`.
-* **Strict Default-Deny Cloud Filtering**: `rclone-filter.txt` enforces a verified allow-list ending in `- *` (`+ /manifest.json`, `+ /world*/**`, `+ /plugins/**`, `+ /config/**`, server configs, and root startup wrappers) with credential, lock, `.toml`, archive, cache, and legacy Playit exclusions evaluated first. Sensitive files (`config.json`, `[template]config.json`, `*.template.json`, `playit.toml`, `*.toml`, `.cluster_session`, `.emergency_host.json`, `.lost_host_recovery.json`, `.server_active.lock`, archives, `cohost-files*`, `*-cohost-files*`, `/backups/**`) are also passed as hardcoded `--exclude` CLI arguments across `pullFromB2`, `pushToB2`, and `estimateEgressMb`. `ensureFilterIntegrity()` migrates the recognized legacy permissive (`+ /**`) filter to the canonical strict allow-list and blocks startup/transfers if the filter contains unapproved includes or cannot be written and verified.
+* **Strict Default-Deny Cloud Filtering**: `rclone-filter.txt` enforces a verified allow-list ending in `- *` (`+ /manifest.json`, `+ /world*/**`, `+ /plugins/**`, `+ /config/**`, server configs, and filter definitions) with credential, lock, `.toml`, script, archive, cache, and legacy Playit exclusions evaluated first. Sensitive files (`config.json`, `[template]config.json`, `*.template.json`, `playit.toml`, `*.toml`, `.cluster_session`, `.emergency_host.json`, `.lost_host_recovery.json`, `.server_active.lock`, archives, `cohost-files*`, `*-cohost-files*`, `/backups/**`) are also passed as hardcoded `--exclude` CLI arguments across `pullFromB2`, `pushToB2`, and `estimateEgressMb`. `ensureFilterIntegrity()` auto-migrates legacy permissive (`+ /**`) or retired `+ /START_SERVER.*` rules to the canonical strict allow-list and blocks startup/transfers if the filter contains unapproved includes or cannot be written and verified.
 * **Strict Zero-Dependency JSON Validation (`MiniJson`)**: Control-plane reads (`cluster.lock`, `manifest.json`, `.emergency_host.json`) use `parseObjectStrict()`, rejecting trailing commas, invalid escapes, non-lowercase literals, leading zeros, fractional ints (`26.5`), or string-encoded booleans (`"false"`).
 * **Zip-Slip, Symlink & Windows NTFS Junction Defense**: Co-Host Sync Packs (`YYYY-MM-DD-cohost-files-gen-#.zip`) scrub `config.json` on export and derive local generation solely from unpacked `manifest.json` on import. `ensureZipDestinationWithinRoot()` verifies lexical bounds *and* traverses every ancestor path component up to `targetRoot`, asserting `!Files.isSymbolicLink()` and real-path prefix containment via `.toRealPath()`.
 * **Staged Windows Self-Updating**: To bypass Windows file locks on running binaries, updates write `ServerLauncher.jar.update`, spawn an external handoff helper on relaunch to swap the JAR atomically, and preserve running `MinecraftCluster.exe` / `ServerLauncher.jar` safely during in-place sync-pack updates.
@@ -233,11 +233,11 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 
 ## Hermetic Verification & Quality Assurance
 
-Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **20 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
+Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **21 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
 
 | Domain | Suites | Key Verification Invariants |
 | :--- | :---: | :--- |
-| **Local, Packaging & Security** ([tests/local/](tests/local/)) | **10** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), admin adoption, and dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`). |
+| **Local, Packaging & Security** ([tests/local/](tests/local/)) | **11** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), admin adoption, dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`), and third-party tool SHA-256 / Zip-Slip provisioning (`TestToolDownloader`). |
 | **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `HostingSession` fail-stop lockout (`TestStaleHostLifecycle`). |
 | **Anycast Tunneling** ([tests/playit/](tests/playit/)) | **1** | Playit binary lookup and tunnel claim domain parsing (`TestPlayitTunnelParsing`). |
 
@@ -256,47 +256,14 @@ Every commit is validated offline using an in-memory command & fault-injection t
 :: Compile ServerLauncher.jar, ClusterGuard.jar, and deploy templates into minecraft-server\
 windows\build.bat
 
-:: Execute all 20 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
+:: Execute all 21 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
 tests\run_tests.bat --no-pause
 
-:: Assemble cross-platform release bundles into out\release\
+:: Assemble Windows release assets and shared Java artifacts into out\release\
 powershell -ExecutionPolicy Bypass -File "windows\package_release_assets.ps1"
 ```
 
----
-
-## Repository Layout
-
-```text
-mc-cluster-orchestrator/
-├── README.md                              <-- Full architecture, consensus specs & telemetry docs
-├── INSTRUCTIONS.md                        <-- End-user onboarding & admin operational runbook
-├── LICENSE                                <-- MIT License
-├── THIRD-PARTY-NOTICES.md                 <-- Third-party terms & non-affiliation (Playit, B2, Paper)
-├── install.sh                             <-- One-line Linux bootstrap installer
-├── pom.xml                                <-- Java 21 release metadata (zero external dependencies)
-├── src/
-│   ├── ServerLauncher.java                <-- Core state machine, consensus, telemetry, sync & CLI
-│   ├── ClusterGUI.java                    <-- Swing dark-mode HUD, live radar, emergency recovery UX
-│   ├── MiniJson.java                      <-- Zero-dependency strict RFC 8259 JSON parser
-│   ├── ClusterToken.java                  <-- URL-safe Base64 mc-cluster:// invite key encoder/decoder
-│   ├── ClusterRegistry.java               <-- Multi-cluster profile registry (~/.minecraft-cluster)
-│   ├── GitHubUpdateChecker.java           <-- GitHub Releases SemVer update poller
-│   └── PaperDownloader.java               <-- PaperMC Fill v3 build query & binary installer
-├── cluster-guard/
-│   ├── build_guard.bat / build_guard.sh   <-- Compiles ClusterGuard.jar against Paper API
-│   └── src/main/.../ClusterGuard.java     <-- Startup safe-launch check & restart interceptor plugin
-├── tests/
-│   ├── run_tests.bat                      <-- Master 20-suite offline verification runner
-│   ├── common/MockRcloneHarness.java      <-- In-memory rclone fault-injection & call tracer
-│   ├── local/                             <-- 10 local lifecycle, JSON, zip-safety & leak suites
-│   ├── backblaze/                         <-- 9 consensus, quota, lease & emergency lock suites
-│   └── playit/                            <-- Anycast tunnel parsing suite
-├── windows/                               <-- build.bat, package_jar.ps1, C# .exe installer & launcher
-├── mac-linux/                             <-- Shell build, packaging, unlock & admin scripts
-├── templates/                             <-- Master filter rules, example config & OS wrappers
-└── out/release/                           <-- Generated cross-platform release bundles (git-ignored)
-```
+The `Build release packages` GitHub Actions workflow runs the offline unit suites and builds platform packages on pull requests, manual dispatches, and `v*` tags. It verifies Unix launcher executable bits and uploads assets as the `release-assets` workflow artifact; it does not publish a GitHub Release automatically.
 
 ---
 

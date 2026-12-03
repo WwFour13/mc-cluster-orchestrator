@@ -11,7 +11,7 @@ if (Test-Path $ReleaseOutDir) {
 }
 
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host " [GitHub Release Packager] Assembling All Platform Bundles" -ForegroundColor Cyan
+Write-Host " [GitHub Release Packager] Assembling Windows Release Assets" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
 # 1. Run main build to ensure ServerLauncher.jar is current
@@ -20,6 +20,11 @@ $buildBat = Join-Path $RootDir "windows\build.bat"
 & cmd.exe /c "$buildBat < nul"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Build failed." -ForegroundColor Red
+    exit 1
+}
+$clusterGuardJar = Join-Path $RootDir "minecraft-server\plugins\ClusterGuard.jar"
+if (!(Test-Path -LiteralPath $clusterGuardJar -PathType Leaf)) {
+    Write-Host "[ERROR] Required ClusterGuard fail-safe plugin was not built." -ForegroundColor Red
     exit 1
 }
 
@@ -75,9 +80,6 @@ try {
     $launcherToCopy = if (Test-Path $tempLauncher) { $tempLauncher } else { $outLauncher }
     Copy-Item -Path $launcherToCopy -Destination (Join-Path $targetWin "MinecraftCluster.exe") -Force
     Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination $targetWin -Force
-    if (Test-Path "$RootDir\templates\windows\LAUNCH_ORCHESTRATOR.bat") {
-        Copy-Item -Path "$RootDir\templates\windows\LAUNCH_ORCHESTRATOR.bat" -Destination $targetWin -Force
-    }
     Copy-Item -Path "$RootDir\templates\rclone-filter.txt" -Destination $targetWin -Force
     Copy-Item -Path "$RootDir\templates\admin-dist-filter.txt" -Destination $targetWin -Force
     if (Test-Path "$RootDir\templates\eula.txt") {
@@ -110,12 +112,14 @@ try {
         }
     }
 
-    # Binaries (rclone.exe, playit.exe, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
+    # Application assets directory (icon only; third-party rclone/playit and Paper core.dat are fetched with SHA-256 verification on install/first launch)
     $binDir = Join-Path $targetWin "bin"
     New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\rclone.exe") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone.exe" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\playit.exe") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit.exe" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }
+    if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") {
+        Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force
+    } elseif (Test-Path "$RootDir\templates\icon.ico") {
+        Copy-Item -Path "$RootDir\templates\icon.ico" -Destination (Join-Path $binDir "icon.ico") -Force
+    }
 
     $outWinZip = Join-Path $ReleaseOutDir "Minecraft-Cluster-Windows-Portable.zip"
     if (Test-Path $outWinZip) { Remove-Item $outWinZip -Force }
@@ -128,147 +132,19 @@ try {
     if (Test-Path $stagingWin) { Remove-Item -Path $stagingWin -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# 4. Assemble macOS Release Bundle (Minecraft-Cluster-macOS.zip)
-Write-Host "`n[4/5] Packaging Clean macOS Bundle (Minecraft-Cluster-macOS.zip)..." -ForegroundColor Yellow
-$stagingMac = Join-Path $env:TEMP "mc_mac_rel_$([guid]::NewGuid().ToString().Substring(0,8))"
-New-Item -ItemType Directory -Path $stagingMac | Out-Null
-$targetMac = Join-Path $stagingMac "Minecraft-Cluster"
-New-Item -ItemType Directory -Path $targetMac | Out-Null
-
-try {
-    # Copy ServerLauncher.jar and templates (NO private config.json!)
-    Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination $targetMac -Force
-    if (Test-Path "$RootDir\templates\mac-linux\LAUNCH_ORCHESTRATOR.command") {
-        Copy-Item -Path "$RootDir\templates\mac-linux\LAUNCH_ORCHESTRATOR.command" -Destination $targetMac -Force
-    }
-    Copy-Item -Path "$RootDir\templates\mac-linux\START_SERVER.command" -Destination $targetMac -Force
-    Copy-Item -Path "$RootDir\templates\mac-linux\Setup_Mac_App.command" -Destination $targetMac -Force
-    Copy-Item -Path "$RootDir\templates\rclone-filter.txt" -Destination $targetMac -Force
-    Copy-Item -Path "$RootDir\templates\admin-dist-filter.txt" -Destination $targetMac -Force
-    if (Test-Path "$RootDir\templates\eula.txt") {
-        Copy-Item -Path "$RootDir\templates\eula.txt" -Destination $targetMac -Force
-    }
-    if (Test-Path "$RootDir\templates\config.example.json") {
-        Copy-Item -Path "$RootDir\templates\config.example.json" -Destination (Join-Path $targetMac "[template]config.json") -Force
-    }
-    if (Test-Path "$RootDir\minecraft-server\spigot.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\spigot.yml" -Destination $targetMac -Force
-    }
-    if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetMac -Force
-    }
-    if (Test-Path "$RootDir\LICENSE") {
-        Copy-Item -Path "$RootDir\LICENSE" -Destination $targetMac -Force
-    }
-    if (Test-Path "$RootDir\THIRD-PARTY-NOTICES.md") {
-        Copy-Item -Path "$RootDir\THIRD-PARTY-NOTICES.md" -Destination $targetMac -Force
-    }
-
-    # Plugins
-    if (Test-Path "$RootDir\minecraft-server\plugins") {
-        $pluginsMac = Join-Path $targetMac "plugins"
-        New-Item -ItemType Directory -Path $pluginsMac | Out-Null
-        Get-ChildItem -Path "$RootDir\minecraft-server\plugins\*.jar" | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination $pluginsMac -Force
-        }
-    }
-
-    # Binaries (rclone, playit, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
-    $binDir = Join-Path $targetMac "bin"
-    New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\rclone") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\playit") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }
-
-    $outMacZip = Join-Path $ReleaseOutDir "Minecraft-Cluster-macOS.zip"
-    if (Test-Path $outMacZip) { Remove-Item $outMacZip -Force }
-    Compress-Archive -Path "$stagingMac\*" -DestinationPath $outMacZip -CompressionLevel Optimal
-    $macSize = [math]::Round((Get-Item $outMacZip).Length / 1MB, 2)
-    Write-Host "  [OK] Minecraft-Cluster-macOS.zip packaged ($macSize MB) [Zero Secrets Verified]" -ForegroundColor Green
-} finally {
-    if (Test-Path $stagingMac) { Remove-Item -Path $stagingMac -Recurse -Force -ErrorAction SilentlyContinue }
-}
-
-# 5. Assemble Linux Release Bundle (Minecraft-Cluster-Linux.zip) & Stage Scripts
-Write-Host "`n[5/5] Packaging Clean Linux Bundle (Minecraft-Cluster-Linux.zip) & Staging Scripts..." -ForegroundColor Yellow
-$stagingLinux = Join-Path $env:TEMP "mc_linux_rel_$([guid]::NewGuid().ToString().Substring(0,8))"
-New-Item -ItemType Directory -Path $stagingLinux | Out-Null
-$targetLinux = Join-Path $stagingLinux "Minecraft-Cluster"
-New-Item -ItemType Directory -Path $targetLinux | Out-Null
-
-try {
-    # Copy ServerLauncher.jar and templates (NO private config.json!)
-    Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination $targetLinux -Force
-    Copy-Item -Path "$RootDir\install.sh" -Destination $targetLinux -Force
-    if (Test-Path "$RootDir\templates\linux\MinecraftCluster") {
-        Copy-Item -Path "$RootDir\templates\linux\MinecraftCluster" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\templates\linux\minecraft-cluster.desktop") {
-        Copy-Item -Path "$RootDir\templates\linux\minecraft-cluster.desktop" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\templates\mac-linux\LAUNCH_ORCHESTRATOR.command") {
-        Copy-Item -Path "$RootDir\templates\mac-linux\LAUNCH_ORCHESTRATOR.command" -Destination (Join-Path $targetLinux "LAUNCH_ORCHESTRATOR.sh") -Force
-    }
-    Copy-Item -Path "$RootDir\templates\mac-linux\START_SERVER.command" -Destination (Join-Path $targetLinux "START_SERVER.sh") -Force
-    Copy-Item -Path "$RootDir\templates\rclone-filter.txt" -Destination $targetLinux -Force
-    Copy-Item -Path "$RootDir\templates\admin-dist-filter.txt" -Destination $targetLinux -Force
-    if (Test-Path "$RootDir\templates\eula.txt") {
-        Copy-Item -Path "$RootDir\templates\eula.txt" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\templates\config.example.json") {
-        Copy-Item -Path "$RootDir\templates\config.example.json" -Destination (Join-Path $targetLinux "[template]config.json") -Force
-    }
-    if (Test-Path "$RootDir\minecraft-server\spigot.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\spigot.yml" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\LICENSE") {
-        Copy-Item -Path "$RootDir\LICENSE" -Destination $targetLinux -Force
-    }
-    if (Test-Path "$RootDir\THIRD-PARTY-NOTICES.md") {
-        Copy-Item -Path "$RootDir\THIRD-PARTY-NOTICES.md" -Destination $targetLinux -Force
-    }
-
-    # Plugins
-    if (Test-Path "$RootDir\minecraft-server\plugins") {
-        $pluginsLinux = Join-Path $targetLinux "plugins"
-        New-Item -ItemType Directory -Path $pluginsLinux | Out-Null
-        Get-ChildItem -Path "$RootDir\minecraft-server\plugins\*.jar" | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination $pluginsLinux -Force
-        }
-    }
-
-    # Binaries (rclone, playit, icon.ico; Paper core.dat is downloaded dynamically per cluster version)
-    $binDir = Join-Path $targetLinux "bin"
-    New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\rclone") { Copy-Item -Path "$RootDir\minecraft-server\bin\rclone" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\playit") { Copy-Item -Path "$RootDir\minecraft-server\bin\playit" -Destination $binDir -Force }
-    if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") { Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force }
-
-    $outLinuxZip = Join-Path $ReleaseOutDir "Minecraft-Cluster-Linux.zip"
-    if (Test-Path $outLinuxZip) { Remove-Item $outLinuxZip -Force }
-    Compress-Archive -Path "$stagingLinux\*" -DestinationPath $outLinuxZip -CompressionLevel Optimal
-    $linuxSize = [math]::Round((Get-Item $outLinuxZip).Length / 1MB, 2)
-    Write-Host "  [OK] Minecraft-Cluster-Linux.zip packaged ($linuxSize MB) [Zero Secrets Verified]" -ForegroundColor Green
-} finally {
-    if (Test-Path $stagingLinux) { Remove-Item -Path $stagingLinux -Recurse -Force -ErrorAction SilentlyContinue }
-}
-
+# Stage common release assets. Unix ZIPs are built on their native runners
+# by mac-linux/package_release_assets.sh so executable mode bits survive.
 Copy-Item -Path "$RootDir\install.sh" -Destination (Join-Path $ReleaseOutDir "install.sh") -Force
 Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination (Join-Path $ReleaseOutDir "ServerLauncher.jar") -Force
-if (Test-Path "$RootDir\minecraft-server\plugins\ClusterGuard.jar") {
-    Copy-Item -Path "$RootDir\minecraft-server\plugins\ClusterGuard.jar" -Destination (Join-Path $ReleaseOutDir "ClusterGuard.jar") -Force
-    Write-Host "  [OK] ClusterGuard.jar staged" -ForegroundColor Green
-}
+Copy-Item -LiteralPath $clusterGuardJar -Destination (Join-Path $ReleaseOutDir "ClusterGuard.jar") -Force
+Write-Host "  [OK] ClusterGuard.jar staged" -ForegroundColor Green
 
 Write-Host "  [OK] install.sh staged" -ForegroundColor Green
 Write-Host "  [OK] ServerLauncher.jar staged" -ForegroundColor Green
 
 # Print Manifest
 Write-Host "`n========================================================" -ForegroundColor Green
-Write-Host " [SUCCESS] All GitHub Release Assets Ready in out\release\!" -ForegroundColor Green
+Write-Host " [SUCCESS] Windows Release Assets Ready in out\release\!" -ForegroundColor Green
 Write-Host "========================================================" -ForegroundColor Green
 
 Get-ChildItem -Path $ReleaseOutDir | ForEach-Object {
@@ -277,5 +153,5 @@ Get-ChildItem -Path $ReleaseOutDir | ForEach-Object {
 }
 
 Write-Host "`nRelease Verification:" -ForegroundColor Cyan
-Write-Host "  All zip files are confirmed clean and sanitized (0 credentials / 0 config.json)." -ForegroundColor White
+Write-Host "  The Windows ZIP is assembled from an explicit allow-list (no private config.json)." -ForegroundColor White
 Write-Host "  Users import cluster access dynamically with invite keys via GUI onboarding." -ForegroundColor White

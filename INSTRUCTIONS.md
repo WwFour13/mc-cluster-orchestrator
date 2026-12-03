@@ -32,13 +32,16 @@ Co-hosts do **not** need a Backblaze account, do **not** configure port forwardi
 Download the installer for your operating system from [GitHub Releases](https://github.com/WwFour13/mc-cluster-orchestrator/releases/latest):
 
 * **Windows**: Download and run `MinecraftClusterSetup.exe`.
-  * *Features*: Automatically configures Java 21 LTS if missing, creates Desktop and Start Menu shortcuts with the native cluster icon.
-  * *Portable Alternative*: Download `Minecraft-Cluster-Windows-Portable.zip`, extract to any folder, and double-click `MinecraftCluster.exe`.
-* **macOS**: Download `Minecraft-Cluster-macOS.zip`, extract, and drag `Minecraft Cluster Server.app` to your Applications or Desktop.
+  * *Features*: Automatically configures Java 25 LTS if missing, downloads SHA-256 verified `rclone`, attempts to download Playit, and creates Desktop and Start Menu shortcuts with the native cluster icon. If Playit is unavailable, setup continues and displays manual download instructions.
+  * *Portable Alternative*: Download `Minecraft-Cluster-Windows-Portable.zip`, extract to any folder, and double-click `MinecraftCluster.exe` (first launch auto-fetches verified `rclone` and attempts to fetch Playit).
+* **macOS**: Download and extract `Minecraft-Cluster-macOS.zip`, then run `Setup_Mac_App.command` to create the `Minecraft Cluster Server.app` on your Desktop.
 * **Linux**: Open terminal and run the one-line bootstrap installer:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/WwFour13/mc-cluster-orchestrator/master/install.sh | bash
   ```
+  On apt-based systems, the installer configures the official Eclipse Temurin repository to install Java 25. Playit is optional; if its download fails, the installer prints the official release asset, destination path, and Linux executable-permission command. The official assets are also available from [Playit v0.15.26](https://github.com/playit-cloud/playit-agent/releases/tag/v0.15.26).
+
+  For manual installation, place the matching Windows/Linux asset in the installed app's `bin` directory beside `ServerLauncher.jar`, naming it `playit.exe` on Windows or `playit` on Linux. Linux users must run `chmod +x` on the binary. The installer prints the exact asset and path for the detected architecture.
 
 ---
 
@@ -185,6 +188,7 @@ For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `S
 | `java -jar ServerLauncher.jar push` | Flushes local world saves, increments the generation counter, and syncs to B2. |
 | `java -jar ServerLauncher.jar publish-update` | Uploads plugins, runtime assets, configs, and the latest orchestrator to `/dist`. |
 | `java -jar ServerLauncher.jar push-launcher` | Uploads the standalone `ServerLauncher.jar` to B2 for co-host auto-updating. |
+| `java -jar ServerLauncher.jar install-tools` | Downloads and SHA-256 verifies missing `rclone` (`v1.75.2`) and attempts `playit` (`v0.15.26`) in `bin/`. Rclone failure stops setup; Playit failure is non-fatal and prints manual installation instructions. |
 | `java -jar ServerLauncher.jar cleanup` | Executes an immediate cloud storage sweep, purging dead historical chunk revisions. |
 | `java -jar ServerLauncher.jar unlock` | Releases stranded local and distributed cloud locks. |
 | `java -jar ServerLauncher.jar remote-stop [reason]` | Dispatches a remote stop signal to the active host. |

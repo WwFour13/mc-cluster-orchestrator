@@ -72,6 +72,14 @@ if exist "%ORCH_DIR%\cluster-guard\build_guard.bat" (
     echo [MC Cluster Guard] Triggering ClusterGuard build...
     echo ========================================================
     call "%ORCH_DIR%\cluster-guard\build_guard.bat"
+    if errorlevel 1 (
+        echo [ERROR] ClusterGuard build failed.
+        exit /b 1
+    )
+    if not exist "!TARGET_DIR!\plugins\ClusterGuard.jar" (
+        echo [ERROR] ClusterGuard build completed without producing ClusterGuard.jar.
+        exit /b 1
+    )
 )
 
 :: 6. Auto-provision operational templates into deployment folder
@@ -81,24 +89,15 @@ if exist "%ORCH_DIR%\templates" (
     echo [MC Cluster Orchestrator] Deploying operational templates...
     echo ========================================================
     
-    :: Clean up legacy subdirectories if present
+    :: Clean up legacy subdirectories and retired wrapper scripts without deleting user tools
     if exist "!TARGET_DIR!\windows" rd /s /q "!TARGET_DIR!\windows"
     if exist "!TARGET_DIR!\mac-linux" rd /s /q "!TARGET_DIR!\mac-linux"
-
-    :: Deploy launchers to root
-    if exist "%ORCH_DIR%\templates\windows\START_SERVER.bat" copy /y "%ORCH_DIR%\templates\windows\START_SERVER.bat" "!TARGET_DIR!\START_SERVER.bat" >nul
-    if exist "%ORCH_DIR%\templates\windows\Setup_Desktop_Shortcut.bat" copy /y "%ORCH_DIR%\templates\windows\Setup_Desktop_Shortcut.bat" "!TARGET_DIR!\Setup_Desktop_Shortcut.bat" >nul
-    if exist "%ORCH_DIR%\templates\windows\Install_Minecraft_Cluster.bat" copy /y "%ORCH_DIR%\templates\windows\Install_Minecraft_Cluster.bat" "!TARGET_DIR!\Install_Minecraft_Cluster.bat" >nul
-    if exist "%ORCH_DIR%\templates\mac-linux\START_SERVER.command" copy /y "%ORCH_DIR%\templates\mac-linux\START_SERVER.command" "!TARGET_DIR!\START_SERVER.command" >nul
-    if exist "%ORCH_DIR%\templates\mac-linux\Setup_Mac_App.command" copy /y "%ORCH_DIR%\templates\mac-linux\Setup_Mac_App.command" "!TARGET_DIR!\Setup_Mac_App.command" >nul
-    if exist "%ORCH_DIR%\templates\mac-linux\Install_Minecraft_Cluster.command" copy /y "%ORCH_DIR%\templates\mac-linux\Install_Minecraft_Cluster.command" "!TARGET_DIR!\Install_Minecraft_Cluster.command" >nul
-    echo   [OK] Deployed primary launchers and installers
-
-    :: Deploy tools/ folder
-    if not exist "!TARGET_DIR!\tools" mkdir "!TARGET_DIR!\tools"
-    if exist "%ORCH_DIR%\templates\windows\tools" copy /y "%ORCH_DIR%\templates\windows\tools\*" "!TARGET_DIR!\tools\" >nul
-    if exist "%ORCH_DIR%\templates\mac-linux\tools" copy /y "%ORCH_DIR%\templates\mac-linux\tools\*" "!TARGET_DIR!\tools\" >nul
-    echo   [OK] Deployed tools\ scripts
+    for %%F in (START_SERVER.bat LAUNCH_ORCHESTRATOR.bat Setup_Desktop_Shortcut.bat Install_Minecraft_Cluster.bat START_SERVER.command LAUNCH_ORCHESTRATOR.command Setup_Mac_App.command Install_Minecraft_Cluster.command) do (
+        if exist "!TARGET_DIR!\%%F" del /f /q "!TARGET_DIR!\%%F" >nul 2>&1
+    )
+    for %%F in (publish_update.bat push_launcher.bat setup_shortcut.ps1 sync_pull.bat sync_push.bat sync_pull.command sync_push.command) do (
+        if exist "!TARGET_DIR!\tools\%%F" del /f /q "!TARGET_DIR!\tools\%%F" >nul 2>&1
+    )
 
     :: Deploy root templates
     if exist "%ORCH_DIR%\templates\icon.ico" (

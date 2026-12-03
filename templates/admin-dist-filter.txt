@@ -32,15 +32,13 @@
 - /ServerLauncher.jar
 - /plugins/*playit*
 - /plugins/playit-gg/**
+- /tools/**
+- *.bat
+- *.sh
+- *.command
+- *.ps1
 
-# Include runtime scripts, plugins, and configs
-+ /LAUNCH_ORCHESTRATOR.bat
-+ /LAUNCH_ORCHESTRATOR.command
-+ /LAUNCH_ORCHESTRATOR.sh
-+ /START_SERVER.bat
-+ /START_SERVER.command
-+ /Setup_Desktop_Shortcut.bat
-+ /Setup_Mac_App.command
+# Include runtime server assets, filters, plugins, and configs
 + /rclone-filter.txt
 + /admin-dist-filter.txt
 + /server.properties
@@ -53,7 +51,6 @@
 + /wepif.yml
 + /config/**
 + /plugins/**
-+ /tools/**
 + /server-icon.png
 + /eula.txt
 

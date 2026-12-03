@@ -33,14 +33,14 @@ EOF
 cat << EOF > "$APP_DIR/Contents/MacOS/run.sh"
 #!/usr/bin/env bash
 
-# Check Java 21
+# Check Java 21, the minimum runtime for the orchestrator JAR
 JAVA_VER=0
 if command -v java >/dev/null 2>&1; then
     JAVA_VER=\$(java -version 2>&1 | awk -F '"' '/version/ {print \$2}' | awk -F '.' '{if (\$1 == "1") print \$2; else print \$1}')
 fi
 
-if [ "\$JAVA_VER" -lt 17 ] 2>/dev/null; then
-    CHOICE=\$(osascript -e 'display dialog "Java 21 LTS is required for Minecraft server hosting.\nWould you like to open the official Eclipse Adoptium download page?" buttons {"Cancel", "Download Java 21"} default button 2 with title "Java 21 Required"')
+if [ "\$JAVA_VER" -lt 21 ] 2>/dev/null; then
+    CHOICE=\$(osascript -e 'display dialog "Java 21 or newer is required to run the orchestrator. Hosting PaperMC 26.3 also requires Java 25 or newer.\nWould you like to open the official Eclipse Adoptium download page?" buttons {"Cancel", "Download Java 21"} default button 2 with title "Java 21 Required"')
     if [[ "\$CHOICE" == *"Download"* ]]; then
         open "https://adoptium.net/temurin/releases/?version=21"
     fi

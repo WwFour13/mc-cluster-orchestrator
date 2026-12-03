@@ -44,6 +44,7 @@ call :run_test TestDirectWorldSafety "Dual Persistence and level.dat Conflict Gu
 call :run_test TestZipDestinationSafety "ZIP Destination Containment and Symlink Guard"
 call :run_test TestCleanupReporting "Local-Only and Cloud Cleanup Reporting"
 call :run_test TestPaperCoreLifecycle "Paper Core Selection, Manifest Pinning, and Forced Co-Host Sync"
+call :run_test TestToolDownloader "Verified Third-Party Tool Bootstrapping and Zip-Slip Guards"
 
 echo.
 echo [DOMAIN 2] Backblaze B2, Concurrency and Quota Protection Tests (tests/backblaze/)
@@ -67,13 +68,13 @@ echo.
 echo ================================================================================
 echo                            TEST SCOREBOARD
 echo ================================================================================
-echo Total Test Suites Executed : 20
+echo Total Test Suites Executed : 21
 echo Passed                     : !PASSED_COUNT!
 echo Failed                     : !FAILED_COUNT!
 echo.
 
 if !FAILED_COUNT! equ 0 (
-    echo [STATUS] ALL 20 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
+    echo [STATUS] ALL 21 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
     echo ================================================================================
     if "%DO_PAUSE%"=="1" pause
     exit /b 0

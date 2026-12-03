@@ -104,10 +104,21 @@ public class TestStarterPackLifecycle {
 
             Path binDir = tempSrc.resolve("bin");
             Files.createDirectories(binDir);
-            Files.writeString(binDir.resolve("core.dat"), "MOCK_PAPER_CORE_BINARY", StandardCharsets.UTF_8);
+            byte[] mockPaperBytes = "MOCK_PAPER_CORE_BINARY".getBytes(StandardCharsets.UTF_8);
+            Files.write(binDir.resolve("core.dat"), mockPaperBytes);
+            String mockPaperSha = PaperDownloader.sha256Hex(binDir.resolve("core.dat"));
+            PaperDownloader.writeCoreState(tempSrc, new PaperDownloader.CoreMetadata(
+                    "paper", "26.3", 237, mockPaperSha, "2026-11-29T00:00:00Z"));
             Files.writeString(binDir.resolve("rclone.exe"), "MOCK_RCLONE_EXE", StandardCharsets.UTF_8);
             Files.writeString(binDir.resolve("playit.exe"), "MOCK_PLAYIT_EXE", StandardCharsets.UTF_8);
             Files.writeString(binDir.resolve("icon.ico"), "MOCK_ICON", StandardCharsets.UTF_8);
+            Files.createDirectories(tempSrc.resolve("tools"));
+            Files.writeString(tempSrc.resolve("tools").resolve("setup_shortcut.ps1"), "# shortcut\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("MinecraftCluster.exe"), "MOCK_EXE", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("ServerLauncher.jar"), "MOCK_JAR", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("LAUNCH_ORCHESTRATOR.bat"), "@echo off\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("START_SERVER.bat"), "@echo off\n", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("Setup_Desktop_Shortcut.bat"), "@echo off\n", StandardCharsets.UTF_8);
 
             // Multi-dimension worlds + Paper /config + root YAML configs + legacy PlayIt plugin (should be scrubbed)
             Path netherRegion = tempSrc.resolve("world_nether").resolve("DIM-1").resolve("region");
@@ -159,37 +170,72 @@ public class TestStarterPackLifecycle {
                 }
             }
 
-            // Security & legacy scrub assertions
+            // Security, legacy scrub, and lean-pack exclusions (app installers already ship binaries & scripts)
             assertFalse(zipEntries.contains("config.json"), "SECURITY LEAK: config.json must NEVER be included in starter pack!");
             assertFalse(zipEntries.contains("plugins/playit-gg/config.yml"), "Legacy plugins/playit-gg must be skipped during export");
             assertFalse(zipEntries.contains("plugins/playit-legacy.jar"), "Legacy playit plugin JAR must be skipped during export");
+            assertFalse(zipEntries.contains("bin/core.dat"), "Official Paper core.dat must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("bin/rclone.exe"), "bin/rclone.exe must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("bin/playit.exe"), "bin/playit.exe must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("bin/icon.ico"), "bin/icon.ico must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("MinecraftCluster.exe"), "MinecraftCluster.exe must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("ServerLauncher.jar"), "ServerLauncher.jar must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("LAUNCH_ORCHESTRATOR.bat"), "LAUNCH_ORCHESTRATOR.bat must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("START_SERVER.bat"), "START_SERVER.bat must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("START_SERVER.command"), "START_SERVER.command must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("Setup_Desktop_Shortcut.bat"), "Setup_Desktop_Shortcut.bat must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("tools/setup_shortcut.ps1"), "tools/ scripts must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains(".cluster_session"), "Redundant .cluster_session must be omitted from lean co-host pack");
 
-            // Essential inclusions
+            // Essential cluster data inclusions
             assertTrue(zipEntries.contains("world/level.dat"), "world/level.dat must be included");
             assertTrue(zipEntries.contains("world/region/r.0.0.mca"), "world region files must be included");
             assertTrue(zipEntries.contains("world_nether/DIM-1/region/r.0.0.mca"), "world_nether region files must be included");
             assertTrue(zipEntries.contains("world_the_end/DIM1/region/r.0.0.mca"), "world_the_end region files must be included");
             assertTrue(zipEntries.contains("config/paper-global.yml"), "config/paper-global.yml must be included");
-            assertTrue(zipEntries.contains("bin/core.dat"), "bin/core.dat must be included");
-            assertTrue(zipEntries.contains("bin/rclone.exe"), "bin/rclone.exe must be included");
-            assertTrue(zipEntries.contains("bin/playit.exe"), "bin/playit.exe must be included");
+            assertTrue(zipEntries.contains("bin/.core_state.json"), "bin/.core_state.json metadata must be included");
             assertTrue(zipEntries.contains("plugins/ClusterGuard.jar"), "plugins/ClusterGuard.jar must be included");
             assertTrue(zipEntries.contains("server.properties"), "server.properties must be included");
             assertTrue(zipEntries.contains("permissions.yml"), "permissions.yml must be included");
             assertTrue(zipEntries.contains("usercache.json"), "usercache.json must be included");
-            assertTrue(zipEntries.contains("START_SERVER.command"), "START_SERVER.command must be included");
             assertTrue(zipEntries.contains("playit.toml"), "playit.toml must be included");
             assertTrue(zipEntries.contains("manifest.json"), "manifest.json must be included");
-            assertTrue(zipEntries.contains(".cluster_session"), ".cluster_session must be included");
             assertTrue(zipEntries.contains("eula.txt"), "eula.txt must be included");
 
-            // 4. Execute importStarterPack into clean destination
+            // Custom core fallback: non-Paper core.dat MUST still be bundled when core_source != paper
+            Path customSrc = Files.createTempDirectory("test-starterpack-custom");
+            Path customZip = Files.createTempFile("test-starterpack-custom", ".zip");
+            try {
+                Files.createDirectories(customSrc.resolve("world"));
+                Files.writeString(customSrc.resolve("world").resolve("level.dat"), "CUSTOM_LEVEL", StandardCharsets.UTF_8);
+                Files.createDirectories(customSrc.resolve("bin"));
+                Files.writeString(customSrc.resolve("bin").resolve("core.dat"), "CUSTOM_PURPUR_JAR", StandardCharsets.UTF_8);
+                Files.writeString(customSrc.resolve("bin").resolve("rclone.exe"), "MOCK_RCLONE_EXE", StandardCharsets.UTF_8);
+                ServerLauncher.exportStarterPack(customSrc, customZip, msg -> {});
+                Set<String> customEntries = new HashSet<>();
+                try (ZipInputStream czis = new ZipInputStream(Files.newInputStream(customZip))) {
+                    ZipEntry ce;
+                    while ((ce = czis.getNextEntry()) != null) {
+                        customEntries.add(ce.getName());
+                        czis.closeEntry();
+                    }
+                }
+                assertTrue(customEntries.contains("bin/core.dat"), "Custom non-Paper bin/core.dat must still be packaged");
+                assertFalse(customEntries.contains("bin/rclone.exe"), "Custom core export must still omit bin/rclone.exe");
+            } finally {
+                Files.deleteIfExists(customZip);
+                safeDeleteDir(customSrc);
+            }
+
+            // 4. Execute importStarterPack into clean destination (app binaries remain solely in Installed App folder)
             String clusterId = ServerLauncher.importStarterPack(tempZip, tempDest, null, msg -> {});
             assertNotNull(clusterId, "Import must return a valid cluster ID");
 
             // Verify unpacked destination files & onboarding readiness (no config.json until co-host enters mc-cluster:// invite key)
             assertFalse(Files.exists(tempDest.resolve("config.json")),
                     "Imported GUI cohost pack must leave config.json unset so new co-host onboards with their mc-cluster:// invite key");
+            assertFalse(Files.exists(tempDest.resolve("bin/core.dat")),
+                    "Official Paper core.dat must stay absent after lean import until PaperMC API auto-fetch on boot");
             assertTrue(Files.exists(tempDest.resolve("world/level.dat")), "Imported world/level.dat must exist");
             assertTrue(Files.exists(tempDest.resolve("world_nether/DIM-1/region/r.0.0.mca")), "Imported world_nether must exist");
             assertTrue(Files.exists(tempDest.resolve("world_the_end/DIM1/region/r.0.0.mca")), "Imported world_the_end must exist");
@@ -198,8 +244,15 @@ public class TestStarterPackLifecycle {
                     "MOCK_LEVEL_DAT_CONTENT", "world/level.dat content must match");
 
             assertTrue(Files.exists(tempDest.resolve("world/region/r.0.0.mca")), "Imported region file must exist");
-            assertTrue(Files.exists(tempDest.resolve("bin/core.dat")), "Imported bin/core.dat must exist");
-            assertTrue(Files.exists(tempDest.resolve("bin/playit.exe")), "Imported bin/playit.exe must exist");
+            assertTrue(Files.exists(tempDest.resolve("bin/.core_state.json")), "Imported bin/.core_state.json must exist");
+            assertFalse(Files.exists(tempDest.resolve("bin/rclone.exe")), "App binary bin/rclone.exe must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("bin/playit.exe")), "App binary bin/playit.exe must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("MinecraftCluster.exe")), "App binary MinecraftCluster.exe must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("ServerLauncher.jar")), "App binary ServerLauncher.jar must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("LAUNCH_ORCHESTRATOR.bat")), "Legacy LAUNCH_ORCHESTRATOR.bat must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("START_SERVER.bat")), "Legacy START_SERVER.bat must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("Setup_Desktop_Shortcut.bat")), "Legacy Setup_Desktop_Shortcut.bat must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("tools/setup_shortcut.ps1")), "Legacy tools/ scripts must not be copied into cluster workspace");
             assertTrue(Files.exists(tempDest.resolve("plugins/ClusterGuard.jar")), "Imported ClusterGuard must exist");
             assertTrue(Files.exists(tempDest.resolve("playit.toml")), "Imported playit.toml must exist");
 

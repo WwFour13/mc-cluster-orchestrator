@@ -181,8 +181,6 @@ public class TestRcloneFlagIntegrity {
 
             java.util.List<String> requiredFiles = java.util.List.of(
                 "manifest.json",
-                "START_SERVER.bat",
-                "START_SERVER.command",
                 "rclone-filter.txt",
                 "admin-dist-filter.txt",
                 "server.properties",
@@ -237,7 +235,13 @@ public class TestRcloneFlagIntegrity {
                 "world_nether/session.lock",
                 "remote_stop.signal",
                 // Scripts, JARs (world sync leaves plugin JARs to /dist), updates, logs, executables & archives
+                "START_SERVER.bat",
+                "START_SERVER.command",
                 "LAUNCH_ORCHESTRATOR.bat",
+                "LAUNCH_ORCHESTRATOR.command",
+                "LAUNCH_ORCHESTRATOR.sh",
+                "Setup_Desktop_Shortcut.bat",
+                "Setup_Mac_App.command",
                 "Install_Minecraft_Cluster.bat",
                 "Install_Minecraft_Cluster.command",
                 "setup.sh",
@@ -466,6 +470,31 @@ public class TestRcloneFlagIntegrity {
                 failures++;
             }
 
+            // Retired wrapper migration: prior strict filters with + /START_SERVER.* auto-migrate cleanly
+            Path retiredWrapperDir = Files.createDirectories(tempRoot.resolve("retired-wrapper-filter"));
+            String priorTemplateWithStartServer = Files.readString(templateFilterPath, StandardCharsets.UTF_8)
+                    .replace("+ /rclone-filter.txt", "+ /START_SERVER.bat\n+ /START_SERVER.command\n+ /rclone-filter.txt");
+            Files.writeString(retiredWrapperDir.resolve("rclone-filter.txt"), priorTemplateWithStartServer, StandardCharsets.UTF_8);
+            boolean retiredMigrated = ServerLauncher.ensureFilterIntegrity(retiredWrapperDir);
+            String migratedContent = Files.readString(retiredWrapperDir.resolve("rclone-filter.txt"), StandardCharsets.UTF_8);
+            if (retiredMigrated && !migratedContent.contains("START_SERVER.bat") && !migratedContent.contains("START_SERVER.command")) {
+                System.out.println("  ✓ PASS: Retired + /START_SERVER.* rules auto-migrated out of strict allow-list");
+            } else {
+                System.err.println("  ✗ FAIL: Retired + /START_SERVER.* filter did not migrate cleanly");
+                failures++;
+            }
+
+            // Tampered filter with BOTH retired + /START_SERVER.bat and foreign + /private/** must still fail closed
+            Path tamperedRetiredDir = Files.createDirectories(tempRoot.resolve("tampered-retired-filter"));
+            Files.writeString(tamperedRetiredDir.resolve("rclone-filter.txt"),
+                    priorTemplateWithStartServer.replace("- *", "+ /private/**\n- *"), StandardCharsets.UTF_8);
+            if (!ServerLauncher.ensureFilterIntegrity(tamperedRetiredDir)) {
+                System.out.println("  ✓ PASS: Tampered filter carrying retired rules still failed closed");
+            } else {
+                System.err.println("  ✗ FAIL: Tampered filter carrying retired rules was accepted");
+                failures++;
+            }
+
             Path writeFailureRoot = Files.createTempFile(tempRoot, "filter-write-failure-", ".tmp");
             boolean writeFailureRejected = !ServerLauncher.ensureFilterIntegrity(writeFailureRoot);
             MockRcloneHarness.reset();
@@ -599,9 +628,7 @@ public class TestRcloneFlagIntegrity {
                 "wepif.yml",
                 "config/paper-global.yml",
                 "rclone-filter.txt",
-                "admin-dist-filter.txt",
-                "START_SERVER.bat",
-                "START_SERVER.command"
+                "admin-dist-filter.txt"
             );
             java.util.List<String> mustExclude = java.util.List.of(
                 "config.json",
@@ -614,6 +641,15 @@ public class TestRcloneFlagIntegrity {
                 "world/level.dat",
                 "world_nether/DIM-1/level.dat",
                 "ServerLauncher.jar",
+                "MinecraftCluster.exe",
+                "START_SERVER.bat",
+                "START_SERVER.command",
+                "LAUNCH_ORCHESTRATOR.bat",
+                "LAUNCH_ORCHESTRATOR.command",
+                "LAUNCH_ORCHESTRATOR.sh",
+                "Setup_Desktop_Shortcut.bat",
+                "Setup_Mac_App.command",
+                "tools/helper.txt",
                 "mods/some-mod.jar",
                 ".env"
             );

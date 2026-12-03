@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MinecraftClusterInstaller
@@ -200,25 +201,35 @@ namespace MinecraftClusterInstaller
             try
             {
                 // Step 1: Java 25 Check & Auto-Install
-                UpdateStatus("[1/4] Verifying Java 25 runtime...", 15);
-                EnsureJava25();
+                UpdateStatus("[1/5] Verifying Java 25 runtime...", 15);
+                string javaExe = EnsureJava25();
 
                 // Step 2: Prepare Target Directory
-                UpdateStatus("[2/4] Preparing installation directory...", 35);
+                UpdateStatus("[2/5] Preparing installation directory...", 30);
                 if (!Directory.Exists(targetDirectory))
                 {
                     Directory.CreateDirectory(targetDirectory);
                 }
 
                 // Step 3: Deploy or Download Application Bundle
-                UpdateStatus("[3/4] Deploying cluster platform assets...", 50);
+                UpdateStatus("[3/5] Deploying cluster platform assets...", 45);
                 DeployApplicationBundle();
 
-                // Step 4: Register Desktop and Start Menu Shortcuts
-                UpdateStatus("[4/4] Configuring Desktop and Windows Search shortcuts...", 85);
+                // Step 4: Fetch Verified Third-Party Helpers (rclone & playit)
+                UpdateStatus("[4/5] Fetching verified rclone & optional Playit binaries...", 78);
+                string toolNotice = EnsureThirdPartyTools(javaExe);
+
+                // Step 5: Register Desktop and Start Menu Shortcuts
+                UpdateStatus("[5/5] Configuring Desktop and Windows Search shortcuts...", 92);
                 CreateShortcuts();
 
-                // Step 5: Launch Application
+                if (!string.IsNullOrWhiteSpace(toolNotice))
+                {
+                    this.Invoke(new Action(() => MessageBox.Show(this, toolNotice, "Playit Tunnel Not Installed",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+                }
+
+                // Step 6: Launch Application
                 UpdateStatus("Installation complete! Launching Minecraft Cluster...", 100);
                 Thread.Sleep(1000);
 
@@ -235,19 +246,15 @@ namespace MinecraftClusterInstaller
                 }
                 else
                 {
-                    string launcherBat = Path.Combine(targetDirectory, "LAUNCH_ORCHESTRATOR.bat");
-                    if (!File.Exists(launcherBat))
-                    {
-                        launcherBat = Path.Combine(targetDirectory, "START_SERVER.bat");
-                    }
-                    if (File.Exists(launcherBat))
+                    string jarPath = Path.Combine(targetDirectory, "ServerLauncher.jar");
+                    if (File.Exists(jarPath))
                     {
                         ProcessStartInfo psi = new ProcessStartInfo
                         {
-                            FileName = launcherBat,
+                            FileName = "javaw.exe",
+                            Arguments = "-jar \"" + jarPath + "\"",
                             WorkingDirectory = targetDirectory,
-                            UseShellExecute = true,
-                            WindowStyle = ProcessWindowStyle.Hidden
+                            UseShellExecute = true
                         };
                         Process.Start(psi);
                     }
@@ -271,16 +278,17 @@ namespace MinecraftClusterInstaller
             }
         }
 
-        private void EnsureJava25()
+        private string EnsureJava25()
         {
-            int javaMajor = GetInstalledJavaMajorVersion();
-            if (javaMajor >= 25)
+            int javaMajor;
+            string javaPath = ResolveJava25Executable(out javaMajor);
+            if (javaMajor >= 25 && !string.IsNullOrEmpty(javaPath))
             {
-                UpdateStatus("[1/4] Detected compatible Java " + javaMajor + " LTS.", 25);
-                return;
+                UpdateStatus("[1/5] Detected compatible Java " + javaMajor + " LTS.", 22);
+                return javaPath;
             }
 
-            UpdateStatus("[1/4] Java 25 not found (Detected " + (javaMajor > 0 ? javaMajor.ToString() : "none") + "). Installing Eclipse Adoptium Temurin 25 via winget...", 20);
+            UpdateStatus("[1/5] Java 25 not found (Detected " + (javaMajor > 0 ? javaMajor.ToString() : "none") + "). Installing Eclipse Adoptium Temurin 25 via winget...", 18);
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
@@ -291,26 +299,129 @@ namespace MinecraftClusterInstaller
                     UseShellExecute = false
                 };
                 Process p = Process.Start(psi);
-                if (p != null)
+                if (p == null)
                 {
-                    p.WaitForExit(180000); // Wait up to 3 mins
+                    throw new InvalidOperationException("Windows could not start winget.");
                 }
+                using (p)
+                {
+                    if (!p.WaitForExit(180000))
+                    {
+                        throw new TimeoutException("The Java 25 installation did not finish within three minutes.");
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        throw new InvalidOperationException("winget exited with code " + p.ExitCode + ".");
+                    }
+                }
+
+                javaPath = ResolveJava25Executable(out javaMajor);
+                if (javaMajor < 25 || string.IsNullOrEmpty(javaPath))
+                {
+                    throw new InvalidOperationException("winget completed, but Java 25 was not detected. Restart the installer after Java 25 is installed.");
+                }
+                UpdateStatus("[1/5] Detected compatible Java " + javaMajor + " LTS.", 25);
+                return javaPath;
             }
-            catch
+            catch (Exception ex)
             {
-                // Fallback to direct download page
-                Process.Start("https://adoptium.net/temurin/releases/?version=25");
-                MessageBox.Show("PaperMC 26.3 requires Java 25 LTS or higher.\nPlease complete the Java 25 installation from your browser, then click OK.", "Java 25 Required", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                throw new InvalidOperationException(
+                    "Java 25 could not be installed or verified. Install it manually from https://adoptium.net/temurin/releases/?version=25, then run setup again. " + ex.Message,
+                    ex);
             }
         }
 
-        private int GetInstalledJavaMajorVersion()
+        private string EnsureThirdPartyTools(string javaExe)
+        {
+            string jarPath = Path.Combine(targetDirectory, "ServerLauncher.jar");
+            if (!File.Exists(jarPath))
+            {
+                throw new FileNotFoundException("ServerLauncher.jar was not found after extracting the release package.", jarPath);
+            }
+            string javaCommand = string.IsNullOrEmpty(javaExe) ? "java" : javaExe;
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = javaCommand,
+                Arguments = "-jar \"" + jarPath + "\" install-tools",
+                WorkingDirectory = targetDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                UseShellExecute = false
+            };
+            using (Process p = Process.Start(psi))
+            {
+                if (p == null)
+                {
+                    throw new InvalidOperationException("Could not start Java to download rclone and playit.");
+                }
+                Task<string> stdOutTask = p.StandardOutput.ReadToEndAsync();
+                Task<string> stdErrTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(180000))
+                {
+                    try { p.Kill(); } catch (InvalidOperationException) { }
+                    p.WaitForExit();
+                    throw new TimeoutException("Downloading rclone and playit timed out.");
+                }
+                string stdOut = stdOutTask.Result;
+                string stdErr = stdErrTask.Result;
+                if (p.ExitCode != 0)
+                {
+                    string detail = !string.IsNullOrEmpty(stdErr) ? stdErr.Trim() : stdOut.Trim();
+                    throw new InvalidOperationException("Failed to fetch verified rclone/playit binaries (exit " + p.ExitCode + "): " + detail);
+                }
+                int noticeStart = stdOut.IndexOf("[Playit optional]", StringComparison.Ordinal);
+                return noticeStart >= 0 ? stdOut.Substring(noticeStart).Trim() : null;
+            }
+        }
+
+        private string ResolveJava25Executable(out int highestVersion)
+        {
+            int pathVersion = GetJavaMajorVersion("java");
+            highestVersion = pathVersion;
+            if (pathVersion >= 25) return "java";
+
+            string[] commonRoots = new string[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Adoptium"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java")
+            };
+            string bestPath = pathVersion > 0 ? "java" : null;
+            foreach (string root in commonRoots)
+            {
+                if (!Directory.Exists(root)) continue;
+                try
+                {
+                    foreach (string directory in Directory.GetDirectories(root))
+                    {
+                        string javaPath = Path.Combine(directory, "bin", "java.exe");
+                        if (File.Exists(javaPath))
+                        {
+                            int ver = GetJavaMajorVersion(javaPath);
+                            if (ver > highestVersion)
+                            {
+                                highestVersion = ver;
+                                bestPath = javaPath;
+                            }
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    // Continue probing other known Java locations.
+                }
+            }
+            return bestPath;
+        }
+
+        private int GetJavaMajorVersion(string javaCommand)
         {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
-                    FileName = "java",
+                    FileName = javaCommand,
                     Arguments = "-version",
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -335,7 +446,7 @@ namespace MinecraftClusterInstaller
                     }
                 }
             }
-            catch { }
+            catch (Exception) { }
             return 0;
         }
 
@@ -343,10 +454,10 @@ namespace MinecraftClusterInstaller
         {
             string currentDir = AppDomain.CurrentDomain.BaseDirectory;
             string localJar = Path.Combine(currentDir, "ServerLauncher.jar");
-            string localBat = Path.Combine(currentDir, "START_SERVER.bat");
+            string localExe = Path.Combine(currentDir, "MinecraftCluster.exe");
 
-            // Local Mode: If installer is adjacent to ServerLauncher.jar, copy local files directly
-            if (File.Exists(localJar) && File.Exists(localBat))
+            // Local Mode: If installer is adjacent to ServerLauncher.jar and MinecraftCluster.exe, copy local files directly
+            if (File.Exists(localJar) && File.Exists(localExe))
             {
                 UpdateStatus("[3/4] Copying files from local package...", 60);
                 CopyDirectoryRecursive(currentDir, targetDirectory);
@@ -415,14 +526,8 @@ namespace MinecraftClusterInstaller
             string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
             string startMenuDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string targetExe = Path.Combine(targetDirectory, "MinecraftCluster.exe");
-            string targetBat = Path.Combine(targetDirectory, "LAUNCH_ORCHESTRATOR.bat");
-            if (!File.Exists(targetBat))
-            {
-                targetBat = Path.Combine(targetDirectory, "START_SERVER.bat");
-            }
             string iconPath = Path.Combine(targetDirectory, "bin\\icon.ico");
-
-            string finalTarget = File.Exists(targetExe) ? targetExe : targetBat;
+            string finalTarget = File.Exists(targetExe) ? targetExe : Path.Combine(targetDirectory, "ServerLauncher.jar");
             bool isExe = File.Exists(targetExe);
 
             string script = string.Format(@"
@@ -441,8 +546,8 @@ if ($isExe) {{
     $s1.Arguments = ''
     $s1.IconLocation = ""$target,0""
 }} else {{
-    $s1.TargetPath = $env:ComSpec
-    $s1.Arguments = '/c `""' + $target + '`""'
+    $s1.TargetPath = 'javaw.exe'
+    $s1.Arguments = '-jar ""' + $target + '""'
     if (Test-Path $icon) {{ $s1.IconLocation = ""$icon,0"" }}
 }}
 $s1.WorkingDirectory = $dir
@@ -457,8 +562,8 @@ if ($isExe) {{
     $s2.Arguments = ''
     $s2.IconLocation = ""$target,0""
 }} else {{
-    $s2.TargetPath = $env:ComSpec
-    $s2.Arguments = '/c `""' + $target + '`""'
+    $s2.TargetPath = 'javaw.exe'
+    $s2.Arguments = '-jar ""' + $target + '""'
     if (Test-Path $icon) {{ $s2.IconLocation = ""$icon,0"" }}
 }}
 $s2.WorkingDirectory = $dir
