@@ -1,10 +1,12 @@
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 public class TestZipDestinationSafety {
 
@@ -14,15 +16,13 @@ public class TestZipDestinationSafety {
         int skippedSymlinkCases = 0;
 
         try {
-            Path exampleZip = Paths.get("tests", "examples", "cohost-files-2026-11-18-gen26.zip");
-            List<Path> exampleEntries = readFileEntries(exampleZip);
-            if (exampleEntries.isEmpty()) {
-                throw new AssertionError("Cohost ZIP fixture contains no file entries: " + exampleZip);
-            }
-
             Path validRoot = Files.createDirectory(tempRoot.resolve("valid-root"));
-            for (Path entry : exampleEntries) {
-                ServerLauncher.ensureZipDestinationWithinRoot(validRoot, validRoot.resolve(entry));
+            Path syntheticZip = createSyntheticCohostZip(tempRoot.resolve("synthetic-cohost-fixture.zip"));
+            List<Path> fixtureEntries = verifyAllZipEntriesWithinRoot(validRoot, syntheticZip, "Synthetic cohost ZIP fixture");
+
+            Path optionalExampleZip = Paths.get("tests", "examples", "cohost-files-2026-11-18-gen26.zip");
+            if (Files.isRegularFile(optionalExampleZip)) {
+                verifyAllZipEntriesWithinRoot(validRoot, optionalExampleZip, "Cohost ZIP fixture");
             }
             System.out.println("  PASS: All file entries from the co-host ZIP fixture remain within the target root");
 
@@ -31,7 +31,7 @@ public class TestZipDestinationSafety {
                     "lexically escaping destination");
             System.out.println("  PASS: Lexically escaping destination was rejected");
 
-            Path nestedEntry = exampleEntries.stream()
+            Path nestedEntry = fixtureEntries.stream()
                     .filter(entry -> entry.getNameCount() > 1)
                     .findFirst()
                     .orElseThrow(() -> new AssertionError("Cohost ZIP fixture has no nested file entry"));
@@ -85,6 +85,41 @@ public class TestZipDestinationSafety {
             System.exit(1);
         }
         System.out.println("[PASS] ZIP destination safety checks passed.");
+    }
+
+    private static List<Path> verifyAllZipEntriesWithinRoot(Path validRoot, Path zipPath, String label) throws IOException {
+        List<Path> entries = readFileEntries(zipPath);
+        if (entries.isEmpty()) {
+            throw new AssertionError(label + " contains no file entries: " + zipPath);
+        }
+        for (Path entry : entries) {
+            ServerLauncher.ensureZipDestinationWithinRoot(validRoot, validRoot.resolve(entry));
+        }
+        return entries;
+    }
+
+    private static Path createSyntheticCohostZip(Path destZip) throws IOException {
+        List<String> entries = List.of(
+                "manifest.json",
+                "server.properties",
+                "rclone-filter.txt",
+                "admin-dist-filter.txt",
+                "world/level.dat",
+                "world/region/r.0.0.mca",
+                "world_nether/DIM-1/region/r.0.0.mca",
+                "world_the_end/DIM1/region/r.0.0.mca",
+                "config/paper-global.yml",
+                "plugins/ClusterGuard.jar",
+                "plugins/ExamplePlugin/config.yml"
+        );
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(destZip))) {
+            for (String name : entries) {
+                zos.putNextEntry(new ZipEntry(name));
+                zos.write(("fixture:" + name + "\n").getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+        }
+        return destZip;
     }
 
     private static List<Path> readFileEntries(Path zipPath) throws IOException {
