@@ -672,6 +672,9 @@ public class ClusterGUI extends JFrame {
         if (!emergencyPushAvailable || !ServerLauncher.isEmergencyModeActive(rootDir)) return;
         if (!emergencyPushInProgress.compareAndSet(false, true)) return;
         updateEmergencyPushBanner(emergencyPushAvailable);
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "emergency.push.requested",
+                "source=gui, serverRunning=" + isServerRunning
+                        + ", localGeneration=" + ServerLauncher.readLocalGeneration(rootDir));
 
         if (isServerRunning) {
             appendConsoleLog("[EMERGENCY PUSH] Safe shutdown requested. The final save will be pushed before the reservation is released.");
@@ -2178,6 +2181,8 @@ public class ClusterGUI extends JFrame {
             launchLeaseLost.set(true);
             SwingUtilities.invokeLater(() -> {
                 isServerStopping = true;
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "shutdown.requested",
+                "source=gui, emergency=" + ServerLauncher.isEmergencyModeActive(rootDir));
                 primaryActionBtn.setText("LEASE LOST - STOPPING...");
                 primaryActionBtn.setEnabled(false);
                 if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
@@ -2226,6 +2231,8 @@ public class ClusterGUI extends JFrame {
 
                 ToolDownloader.ProvisionResult toolRes = ToolDownloader.ensureToolsInstalled(
                         rootDir, msg -> SwingUtilities.invokeLater(() -> appendConsoleLog(msg)));
+                ServerLauncher.logRuntimeEvent(rootDir, toolRes.rcloneAvailable() ? "INFO" : "ERROR",
+                        "preflight.tools.checked", "rcloneAvailable=" + toolRes.rcloneAvailable());
                 if (!toolRes.rcloneAvailable()) {
                     appendConsoleLog("[ABORT] Missing required cloud sync binary (rclone).");
                     abortLaunch("SYNC TOOL UNAVAILABLE (LAUNCH BLOCKED)\n\n" +
@@ -2244,26 +2251,45 @@ public class ClusterGUI extends JFrame {
                 updateMilestoneStep(0, "1. Version Check...", COLOR_AMBER, 15);
                 appendConsoleLog("[Step 1/5] Verifying cluster orchestrator compatibility...");
                 String minCloudVer = ServerLauncher.readCloudMinVersion(rootDir, rclone, b2Target);
-                if (minCloudVer != null && !minCloudVer.isEmpty()) {
-                    if (ServerLauncher.compareVersions(ServerLauncher.APP_VERSION, minCloudVer) < 0) {
-                        appendConsoleLog("[ABORT] Outdated orchestrator! Cluster requires v" + minCloudVer + " (Local is v" + ServerLauncher.APP_VERSION + ").");
-                        abortLaunch("Cluster requires orchestrator v" + minCloudVer + ".\nYour local version is v" + ServerLauncher.APP_VERSION + ".\nPlease update your launcher before hosting to ensure world integrity.");
-                        return;
-                    }
+                boolean versionCompatible = (minCloudVer == null || minCloudVer.isEmpty()
+                        || ServerLauncher.compareVersions(ServerLauncher.APP_VERSION, minCloudVer) >= 0);
+                ServerLauncher.logRuntimeEvent(rootDir, versionCompatible ? "INFO" : "WARN",
+                        "preflight.version.check",
+                        "localVersion=" + ServerLauncher.APP_VERSION
+                                + ", minCloudVersion=" + (minCloudVer != null && !minCloudVer.isEmpty() ? minCloudVer : "none")
+                                + ", compatible=" + versionCompatible);
+                if (!versionCompatible) {
+                    appendConsoleLog("[ABORT] Outdated orchestrator! Cluster requires v" + minCloudVer + " (Local is v" + ServerLauncher.APP_VERSION + ").");
+                    abortLaunch("Cluster requires orchestrator v" + minCloudVer + ".\nYour local version is v" + ServerLauncher.APP_VERSION + ".\nPlease update your launcher before hosting to ensure world integrity.");
+                    return;
                 }
                 updateMilestoneStep(0, "1. Up to Date", COLOR_EMERALD, 20);
 
                 // Port Check
-                if (!ServerLauncher.isPortAvailable(25565)) {
+                boolean portAvailable = ServerLauncher.isPortAvailable(25565);
+                ServerLauncher.logRuntimeEvent(rootDir, portAvailable ? "INFO" : "ERROR",
+                        "preflight.port.check", "port=25565, available=" + portAvailable);
+                if (!portAvailable) {
                     appendConsoleLog("[ERROR] Port 25565 is currently occupied.");
                     abortLaunch("Port 25565 is bound by another application.");
                     return;
                 }
 
                 // Active Host Priority Gate: If a host is already live and newcomer has no local world, prevent redundant downloads
-                if (ServerLauncher.isWorldEmpty(rootDir) && ServerLauncher.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
+                boolean worldEmpty = ServerLauncher.isWorldEmpty(rootDir);
+                boolean divergentMarker = ServerLauncher.hasDivergentMarker(rootDir);
+                boolean emergencyMarkerActive = ServerLauncher.isEmergencyModeActive(rootDir);
+                ServerLauncher.logRuntimeEvent(rootDir, "INFO", "preflight.world.state",
+                        "worldEmpty=" + worldEmpty
+                                + ", localGeneration=" + ServerLauncher.readLocalGeneration(rootDir)
+                                + ", divergentMarker=" + divergentMarker
+                                + ", emergencyMarker=" + emergencyMarkerActive);
+                if (worldEmpty && ServerLauncher.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
                     String lockHost = ServerLauncher.readLockHost(rootDir, rclone, b2Target);
                     String emergencyHost = ServerLauncher.getLastEmergencyReservationHost();
+                    ServerLauncher.logRuntimeEvent(rootDir, "WARN", "preflight.active_host_gate",
+                            "triggered=true, lockHost=" + (lockHost != null ? lockHost : "unknown")
+                                    + ", emergencyHost=" + (emergencyHost != null ? emergencyHost : "none"));
                     if (emergencyHost != null && !emergencyHost.isBlank()) {
                         String reason = buildEmergencyReservationBlockedReason(emergencyHost);
                         appendConsoleLog("[EMERGENCY LOCK] " + emergencyHost + " must push their local world before another host can start.");
@@ -2301,8 +2327,10 @@ public class ClusterGUI extends JFrame {
                 }
 
                 // Stale-host recovery check: If previous session lost ownership, local world is divergent
-                if (ServerLauncher.hasDivergentMarker(rootDir)) {
+                if (divergentMarker) {
                     appendConsoleLog("[RECOVERY REQUIRED] Local world is marked divergent from a previously lost session.");
+                    ServerLauncher.logRuntimeEvent(rootDir, "WARN", "ui.prompt.shown",
+                            "dialog=stale_host_recovery");
                     int recoveryChoice = JOptionPane.showConfirmDialog(this,
                             "STALE-HOST RECOVERY REQUIRED\n\n" +
                             "Your previous hosting session lost cloud ownership (its lease expired or was superseded).\n" +
@@ -2311,6 +2339,9 @@ public class ClusterGUI extends JFrame {
                             "A backup of your local world will be saved in backups/.\n\n" +
                             "Proceed with cloud recovery synchronization?",
                             "Divergent Local State", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                    ServerLauncher.logRuntimeEvent(rootDir, recoveryChoice == JOptionPane.YES_OPTION ? "INFO" : "WARN",
+                            "ui.prompt.choice",
+                            "dialog=stale_host_recovery, choice=" + (recoveryChoice == JOptionPane.YES_OPTION ? "YES" : "NO"));
                     if (recoveryChoice != JOptionPane.YES_OPTION) {
                         abortLaunch("STALE-HOST RECOVERY ABORTED\n\n" +
                                 "Launch cancelled. Your divergent local world remains in world/ and backups/.\n" +
@@ -2324,6 +2355,8 @@ public class ClusterGUI extends JFrame {
                 appendConsoleLog("[Step 2/5] Acquiring cluster cloud lock...");
                 boolean isEmergency = ServerLauncher.isEmergencyModeActive(rootDir);
                 if (isEmergency) {
+                    ServerLauncher.logRuntimeEvent(rootDir, "INFO", "emergency.mode.detected",
+                            "localGeneration=" + ServerLauncher.readLocalGeneration(rootDir));
                     if (!ServerLauncher.verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
                         abortLaunch("EMERGENCY CLOUD RESERVATION NOT VERIFIED\n\n" +
                                 "The persistent emergency reservation is missing or cannot be verified in Backblaze B2.\n" +
@@ -2347,12 +2380,16 @@ public class ClusterGUI extends JFrame {
                     if (lastCloudGenerationResult != null &&
                         lastCloudGenerationResult.status() == ServerLauncher.CloudGenerationResult.Status.QUOTA_EXCEEDED &&
                         !ServerLauncher.isWorldEmpty(rootDir)) {
+                        int localGenForOffer = ServerLauncher.readLocalGeneration(rootDir);
+                        ServerLauncher.logRuntimeEvent(rootDir, "WARN", "ui.prompt.shown",
+                                "dialog=emergency_mode_offer, cachedCloudStatus=" + lastCloudGenerationResult.status()
+                                        + ", localGeneration=" + localGenForOffer);
                         final int[] emChoice = new int[1];
                         try {
                             SwingUtilities.invokeAndWait(() -> {
                                 emChoice[0] = JOptionPane.showConfirmDialog(this,
                                         "Backblaze B2 Daily Quota Exceeded.\n\n" +
-                                        "You have an existing local world save (Generation #" + ServerLauncher.readLocalGeneration(rootDir) + ").\n" +
+                                        "You have an existing local world save (Generation #" + localGenForOffer + ").\n" +
                                         "Would you like to start in Emergency Local Mode?\n\n" +
                                         "• The server will run locally with Playit tunnel enabled for friends.\n" +
                                         "• A persistent cloud reservation will block other hosts; no heartbeat is required.\n" +
@@ -2363,7 +2400,11 @@ public class ClusterGUI extends JFrame {
                                         "Activate Emergency Local Mode?", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
                             });
                         } catch (Exception ignored) {}
-                        if (emChoice[0] == JOptionPane.YES_OPTION) {
+                        boolean acceptedEmergency = emChoice[0] == JOptionPane.YES_OPTION;
+                        ServerLauncher.logRuntimeEvent(rootDir, acceptedEmergency ? "INFO" : "WARN",
+                                "ui.prompt.choice",
+                                "dialog=emergency_mode_offer, choice=" + (acceptedEmergency ? "YES" : "NO"));
+                        if (acceptedEmergency) {
                             String emergencyLockId = ServerLauncher.acquireEmergencyCloudLock(
                                     rootDir, rclone, b2Target, localHost, staleMin);
                             if (emergencyLockId == null) {
@@ -2379,7 +2420,7 @@ public class ClusterGUI extends JFrame {
                                 return;
                             }
                             if (!ServerLauncher.activateEmergencyMode(rootDir, localHost,
-                                    ServerLauncher.readLocalGeneration(rootDir), "QUOTA_EXCEEDED", emergencyLockId)) {
+                                    localGenForOffer, "QUOTA_EXCEEDED", emergencyLockId)) {
                                 abortLaunch("EMERGENCY MARKER FAILED\n\n" +
                                         "The persistent cloud reservation was acquired, but its local owner marker could not be written.\n" +
                                         "Hosting is blocked. Use Emergency Force Unlock only after confirming no server is running.");
@@ -2396,6 +2437,9 @@ public class ClusterGUI extends JFrame {
                             return;
                         }
                     } else {
+                        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "emergency.offer.skipped",
+                                "cachedCloudStatus=" + (lastCloudGenerationResult != null ? lastCloudGenerationResult.status() : "none")
+                                        + ", worldEmpty=" + worldEmpty);
                         appendConsoleLog("[ABORT] Lock acquisition refused (Cluster is active on another host or cloud unreachable).");
                         abortLaunch("CLOUD LOCK REFUSED (LAUNCH BLOCKED)\n\n" +
                                 "The orchestrator cannot secure exclusive hosting rights on Backblaze B2:\n" +
@@ -2429,8 +2473,11 @@ public class ClusterGUI extends JFrame {
                 updateMilestoneStep(2, "3. Verifying Cloud...", COLOR_AMBER, 55);
                 appendConsoleLog("[Step 3/5] Verifying cloud generation & assessing bandwidth...");
                 if (isEmergency) {
-                    appendConsoleLog(String.format("[EMERGENCY MODE] Active: Bypassing cloud pull. Hosting locally on Base Generation #%d.", ServerLauncher.readLocalGeneration(rootDir)));
-                    updateMilestoneStep(2, "3. Emergency Base (#" + ServerLauncher.readLocalGeneration(rootDir) + ")", COLOR_AMBER, 65);
+                    int emergencyBaseGen = ServerLauncher.readLocalGeneration(rootDir);
+                    ServerLauncher.logRuntimeEvent(rootDir, "INFO", "sync.pull.emergency_bypass",
+                            "localGeneration=" + emergencyBaseGen);
+                    appendConsoleLog(String.format("[EMERGENCY MODE] Active: Bypassing cloud pull. Hosting locally on Base Generation #%d.", emergencyBaseGen));
+                    updateMilestoneStep(2, "3. Emergency Base (#" + emergencyBaseGen + ")", COLOR_AMBER, 65);
                 } else {
                     ServerLauncher.CloudGenerationResult cloudCheck = ServerLauncher.checkCloudGeneration(rootDir, rclone, b2Target);
                     if (cloudCheck.status() != ServerLauncher.CloudGenerationResult.Status.OK && cloudCheck.status() != ServerLauncher.CloudGenerationResult.Status.FRESH_BUCKET) {
@@ -2451,6 +2498,8 @@ public class ClusterGUI extends JFrame {
                     if (!ServerLauncher.hasDivergentMarker(rootDir)
                             && localGen > 0 && cloudGen > 0 && localGen == cloudGen
                             && !ServerLauncher.isWorldEmpty(rootDir)) {
+                        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "sync.pull.zero_egress",
+                                "cloudGeneration=" + cloudGen + ", localGeneration=" + localGen);
                         appendConsoleLog(String.format("[B2 Sync] Local base matches Cloud Generation #%d. Zero-egress bypass active (0 MB downloaded).", cloudGen));
                         updateMilestoneStep(2, "3. Synchronized (0 MB)", COLOR_EMERALD, 65);
                     } else {
@@ -2740,6 +2789,8 @@ public class ClusterGUI extends JFrame {
             return;
         }
         isServerStopping = true;
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "shutdown.requested",
+                "source=gui, emergency=" + ServerLauncher.isEmergencyModeActive(rootDir));
         primaryActionBtn.setText("SHUTTING DOWN...");
         primaryActionBtn.setEnabled(false);
         updateEmergencyPushBanner(emergencyPushAvailable);
@@ -2758,6 +2809,8 @@ public class ClusterGUI extends JFrame {
 
     private void cleanupPostShutdown(Path lockPath, String rclone, String b2Target, String localHost, int staleMin, String bwLimit) {
         isServerStopping = true;
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "shutdown.requested",
+                "source=gui, emergency=" + ServerLauncher.isEmergencyModeActive(rootDir));
         showServerStoppingRadarStatus();
         appendConsoleLog("[Step 5/5] Backing up final world state and releasing cloud lock...");
         boolean emergencySession = ServerLauncher.isEmergencyModeActive(rootDir);
@@ -4083,6 +4136,12 @@ public class ClusterGUI extends JFrame {
         Path started = ServerLauncher.startTestLog(rootDir, trimmed);
         updateTestLogControls();
         if (started != null) {
+            ServerLauncher.CloudGenerationResult cached = lastCloudGenerationResult;
+            ServerLauncher.logRuntimeEvent(rootDir, "INFO", "gui.test.context",
+                    "serverRunning=" + isServerRunning
+                            + ", cachedCloudStatus=" + (cached != null ? cached.status() : "none")
+                            + ", cachedCloudGeneration=" + (cached != null ? cached.generation() : -1)
+                            + ", cachedMinVersion=" + (cached != null && cached.minOrchestratorVersion() != null ? cached.minOrchestratorVersion() : "none"));
             appendConsoleLog("[Test Log] Recording '" + trimmed + "' -> logs/" + started.getFileName());
         }
     }

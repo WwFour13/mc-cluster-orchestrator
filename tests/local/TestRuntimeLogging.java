@@ -92,6 +92,68 @@ public class TestRuntimeLogging {
                 throw new AssertionError("New cluster root should receive its own startup log.");
             }
             System.out.println("  [PASS] Switching cluster root cleanly ends prior test log and initializes new log.");
+
+            // 5. Verify test.log.context, manifest.read.*, lock.emergency.*, and emergency.mode.* telemetry
+            MockRcloneHarness.setup();
+            try {
+                MockRcloneHarness.reset();
+                String mockRclone = MockRcloneHarness.getMockRclonePath();
+                String b2Target = "CLUSTER:unit-test-bucket/server";
+                Path emLog = ServerLauncher.startTestLog(tempRoot1, "Emergency Telemetry Check");
+
+                ServerLauncher.CloudGenerationResult manifestOk =
+                        ServerLauncher.checkCloudGeneration(tempRoot1, mockRclone, b2Target);
+                if (manifestOk.status() != ServerLauncher.CloudGenerationResult.Status.OK || manifestOk.generation() != 26) {
+                    throw new AssertionError("Expected OK manifest Gen #26 from mock harness, got " + manifestOk);
+                }
+
+                // Force initial_read failure for acquireEmergencyCloudLock (mirroring B2 quota block)
+                MockRcloneHarness.setRule("lockReadExitCode", "1");
+                String refusedLock = ServerLauncher.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
+                if (refusedLock != null) {
+                    throw new AssertionError("Expected acquireEmergencyCloudLock to fail closed when lock read fails.");
+                }
+
+                // Clear failure rule and acquire + activate + verify + clear emergency lock
+                MockRcloneHarness.reset();
+                String acquiredLock = ServerLauncher.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
+                if (acquiredLock == null) {
+                    throw new AssertionError("Expected acquireEmergencyCloudLock to succeed after resetting failure rule.");
+                }
+                if (!ServerLauncher.activateEmergencyMode(tempRoot1, "TesterHost", 26, "QUOTA_EXCEEDED", acquiredLock)) {
+                    throw new AssertionError("Expected activateEmergencyMode to write marker cleanly.");
+                }
+                if (!ServerLauncher.verifyEmergencyCloudLock(tempRoot1, mockRclone, b2Target)) {
+                    throw new AssertionError("Expected verifyEmergencyCloudLock to succeed for matching reservation.");
+                }
+                if (!ServerLauncher.clearEmergencyMode(tempRoot1)) {
+                    throw new AssertionError("Expected clearEmergencyMode to remove marker cleanly.");
+                }
+                ServerLauncher.endTestLog(tempRoot1);
+
+                String emLogContent = Files.readString(emLog);
+                String[] requiredMarkers = {
+                        "[test.log.context]",
+                        "[manifest.read.begin]",
+                        "[manifest.read.result] status=OK, cloudGeneration=26",
+                        "[lock.emergency.begin]",
+                        "[lock.emergency.refused.detail] phase=initial_read, reason=cloud_read_error",
+                        "[lock.emergency.candidate.published]",
+                        "[lock.emergency.verified]",
+                        "[emergency.mode.activated]",
+                        "[emergency.lock.verify] verified=true",
+                        "[emergency.mode.cleared]"
+                };
+                for (String marker : requiredMarkers) {
+                    if (!emLogContent.contains(marker)) {
+                        throw new AssertionError("Missing expected emergency/manifest telemetry marker '" + marker + "' in:\n" + emLogContent);
+                    }
+                }
+                System.out.println("  [PASS] test.log.context, manifest.read.*, lock.emergency.*, and emergency.mode.* telemetry verified.");
+            } finally {
+                MockRcloneHarness.teardown();
+            }
+
             System.out.println("TestRuntimeLogging: ALL ASSERTIONS PASSED (100% SUCCESS)");
         } finally {
             ServerLauncher.endTestLog(null);
