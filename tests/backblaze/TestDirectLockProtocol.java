@@ -86,15 +86,38 @@ public class TestDirectLockProtocol {
             // Case 4: Direct isCloudLocked() Evaluation of Active Lock
             MockRcloneHarness.reset();
             String nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now());
-            MockRcloneHarness.setLockJson(String.format("{\"host\":\"ActiveHost\",\"lock_id\":\"uuid-123\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
+            String activeLockJson = String.format(
+                    "{\"host\":\"ActiveHost\",\"lock_id\":\"uuid-123\",\"released\":false,\"timestamp\":\"%s\"}",
+                    nowIso);
+            MockRcloneHarness.setLockJson(activeLockJson);
 
-            boolean lockedOnActive = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+            Path diagnosticRoot = Files.createTempDirectory("test-cloud-lock-diagnostics");
+            boolean lockedOnActive;
+            String lockDiagnostics;
+            try {
+                lockedOnActive = ServerLauncher.isCloudLocked(diagnosticRoot, mockRclone, b2Target, 12);
+                lockDiagnostics = Files.readString(
+                        diagnosticRoot.resolve("logs").resolve("cluster-orchestrator.log"));
+            } finally {
+                try (var paths = Files.walk(diagnosticRoot)) {
+                    for (Path path : paths.sorted((left, right) -> right.compareTo(left)).toList()) {
+                        Files.deleteIfExists(path);
+                    }
+                }
+            }
             String lockHost = ServerLauncher.readLockHost(null, mockRclone, b2Target);
 
-            if (lockedOnActive && "ActiveHost".equals(lockHost)) {
+            String escapedPayload = activeLockJson.replace("\\", "\\\\").replace("\"", "\\\"");
+            if (lockedOnActive && "ActiveHost".equals(lockHost)
+                    && lockDiagnostics.contains("[lock.inspect.decision]")
+                    && lockDiagnostics.contains("decision=LOCKED, reason=active_lease")
+                    && lockDiagnostics.contains("rawPayload=\"" + escapedPayload + "\"")) {
                 System.out.println("  ✓ PASS: isCloudLocked() DIRECTLY evaluates fresh heartbeat as LOCKED by 'ActiveHost'");
+                System.out.println("  ✓ PASS: Runtime diagnostics record the active-lock decision and exact cloud payload");
             } else {
-                System.err.println("  ✗ FAIL: isCloudLocked() failed on active heartbeat evaluation!");
+                System.err.println("  ✗ FAIL: isCloudLocked() failed on active heartbeat evaluation or omitted lock evidence!");
+                System.err.println("    locked=" + lockedOnActive + ", host=" + lockHost);
+                System.err.println("    diagnostics=" + lockDiagnostics);
                 failures++;
             }
 
@@ -313,6 +336,20 @@ public class TestDirectLockProtocol {
                 failures++;
             }
 
+            // A malformed released field is indeterminate and must fail closed as locked.
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(
+                    "{\"host\":\"ActiveHost\",\"lock_id\":\"bad-lock\",\"released\":\"false\",\"timestamp\":\""
+                            + nowIso + "\"}");
+            boolean lockedOnMalformedReleased = ServerLauncher.isCloudLocked(
+                    null, mockRclone, b2Target, 12);
+            if (lockedOnMalformedReleased) {
+                System.out.println("  ✓ PASS: isCloudLocked() fails closed on non-boolean 'released'");
+            } else {
+                System.err.println("  ✗ FAIL: isCloudLocked() treated malformed 'released' as unlocked!");
+                failures++;
+            }
+
             // Case 16: Fail-Closed acquireCloudLock() on Malformed Lock Payload
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("CORRUPT_MALFORMED_NON_JSON_DATA");
@@ -451,7 +488,7 @@ public class TestDirectLockProtocol {
                 }
             } finally {
                 ServerLauncher.clearEmergencyMode(emergencyRoot);
-                Files.deleteIfExists(emergencyRoot);
+                deleteDirectoryRecursively(emergencyRoot);
             }
 
             // Case 25: Reservation cannot be claimed when lock state is unreadable
@@ -502,13 +539,7 @@ public class TestDirectLockProtocol {
                 }
             } finally {
                 ServerLauncher.clearEmergencyMode(retryRoot);
-                Files.deleteIfExists(retryWorld.resolve("level.dat"));
-                Files.deleteIfExists(retryWorld);
-                Files.deleteIfExists(retryRoot.resolve(".cluster_session"));
-                Files.deleteIfExists(retryRoot.resolve("manifest.json"));
-                Files.deleteIfExists(retryRoot.resolve("rclone-filter.txt"));
-                Files.deleteIfExists(retryRoot.resolve(".server_active.lock"));
-                Files.deleteIfExists(retryRoot);
+                deleteDirectoryRecursively(retryRoot);
             }
 
         } finally {
@@ -522,6 +553,16 @@ public class TestDirectLockProtocol {
         } else {
             System.err.printf("[RESULT] %d ASSERTIONS FAILED.\n\n", failures);
             System.exit(1);
+        }
+    }
+
+    /** Deletes a temporary test directory tree bottom-up. */
+    private static void deleteDirectoryRecursively(Path root) throws IOException {
+        if (root == null || !Files.exists(root)) return;
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted((left, right) -> right.compareTo(left)).toList()) {
+                Files.deleteIfExists(path);
+            }
         }
     }
 }

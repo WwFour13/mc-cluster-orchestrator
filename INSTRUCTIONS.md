@@ -195,6 +195,12 @@ For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `S
 | `java -jar ServerLauncher.jar export-starterpack [path]` | Exports an offline `cohost-starterpack.zip`. |
 | `java -jar ServerLauncher.jar import-starterpack <zip> [dir]` | Imports an offline starter pack into a new cluster workspace. |
 
+### Finding Orchestrator Runtime Logs
+
+The orchestrator writes its own infrastructure history to `logs/cluster-orchestrator.log` inside the active cluster workspace. It records launch requests and abort reasons, lock reads and decisions, exact escaped cloud lock payloads, candidate publication/quiescence/read-back, lock release verification, heartbeat checks, world pull/push results, incremental checkpoints, fail-stop reasons, and shutdown outcomes. Minecraft/Paper output remains in `logs/latest.log`; these are separate files. The orchestrator log rotates at 2 MB and keeps four older files (`cluster-orchestrator.log.1` through `.4`).
+
+When diagnosing a host that stopped unexpectedly or a launch blocked by an existing host, ask the host to send `cluster-orchestrator.log` and any rotated copies from that machine's active cluster folder. The log is local-only and excluded from cloud synchronization and co-host packs. Lock diagnostics include the full cloud lock payload (including host names and lock IDs), so share logs privately and review/redact them before posting publicly.
+
 ---
 
 ## Need Further Help?

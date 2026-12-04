@@ -6,6 +6,7 @@ public class TestCleanupReporting {
     public static void main(String[] args) throws Exception {
         Path tempRoot = Files.createTempDirectory("test-cleanup-reporting");
         try {
+            ServerLauncher.configureRuntimeLogging(tempRoot);
             ServerLauncher.CleanupResult result = ServerLauncher.cleanup(
                     tempRoot,
                     tempRoot.resolve(".server_active.lock"),
@@ -20,6 +21,12 @@ public class TestCleanupReporting {
 
             if (result != ServerLauncher.CleanupResult.LOCAL_ONLY) {
                 throw new AssertionError("Expected local-only cleanup result, got " + result);
+            }
+            String runtimeLog = Files.readString(
+                    tempRoot.resolve("logs").resolve("cluster-orchestrator.log"));
+            if (!runtimeLog.contains("[shutdown.cleanup.begin]")
+                    || !runtimeLog.contains("[shutdown.cleanup.complete] result=LOCAL_ONLY")) {
+                throw new AssertionError("Runtime log should preserve shutdown events and the final outcome.");
             }
             System.out.println("[PASS] Local-only shutdown is not reported as cloud-synced.");
         } finally {

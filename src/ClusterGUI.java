@@ -52,6 +52,8 @@ public class ClusterGUI extends JFrame {
     private JLabel latencyRadarBadge;
     private JComponent telemetryDiv1;
     private JComponent telemetryDiv2;
+    private JLabel testLogStatusLabel;
+    private ModernButton testLogToggleBtn;
     private javax.swing.Timer liveRadarTimer;
     private JLabel hostSubtitle;
     private JTextField ipAddressField;
@@ -135,6 +137,7 @@ public class ClusterGUI extends JFrame {
         } else {
             this.rootDir = rootDir;
         }
+        ServerLauncher.configureRuntimeLogging(this.rootDir);
         setTitle("Minecraft Cluster Orchestrator [v" + ServerLauncher.APP_VERSION + "]");
         setSize(1020, 750);
         setMinimumSize(new Dimension(880, 640));
@@ -355,11 +358,25 @@ public class ClusterGUI extends JFrame {
         telemetryBar.add(latencyRadarBadge);
         telemetryBar.add(refreshBtn);
 
-        JPanel emptySpacer = new JPanel();
-        emptySpacer.setOpaque(false);
+        JPanel testLogBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        testLogBar.setOpaque(false);
+
+        testLogStatusLabel = new JLabel();
+        testLogStatusLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        testLogStatusLabel.setForeground(COLOR_AMBER);
+        testLogStatusLabel.setVisible(false);
+
+        testLogToggleBtn = new ModernButton("Start Test Log", COLOR_BG_CARD, COLOR_TEXT_MUTED, 11, 5);
+        testLogToggleBtn.setPreferredSize(new Dimension(112, 24));
+        testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
+        testLogToggleBtn.addActionListener(e -> toggleTestLogSession());
+
+        testLogBar.add(testLogStatusLabel);
+        testLogBar.add(testLogToggleBtn);
+        updateTestLogControls();
 
         telemetryWrapper.add(telemetryBar);
-        telemetryWrapper.add(emptySpacer);
+        telemetryWrapper.add(testLogBar);
 
         subHeader.add(hostInfo, BorderLayout.WEST);
         subHeader.add(telemetryWrapper, BorderLayout.EAST);
@@ -2026,6 +2043,8 @@ public class ClusterGUI extends JFrame {
             Path chosenPath = Paths.get(pathField.getText().trim());
             if (!chosenPath.equals(rootDir)) {
                 this.rootDir = chosenPath;
+                ServerLauncher.configureRuntimeLogging(this.rootDir);
+                updateTestLogControls();
             }
 
             saveInitialConfig(bucket, keyId, appKey, host, "6G");
@@ -2133,13 +2152,22 @@ public class ClusterGUI extends JFrame {
     }
 
     private void launchServerSession() {
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "application.start.requested",
+                "source=gui, localServerRunning=" + isServerRunning
+                        + ", coreUpdateInProgress=" + coreUpdateInProgress.get());
         if (coreUpdateInProgress.get()) {
+            ServerLauncher.logRuntimeEvent(rootDir, "WARN", "application.start.blocked",
+                    "source=gui, reason=core_update_in_progress");
             JOptionPane.showMessageDialog(this,
                     "Wait for the server core update to finish before starting the cluster.",
                     "Core Update In Progress", JOptionPane.WARNING_MESSAGE);
             return;
         }
-        if (isServerRunning) return;
+        if (isServerRunning) {
+            ServerLauncher.logRuntimeEvent(rootDir, "WARN", "application.start.blocked",
+                    "source=gui, reason=server_already_running");
+            return;
+        }
         isServerRunning = true;
         isServerStopping = false;
         launchLeaseLost.set(false);
@@ -2190,6 +2218,11 @@ public class ClusterGUI extends JFrame {
                 int saveIntervalMin = ServerLauncher.extractJsonInt(json, "save_interval_minutes", 60);
                 String bwLimit = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
                 if (bwLimit == null || bwLimit.isEmpty()) bwLimit = "10M";
+                ServerLauncher.logRuntimeEvent(rootDir, "INFO", "session.config.loaded",
+                        "staleTimeoutMinutes=" + staleMin
+                                + ", heartbeatSeconds=" + heartbeatSec
+                                + ", saveIntervalMinutes=" + saveIntervalMin
+                                + ", bwLimit=" + bwLimit);
 
                 ToolDownloader.ProvisionResult toolRes = ToolDownloader.ensureToolsInstalled(
                         rootDir, msg -> SwingUtilities.invokeLater(() -> appendConsoleLog(msg)));
@@ -2253,6 +2286,11 @@ public class ClusterGUI extends JFrame {
                 // Dual-Layer Tunnel Ping Guard: Prevent collisions if a peer is already live on the tunnel
                 String sAddr = resolveDynamicServerAddress();
                 ServerLauncher.PingResult pingRes = ServerLauncher.pingMinecraftServer(sAddr);
+                ServerLauncher.logRuntimeEvent(rootDir, pingRes.isOnline ? "WARN" : "INFO", "preflight.tunnel.ping",
+                        "endpoint=" + (sAddr != null && !sAddr.isBlank() ? sAddr : "unresolved")
+                                + ", online=" + pingRes.isOnline
+                                + ", players=" + pingRes.onlinePlayers + "/" + pingRes.maxPlayers
+                                + ", latencyMs=" + pingRes.latencyMs);
                 if (pingRes.isOnline) {
                     appendConsoleLog(String.format("[COLLISION GUARD] Active Minecraft session detected on tunnel '%s' (%d players online, %dms)!", sAddr, pingRes.onlinePlayers, pingRes.latencyMs));
                     abortLaunch(String.format("ACTIVE MINECRAFT SESSION DETECTED ON TUNNEL!\n\n" +
@@ -2504,6 +2542,8 @@ public class ClusterGUI extends JFrame {
                         pb.redirectErrorStream(true);
                         activePlayitProcess = pb.start();
                         ServerLauncher.registerActivePlayitProcess(activePlayitProcess);
+                        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "playit.process.started",
+                                "pid=" + activePlayitProcess.pid());
                         if (!ServerLauncher.isHostingSessionValidForLaunch(rootDir) || launchLeaseLost.get()) {
                             ServerLauncher.failStopActiveHosting(rootDir, "Lease lost while Playit was starting.");
                         }
@@ -2528,6 +2568,7 @@ public class ClusterGUI extends JFrame {
                         appendConsoleLog("[WARN] PlayIt daemon launch warning: " + e.getMessage());
                     }
                 } else {
+                    ServerLauncher.logRuntimeEvent(rootDir, "INFO", "playit.process.skipped", "reason=binary_not_found");
                     appendConsoleLog("[Playit Sidecar] Notice: playit binary not found in bin/ or folder. Standalone tunnel skipped.");
                 }
 
@@ -2616,6 +2657,8 @@ public class ClusterGUI extends JFrame {
                 activeMcProcess = mcPb.start();
                 activeMcStdin = new BufferedWriter(new OutputStreamWriter(activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
                 ServerLauncher.registerActiveMcProcess(activeMcProcess, activeMcStdin);
+                ServerLauncher.logRuntimeEvent(rootDir, "INFO", "mc.process.started",
+                        "pid=" + activeMcProcess.pid() + ", memory=" + javaMemory);
                 if (!ServerLauncher.isHostingSessionValidForLaunch(rootDir) || launchLeaseLost.get()) {
                     ServerLauncher.failStopActiveHosting(rootDir, "Lease lost while Minecraft was starting.");
                 }
@@ -2643,6 +2686,8 @@ public class ClusterGUI extends JFrame {
                             }
                             updateMilestoneStep(3, "4. Boot Complete", COLOR_EMERALD, 90);
                             updateMilestoneStep(4, "5. SERVER ONLINE", COLOR_EMERALD, 100);
+                            ServerLauncher.logRuntimeEvent(rootDir, "INFO", "hosting.session.live",
+                                    "host=" + localHost + ", emergency=" + finalEmergency);
                             refreshLiveRadarAsync();
                         }
                     }
@@ -2815,6 +2860,11 @@ public class ClusterGUI extends JFrame {
     }
 
     private void abortLaunch(String reason, boolean showDialog, boolean waitForLockRelease) {
+        ServerLauncher.logRuntimeEvent(rootDir, "WARN", "application.start.aborted",
+                "source=gui, reason=" + reason
+                        + ", showDialog=" + showDialog
+                        + ", waitForLockRelease=" + waitForLockRelease
+                        + ", cloudLockOwned=" + (ServerLauncher.getActiveLockId() != null));
         launchAborted.set(true);
         isServerRunning = false;
         isServerStopping = false;
@@ -3864,6 +3914,7 @@ public class ClusterGUI extends JFrame {
 
     private void handleWindowClose() {
         if (!isServerRunning) {
+            ServerLauncher.endTestLog(rootDir);
             if (liveRadarTimer != null) {
                 try { liveRadarTimer.stop(); } catch (Exception ignored) {}
             }
@@ -3883,6 +3934,7 @@ public class ClusterGUI extends JFrame {
                 }
                 workerPool.submit(() -> {
                     abortLaunch("Launch cancelled via window close before PaperMC started.", false, true);
+                    ServerLauncher.endTestLog(rootDir);
                     SwingUtilities.invokeLater(() -> {
                         dispose();
                         System.exit(0);
@@ -4007,6 +4059,58 @@ public class ClusterGUI extends JFrame {
         }
     }
 
+    private void toggleTestLogSession() {
+        if (ServerLauncher.isTestLogActive()) {
+            Path ended = ServerLauncher.endTestLog(rootDir);
+            updateTestLogControls();
+            if (ended != null) {
+                appendConsoleLog("[Test Log] Ended '" + ended.getFileName() + "'; resumed logs/cluster-orchestrator.log.");
+            }
+            return;
+        }
+        String rawTitle = JOptionPane.showInputDialog(this,
+                "Enter a title for this break-test log file\n(e.g., Simultaneous Start Race 1):",
+                "Start Dedicated Test Log",
+                JOptionPane.PLAIN_MESSAGE);
+        if (rawTitle == null) return;
+        String trimmed = rawTitle.trim();
+        if (trimmed.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Please enter a non-empty test title.",
+                    "Test Log Title Required", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        Path started = ServerLauncher.startTestLog(rootDir, trimmed);
+        updateTestLogControls();
+        if (started != null) {
+            appendConsoleLog("[Test Log] Recording '" + trimmed + "' -> logs/" + started.getFileName());
+        }
+    }
+
+    private void updateTestLogControls() {
+        if (testLogToggleBtn == null || testLogStatusLabel == null) return;
+        boolean active = ServerLauncher.isTestLogActive();
+        if (active) {
+            Path activeFile = ServerLauncher.getActiveTestLogFile();
+            String fileName = activeFile != null ? activeFile.getFileName().toString() : "test.log";
+            String title = ServerLauncher.getActiveTestLogTitle();
+            testLogStatusLabel.setText("● Test Log: " + fileName);
+            testLogStatusLabel.setToolTipText("Title: " + (title != null ? title : "") + " (" + activeFile + ")");
+            testLogStatusLabel.setVisible(true);
+            testLogToggleBtn.setText("End Test Log");
+            testLogToggleBtn.setBackgroundColor(COLOR_AMBER);
+            testLogToggleBtn.setForeground(Color.WHITE);
+            testLogToggleBtn.setToolTipText("Close '" + fileName + "' and return to logs/cluster-orchestrator.log");
+        } else {
+            testLogStatusLabel.setText("");
+            testLogStatusLabel.setVisible(false);
+            testLogToggleBtn.setText("Start Test Log");
+            testLogToggleBtn.setBackgroundColor(COLOR_BG_CARD);
+            testLogToggleBtn.setForeground(COLOR_TEXT_MUTED);
+            testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
+        }
+    }
+
     private void onClusterSelected() {
         Object item = clusterSelector.getSelectedItem();
         if (item instanceof ClusterRegistry.ClusterProfile profile) {
@@ -4021,6 +4125,8 @@ public class ClusterGUI extends JFrame {
                 Path newPath = Paths.get(profile.path);
                 if (Files.exists(newPath)) {
                     this.rootDir = newPath;
+                    ServerLauncher.configureRuntimeLogging(this.rootDir);
+                    updateTestLogControls();
                     clusterRegistry.setActiveClusterId(profile.id);
                     hostSubtitle.setText("Host: " + ServerLauncher.getHostName() + " | Local Storage: " + rootDir.toString());
                     appendConsoleLog("[Cluster Switcher] Active cluster switched to: " + profile.name);
@@ -4209,6 +4315,8 @@ public class ClusterGUI extends JFrame {
 
                     SwingUtilities.invokeLater(() -> {
                         this.rootDir = targetDir;
+                        ServerLauncher.configureRuntimeLogging(this.rootDir);
+                        updateTestLogControls();
                         refreshClusterSelectorItems();
                         hostSubtitle.setText("Host: " + ServerLauncher.getHostName() + " | Local Storage: " + rootDir.toString());
                         loadSettingsIntoFields();

@@ -88,7 +88,9 @@ Every file below matches `ALLOWED_FILTER_INCLUDES` in `ServerLauncher.java` and 
 | `.emergency_host.json` | `activateEmergencyMode` (`{host, local_generation, lock_id, activated_at, quota_reset_at, reason}`) | Persistent offline emergency hosting marker; cleared only after verified push & cloud release (or Admin `unlock`) |
 | `.lost_host_recovery.json` | `markLocalWorldDivergent` | Marks local world non-authoritative after lease loss (`LOST`) or forced emergency unlock; blocks push until clean recovery pull |
 | `backups/recovery-world-<UTC_ts>-<8hex>/` | `preserveLocalWorldAsRecovery` | Quarantined local `world/` copy taken before recovery pull |
-| `cache/**`, `logs/**`, `crash-reports/**`, `.paper/**`, `libraries/**`, `versions/**` | PaperMC / JVM runtime caches & logs | Excluded from B2 and Co-Host ZIPs |
+| `logs/latest.log` | Minecraft/Paper process output | Excluded from B2 and Co-Host ZIPs |
+| `logs/cluster-orchestrator.log[.1-.4]` | Local infrastructure event history (launch blocks, exact cloud lock payloads/decisions, lock transitions, heartbeats, pull/push, fail-stop and shutdown outcomes); rotates at 2 MB | Excluded from B2 and Co-Host ZIPs; contains host names and full lock IDs, so share privately |
+| `cache/**`, `crash-reports/**`, `.paper/**`, `libraries/**`, `versions/**` | PaperMC / JVM runtime caches | Excluded from B2 and Co-Host ZIPs |
 | `*.tmp`, `*.log`, `*.update`, `.rclone-tmp*`, `*.zip`, `*.tar*`, `*.7z`, `*.rar`, `cohost-files*`, `*-cohost-files*`, `*.exe`, `*.lnk`, `*.bat`, `*.sh`, `*.command`, `*.ps1`, `/backups/**`, `/tools/**` | Transient files, archives, executables, wrappers | Hard-excluded by filters + `--exclude` CLI flags |
 | `/plugins/*playit*`, `/plugins/playit-gg/**` | Legacy Playit Bukkit plugin artifacts | Purged before launch (`purgeLegacyPlayitPlugin`) and excluded everywhere |
 
