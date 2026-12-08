@@ -1,6 +1,11 @@
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 public class TestRuntimeLogging {
@@ -129,6 +134,38 @@ public class TestRuntimeLogging {
                 if (!ServerLauncher.clearEmergencyMode(tempRoot1)) {
                     throw new AssertionError("Expected clearEmergencyMode to remove marker cleanly.");
                 }
+
+                // Force-unlock logging (failure + verified success) and remote-stop dispatch logging
+                MockRcloneHarness.setRule("lockWriteExitCode", "1");
+                if (ServerLauncher.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
+                    throw new AssertionError("Expected forceReleaseCloudLock to fail when lock write fails.");
+                }
+                MockRcloneHarness.reset();
+                if (!ServerLauncher.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
+                    throw new AssertionError("Expected forceReleaseCloudLock to succeed and verify tombstone.");
+                }
+                MockRcloneHarness.setRule("remoteStopWriteExitCode", "1");
+                if (ServerLauncher.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
+                    throw new AssertionError("Expected remote stop dispatch to report a failed write.");
+                }
+                MockRcloneHarness.reset();
+                if (!ServerLauncher.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
+                    throw new AssertionError("Expected remote stop dispatch to report a successful write.");
+                }
+
+                // Important Playit telemetry filtering (strips ANSI, suppresses QR/duplicates, logs conflicts/addresses)
+                ServerLauncher.PlayitOutputFilter playitFilter = new ServerLauncher.PlayitOutputFilter();
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "\u001B[32mexample-node.auto.playit.gg\u001B[0m");
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "example-node.auto.playit.gg");
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "██████████");
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "WARN control session expired, retrying");
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "Agent secret: log-test-secret-value");
+                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "WARN agent token: log-test-token-value");
+                ServerLauncher.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4242L, 7, false), false);
+                ServerLauncher.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4343L, 0, true), true);
+                if (!"\"line1\\n\\\"quoted\\\"\"".equals(ServerLauncher.quoteRuntimeLogField("line1\n\"quoted\""))) {
+                    throw new AssertionError("quoteRuntimeLogField must escape newlines and quotes safely.");
+                }
                 ServerLauncher.endTestLog(tempRoot1);
 
                 String emLogContent = Files.readString(emLog);
@@ -142,14 +179,34 @@ public class TestRuntimeLogging {
                         "[lock.emergency.verified]",
                         "[emergency.mode.activated]",
                         "[emergency.lock.verify] verified=true",
-                        "[emergency.mode.cleared]"
+                        "[emergency.mode.cleared]",
+                        "[lock.force_unlock.begin]",
+                        "[lock.force_unlock.failed] phase=tombstone_write",
+                        "[lock.force_unlock.verified] released=true",
+                        "[remote_stop.dispatch.begin]",
+                        "[remote_stop.dispatch.result] requestedBy=\"AdminHost\", exitCode=1",
+                        "[remote_stop.dispatch.result] requestedBy=\"AdminHost\", exitCode=0",
+                        "[playit.tunnel.address] address=example-node.auto.playit.gg",
+                        "[playit.event] detail=\"WARN control session expired, retrying\"",
+                        "[playit.event] detail=\"[redacted sensitive Playit output]\"",
+                        "[WARN] [playit.process.exited] pid=4242, exitCode=7",
+                        "[INFO] [playit.process.exited] pid=4343, exitCode=0"
                 };
                 for (String marker : requiredMarkers) {
                     if (!emLogContent.contains(marker)) {
-                        throw new AssertionError("Missing expected emergency/manifest telemetry marker '" + marker + "' in:\n" + emLogContent);
+                        throw new AssertionError("Missing expected telemetry marker '" + marker + "' in:\n" + emLogContent);
                     }
                 }
-                System.out.println("  [PASS] test.log.context, manifest.read.*, lock.emergency.*, and emergency.mode.* telemetry verified.");
+                if (countOccurrences(emLogContent, "[playit.tunnel.address]") != 1) {
+                    throw new AssertionError("Duplicate Playit tunnel address should be logged once:\n" + emLogContent);
+                }
+                if (emLogContent.contains("██████████")) {
+                    throw new AssertionError("Playit QR/box-drawing lines should not pollute runtime logs:\n" + emLogContent);
+                }
+                if (emLogContent.contains("log-test-secret-value") || emLogContent.contains("log-test-token-value")) {
+                    throw new AssertionError("Sensitive Playit output must not be written to runtime logs:\n" + emLogContent);
+                }
+                System.out.println("  [PASS] test.log.context, manifest, emergency, force_unlock, remote_stop, and Playit telemetry verified.");
             } finally {
                 MockRcloneHarness.teardown();
             }
@@ -178,6 +235,74 @@ public class TestRuntimeLogging {
             for (Path path : paths.sorted((left, right) -> right.compareTo(left)).toList()) {
                 Files.deleteIfExists(path);
             }
+        }
+    }
+
+    private static final class MockPlayitProcess extends Process {
+        private final long pid;
+        private final int exitCode;
+        private boolean alive;
+
+        private MockPlayitProcess(long pid, int exitCode, boolean finishDuringWait) {
+            this.pid = pid;
+            this.exitCode = exitCode;
+            this.alive = finishDuringWait;
+        }
+
+        @Override
+        public long pid() {
+            return pid;
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return new ByteArrayOutputStream();
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new ByteArrayInputStream(new byte[0]);
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return new ByteArrayInputStream(new byte[0]);
+        }
+
+        @Override
+        public int waitFor() {
+            alive = false;
+            return exitCode;
+        }
+
+        @Override
+        public boolean waitFor(long timeout, TimeUnit unit) {
+            alive = false;
+            return true;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return alive;
+        }
+
+        @Override
+        public int exitValue() {
+            if (alive) {
+                throw new IllegalThreadStateException("Process still alive");
+            }
+            return exitCode;
+        }
+
+        @Override
+        public void destroy() {
+            alive = false;
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            alive = false;
+            return this;
         }
     }
 }

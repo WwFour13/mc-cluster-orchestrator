@@ -147,7 +147,7 @@ public class TestStarterPackLifecycle {
             // Manifest & Session at Generation #28
             Files.writeString(tempSrc.resolve(".cluster_session"), "28", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("manifest.json"),
-                    "{\"generation\":28,\"last_host\":\"Aventador\",\"timestamp\":\"2026-11-18T21:24:00Z\",\"orchestrator_version\":\"2.1.11\"}",
+                    "{\"generation\":28,\"last_host\":\"TestHostNode\",\"timestamp\":\"2026-11-18T21:24:00Z\",\"orchestrator_version\":\"2.1.11\"}",
                     StandardCharsets.UTF_8);
 
             // Sensitive cloud configuration that MUST NOT be exported

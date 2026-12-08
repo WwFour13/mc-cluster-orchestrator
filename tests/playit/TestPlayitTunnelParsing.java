@@ -28,8 +28,8 @@ public class TestPlayitTunnelParsing {
                     "  \"tunnels\": [\n" +
                     "    {\n" +
                     "      \"id\": \"tun_123\",\n" +
-                    "      \"assigned_srv\": \"dorm-craft.gl.joinmc.link\",\n" +
-                    "      \"assigned_domain\": \"dorm-craft.auto.playit.gg\",\n" +
+                    "      \"assigned_srv\": \"example-cluster.gl.joinmc.link\",\n" +
+                    "      \"assigned_domain\": \"example-cluster.auto.playit.gg\",\n" +
                     "      \"tunnel_type\": \"minecraft-java\"\n" +
                     "    }\n" +
                     "  ]\n" +
@@ -37,14 +37,14 @@ public class TestPlayitTunnelParsing {
 
             String srv = ServerLauncher.extractJsonString(mockPlayitSrvJson, "assigned_srv");
             assertNotNull(srv, "assigned_srv should be extracted from JSON");
-            assertEquals(srv, "dorm-craft.gl.joinmc.link", "SRV domain should match expected");
+            assertEquals(srv, "example-cluster.gl.joinmc.link", "SRV domain should match expected");
 
             // --- TEST 2: Fallback to Assigned Domain when SRV is missing ---
             String mockPlayitDomainJson = "{\n" +
                     "  \"tunnels\": [\n" +
                     "    {\n" +
                     "      \"id\": \"tun_456\",\n" +
-                    "      \"assigned_domain\": \"dorm-fallback.auto.playit.gg\",\n" +
+                    "      \"assigned_domain\": \"example-fallback.auto.playit.gg\",\n" +
                     "      \"tunnel_type\": \"minecraft-java\"\n" +
                     "    }\n" +
                     "  ]\n" +
@@ -55,24 +55,24 @@ public class TestPlayitTunnelParsing {
 
             assertTrue(missingSrv == null || missingSrv.isEmpty(), "missingSrv should be null or empty");
             assertNotNull(assignedDomain, "assigned_domain must be present");
-            assertEquals(assignedDomain, "dorm-fallback.auto.playit.gg", "Fallback domain should match");
+            assertEquals(assignedDomain, "example-fallback.auto.playit.gg", "Fallback domain should match");
 
             // --- TEST 3: Persisting Server Address into config.json ---
             Path cfgFile = tempDir.resolve("config.json");
             Files.writeString(cfgFile, "{\n  \"b2_bucket\": \"test-bucket\"\n}\n", StandardCharsets.UTF_8);
 
-            ServerLauncher.saveServerAddressToConfig(tempDir, "dorm-craft.gl.joinmc.link");
+            ServerLauncher.saveServerAddressToConfig(tempDir, "example-cluster.gl.joinmc.link");
 
             assertTrue(Files.exists(cfgFile), "config.json must exist");
             String updatedCfg = Files.readString(cfgFile, StandardCharsets.UTF_8);
             String savedAddr = ServerLauncher.extractJsonString(updatedCfg, "server_address");
-            assertEquals(savedAddr, "dorm-craft.gl.joinmc.link", "server_address must be persisted into config.json");
+            assertEquals(savedAddr, "example-cluster.gl.joinmc.link", "server_address must be persisted into config.json");
 
             // Re-saving with a new address should update, not duplicate
-            ServerLauncher.saveServerAddressToConfig(tempDir, "dorm-craft-new.gl.joinmc.link");
+            ServerLauncher.saveServerAddressToConfig(tempDir, "example-cluster-new.gl.joinmc.link");
             String reUpdatedCfg = Files.readString(cfgFile, StandardCharsets.UTF_8);
             String reSavedAddr = ServerLauncher.extractJsonString(reUpdatedCfg, "server_address");
-            assertEquals(reSavedAddr, "dorm-craft-new.gl.joinmc.link", "server_address must be updated in place");
+            assertEquals(reSavedAddr, "example-cluster-new.gl.joinmc.link", "server_address must be updated in place");
 
             // --- TEST 4: Binary Discovery across Candidate Paths ---
             boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
@@ -90,12 +90,12 @@ public class TestPlayitTunnelParsing {
 
             // --- TEST 5: Repeated tunnel status output is filtered, diagnostics are retained ---
             ServerLauncher.PlayitOutputFilter outputFilter = new ServerLauncher.PlayitOutputFilter();
-            String tunnelStatus = "[playit] Tunnels: jensen.play.gg";
+            String tunnelStatus = "[playit] Tunnels: example-node.play.gg";
             assertTrue(outputFilter.shouldLog(tunnelStatus), "The initial tunnel status should be logged");
             assertTrue(!outputFilter.shouldLog(tunnelStatus), "Repeated tunnel status should be suppressed");
-            assertTrue(!outputFilter.shouldLog("[playit] Active tunnel: jensen.play.gg"),
+            assertTrue(!outputFilter.shouldLog("[playit] Active tunnel: example-node.play.gg"),
                     "Repeated reporting of the same tunnel address should be suppressed");
-            assertTrue(outputFilter.shouldLog("[playit] Tunnel disconnected: jensen.play.gg"),
+            assertTrue(outputFilter.shouldLog("[playit] Tunnel disconnected: example-node.play.gg"),
                     "Tunnel errors and connection changes must remain visible");
 
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");

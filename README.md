@@ -30,7 +30,7 @@ To solve these constraints without external cloud databases or third-party Java 
 2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`HostingSession`) and irreversible `ACTIVE -> LOST` transitions.
 3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads.
 4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
-5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool SHA-256 sync, and leak checks execute deterministically in memory across **21 automated test suites** with zero external network calls.
+5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool SHA-256 sync, and leak checks execute deterministically in memory across **22 automated test suites** with zero external network calls.
 
 ---
 
@@ -233,11 +233,11 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 
 ## Hermetic Verification & Quality Assurance
 
-Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **21 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
+Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **22 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
 
 | Domain | Suites | Key Verification Invariants |
 | :--- | :---: | :--- |
-| **Local, Packaging & Security** ([tests/local/](tests/local/)) | **11** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), admin adoption, dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`), and third-party tool SHA-256 / Zip-Slip provisioning (`TestToolDownloader`). |
+| **Local, Packaging & Security** ([tests/local/](tests/local/)) | **12** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), runtime telemetry & titled test logs (`TestRuntimeLogging`), admin adoption, dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`), and third-party tool SHA-256 / Zip-Slip provisioning (`TestToolDownloader`). |
 | **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `HostingSession` fail-stop lockout (`TestStaleHostLifecycle`). |
 | **Anycast Tunneling** ([tests/playit/](tests/playit/)) | **1** | Playit binary lookup and tunnel claim domain parsing (`TestPlayitTunnelParsing`). |
 
@@ -256,7 +256,7 @@ Every commit is validated offline using an in-memory command & fault-injection t
 :: Compile ServerLauncher.jar, ClusterGuard.jar, and deploy templates into minecraft-server\
 windows\build.bat
 
-:: Execute all 21 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
+:: Execute all 22 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
 tests\run_tests.bat --no-pause
 
 :: Assemble Windows release assets and shared Java artifacts into out\release\

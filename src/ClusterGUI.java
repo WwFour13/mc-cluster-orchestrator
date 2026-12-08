@@ -275,6 +275,7 @@ public class ClusterGUI extends JFrame {
         navSettingsBtn.setForeground("TAB_SETTINGS".equals(tabKey) ? Color.WHITE : COLOR_TEXT_MUTED);
 
         if ("TAB_ADMIN".equals(tabKey)) {
+            updateTestLogControls();
             refreshAdminTabState();
         } else if ("TAB_DASHBOARD".equals(tabKey)) {
             refreshCloudLockStatus(false);
@@ -358,25 +359,11 @@ public class ClusterGUI extends JFrame {
         telemetryBar.add(latencyRadarBadge);
         telemetryBar.add(refreshBtn);
 
-        JPanel testLogBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        testLogBar.setOpaque(false);
-
-        testLogStatusLabel = new JLabel();
-        testLogStatusLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
-        testLogStatusLabel.setForeground(COLOR_AMBER);
-        testLogStatusLabel.setVisible(false);
-
-        testLogToggleBtn = new ModernButton("Start Test Log", COLOR_BG_CARD, COLOR_TEXT_MUTED, 11, 5);
-        testLogToggleBtn.setPreferredSize(new Dimension(112, 24));
-        testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
-        testLogToggleBtn.addActionListener(e -> toggleTestLogSession());
-
-        testLogBar.add(testLogStatusLabel);
-        testLogBar.add(testLogToggleBtn);
-        updateTestLogControls();
+        JPanel emptySpacer = new JPanel();
+        emptySpacer.setOpaque(false);
 
         telemetryWrapper.add(telemetryBar);
-        telemetryWrapper.add(testLogBar);
+        telemetryWrapper.add(emptySpacer);
 
         subHeader.add(hostInfo, BorderLayout.WEST);
         subHeader.add(telemetryWrapper, BorderLayout.EAST);
@@ -862,9 +849,12 @@ public class ClusterGUI extends JFrame {
         panel.setBackground(COLOR_BG_DARK);
         panel.setBorder(new EmptyBorder(20, 30, 20, 30));
 
-        // Header Title
-        JPanel header = new JPanel(new GridLayout(2, 1, 0, 4));
+        // Header Title + Dedicated Test Log Control
+        JPanel header = new JPanel(new BorderLayout(12, 0));
         header.setOpaque(false);
+
+        JPanel headerText = new JPanel(new GridLayout(2, 1, 0, 4));
+        headerText.setOpaque(false);
         adminClusterHeaderLabel = new JLabel("CLUSTER GOVERNANCE");
         adminClusterHeaderLabel.setFont(new Font("Segoe UI", Font.BOLD, 18));
         adminClusterHeaderLabel.setForeground(COLOR_TEXT_PRIMARY);
@@ -872,8 +862,28 @@ public class ClusterGUI extends JFrame {
         JLabel headerSubtitle = new JLabel("Administrative operational controls, security unlock routines, and co-host invite key management.");
         headerSubtitle.setFont(new Font("Segoe UI", Font.PLAIN, 12));
         headerSubtitle.setForeground(COLOR_TEXT_MUTED);
-        header.add(adminClusterHeaderLabel);
-        header.add(headerSubtitle);
+        headerText.add(adminClusterHeaderLabel);
+        headerText.add(headerSubtitle);
+
+        JPanel testLogBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 6));
+        testLogBar.setOpaque(false);
+
+        testLogStatusLabel = new JLabel();
+        testLogStatusLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        testLogStatusLabel.setForeground(COLOR_AMBER);
+        testLogStatusLabel.setVisible(false);
+
+        testLogToggleBtn = new ModernButton("Start Test Log", COLOR_BG_CARD, COLOR_TEXT_MUTED, 11, 6);
+        testLogToggleBtn.setPreferredSize(new Dimension(118, 28));
+        testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
+        testLogToggleBtn.addActionListener(e -> toggleTestLogSession());
+
+        testLogBar.add(testLogStatusLabel);
+        testLogBar.add(testLogToggleBtn);
+        updateTestLogControls();
+
+        header.add(headerText, BorderLayout.WEST);
+        header.add(testLogBar, BorderLayout.EAST);
 
         // Content Body
         JPanel body = new JPanel();
@@ -2603,6 +2613,7 @@ public class ClusterGUI extends JFrame {
                                 String pline;
                                 while ((pline = pr.readLine()) != null) {
                                     checkLineForServerAddress(pline);
+                                    ServerLauncher.logPlayitOutputLine(rootDir, outputFilter, pline);
                                     if (outputFilter.shouldLog(pline)) {
                                         appendConsoleLog("[PlayIt] " + pline);
                                     }
@@ -2611,9 +2622,13 @@ public class ClusterGUI extends JFrame {
                                 if (startedPlayitProcess.isAlive()) {
                                     appendConsoleLog("[WARN] PlayIt output reader failed: " + e.getMessage());
                                 }
+                            } finally {
+                                ServerLauncher.logPlayitProcessExit(rootDir, startedPlayitProcess, isServerStopping);
                             }
                         });
                     } catch (Exception e) {
+                        ServerLauncher.logRuntimeEvent(rootDir, "ERROR", "playit.process.failed",
+                                "reason=" + ServerLauncher.quoteRuntimeLogField(e.getMessage()));
                         appendConsoleLog("[WARN] PlayIt daemon launch warning: " + e.getMessage());
                     }
                 } else {
@@ -3342,8 +3357,15 @@ public class ClusterGUI extends JFrame {
     }
 
     private void handleRemoteStopRequest() {
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "ui.prompt.shown", "dialog=remote_stop_reason");
         String reason = JOptionPane.showInputDialog(this, "Enter reason for remote stop request:", "Host Maintenance");
-        if (reason == null || reason.isBlank()) return;
+        if (reason == null || reason.isBlank()) {
+            ServerLauncher.logRuntimeEvent(rootDir, "INFO", "ui.prompt.choice",
+                    "dialog=remote_stop_reason, choice=CANCEL");
+            return;
+        }
+        ServerLauncher.logRuntimeEvent(rootDir, "INFO", "ui.prompt.choice",
+                "dialog=remote_stop_reason, choice=SUBMIT");
 
         appendConsoleLog("[REMOTE STOP] Dispatching remote stop signal to cloud...");
         workerPool.submit(() -> {
@@ -3357,20 +3379,29 @@ public class ClusterGUI extends JFrame {
                 String endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
                 String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint);
 
-                ServerLauncher.dispatchRemoteStop(rootDir, rclone, b2Target, ServerLauncher.getHostName(), reason);
-                appendConsoleLog("[REMOTE STOP] Stop signal published to B2. Host will shut down in 30 seconds.");
+                boolean dispatched = ServerLauncher.dispatchRemoteStop(
+                        rootDir, rclone, b2Target, ServerLauncher.getHostName(), reason);
+                appendConsoleLog(dispatched
+                        ? "[REMOTE STOP] Stop signal published to B2. Host will shut down in 30 seconds."
+                        : "[ERROR] Remote stop signal could not be verified as published. See the runtime log for details.");
                 invalidateCloudCache();
-            refreshCloudLockStatus(true);
+                refreshCloudLockStatus(true);
             } catch (Exception ex) {
+                ServerLauncher.logRuntimeEvent(rootDir, "ERROR", "remote_stop.dispatch.error",
+                        "reason=" + ServerLauncher.quoteRuntimeLogField(ex.getMessage()));
                 appendConsoleLog("[ERROR] Failed to send remote stop: " + ex.getMessage());
             }
         });
     }
 
     private void handleEmergencyUnlockRequest() {
+        ServerLauncher.logRuntimeEvent(rootDir, "WARN", "ui.prompt.shown", "dialog=force_unlock_confirm");
         int confirm = JOptionPane.showConfirmDialog(this,
                 "Force unlock will clear all distributed cluster locks.\nOnly perform this if a hoster hard-crashed or lost power.\n\nProceed?",
                 "Confirm Emergency Force Unlock", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        ServerLauncher.logRuntimeEvent(rootDir, confirm == JOptionPane.YES_OPTION ? "WARN" : "INFO",
+                "ui.prompt.choice",
+                "dialog=force_unlock_confirm, choice=" + (confirm == JOptionPane.YES_OPTION ? "YES" : "NO"));
         if (confirm != JOptionPane.YES_OPTION) return;
 
         appendConsoleLog("[UNLOCK] Wiping local and distributed cloud locks...");
@@ -3404,8 +3435,10 @@ public class ClusterGUI extends JFrame {
                     appendConsoleLog("[ERROR] Cloud lock could not be verified as released; emergency marker was retained.");
                 }
                 invalidateCloudCache();
-            refreshCloudLockStatus(true);
+                refreshCloudLockStatus(true);
             } catch (Exception ex) {
+                ServerLauncher.logRuntimeEvent(rootDir, "ERROR", "lock.force_unlock.error",
+                        "reason=" + ServerLauncher.quoteRuntimeLogField(ex.getMessage()));
                 appendConsoleLog("[ERROR] Unlock failed: " + ex.getMessage());
             }
         });

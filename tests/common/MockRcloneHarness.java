@@ -169,10 +169,15 @@ public class MockRcloneHarness {
 
                 if ("rcat".equals(cmd)) {
                     String target = args.length > 1 ? args[1] : "";
-                    if (rules.containsKey("lockWriteExitCode")) {
+                    if (target.endsWith("/cluster.lock") && rules.containsKey("lockWriteExitCode")) {
                         int lCode = Integer.parseInt(rules.getProperty("lockWriteExitCode"));
                         System.err.println("Mock rclone: simulated cluster.lock write failure (exit " + lCode + ")");
                         System.exit(lCode);
+                    }
+                    if (target.endsWith("/remote_stop.signal") && rules.containsKey("remoteStopWriteExitCode")) {
+                        int stopCode = Integer.parseInt(rules.getProperty("remoteStopWriteExitCode"));
+                        System.err.println("Mock rclone: simulated remote_stop.signal write failure (exit " + stopCode + ")");
+                        System.exit(stopCode);
                     }
                     if (target.contains("manifest.json") && rules.containsKey("manifestWriteExitCode")) {
                         int mCode = Integer.parseInt(rules.getProperty("manifestWriteExitCode"));

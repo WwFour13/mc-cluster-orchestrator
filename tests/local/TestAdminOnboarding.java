@@ -63,7 +63,7 @@ public class TestAdminOnboarding {
             assertTrue(Files.readString(eula, StandardCharsets.UTF_8).contains("eula=true"), "eula must be automatically accepted");
 
             // --- PHASE 2: Configuration & Invite Token Pipeline ---
-            String bucket = "dorm-craft-smp-bucket";
+            String bucket = "example-cluster-bucket";
             String keyId = "005abc123xyz";
             String appKey = "K005def456secret";
             String host = "Admin-Desktop";
@@ -81,7 +81,7 @@ public class TestAdminOnboarding {
 
             // Verify Universal Invite Token Encoding & Decoding
             ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(
-                    bucket, keyId, appKey, 10, "10M", "dorm-craft.gl.joinmc.link", null
+                    bucket, keyId, appKey, 10, "10M", "example-cluster.gl.joinmc.link", null
             );
             String encodedToken = ClusterToken.encode(tokenCfg);
 
@@ -92,7 +92,7 @@ public class TestAdminOnboarding {
             assertEquals(decodedCfg.bucket(), bucket, "Decoded bucket must match original");
             assertEquals(decodedCfg.keyId(), keyId, "Decoded keyId must match original");
             assertEquals(decodedCfg.appKey(), appKey, "Decoded appKey must match original");
-            assertEquals(decodedCfg.domain(), "dorm-craft.gl.joinmc.link", "Decoded domain must match original");
+            assertEquals(decodedCfg.domain(), "example-cluster.gl.joinmc.link", "Decoded domain must match original");
 
             // --- PHASE 3: Initial Generation Stamping (Dual Persistence) ---
             ServerLauncher.writeLocalGeneration(tempRoot, 1);

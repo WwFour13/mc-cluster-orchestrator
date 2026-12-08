@@ -284,7 +284,7 @@ public class ServerLauncher {
         return value.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim();
     }
 
-    private static String quoteRuntimeLogField(String value) {
+    public static String quoteRuntimeLogField(String value) {
         if (value == null) return "null";
         StringBuilder quoted = new StringBuilder(value.length() + 2).append('"');
         for (int i = 0; i < value.length(); i++) {
@@ -363,16 +363,15 @@ public class ServerLauncher {
         return reportLockPhaseFailure(rootDir, "ERROR", "lock.release.refused.detail", phase, reason, result);
     }
 
+    private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[0-9;?]*[ -/]*[@-~]");
+
     public static final class PlayitOutputFilter {
         private final Set<String> reportedRoutineStatus = new HashSet<>();
 
         public boolean shouldLog(String line) {
             if (line == null || line.isBlank()) return true;
             String normalized = line.trim().toLowerCase(Locale.ROOT);
-            if (normalized.contains("error") || normalized.contains("warn")
-                    || normalized.contains("failed") || normalized.contains("failure")
-                    || normalized.contains("disconnect") || normalized.contains("offline")
-                    || normalized.contains("fatal") || normalized.contains("panic")) {
+            if (isPlayitErrorLine(normalized)) {
                 return true;
             }
 
@@ -384,6 +383,91 @@ public class ServerLauncher {
                 return reportedRoutineStatus.add("status:" + normalized);
             }
             return true;
+        }
+
+        private static boolean isPlayitErrorLine(String normalized) {
+            return normalized.contains("error") || normalized.contains("warn")
+                    || normalized.contains("failed") || normalized.contains("failure")
+                    || normalized.contains("disconnect") || normalized.contains("offline")
+                    || normalized.contains("fatal") || normalized.contains("panic");
+        }
+    }
+
+    /** Logs high-signal Playit output (tunnel addresses, state changes, conflicts, and errors) without noise. */
+    public static void logPlayitOutputLine(Path rootDir, PlayitOutputFilter filter, String rawLine) {
+        if (rawLine == null) return;
+        String cleaned = ANSI_ESCAPE_PATTERN.matcher(rawLine).replaceAll("").trim();
+        if (cleaned.isEmpty()) return;
+        if (cleaned.codePoints().allMatch(c -> c == ' ' || (c >= 0x2500 && c <= 0x259F))) return;
+
+        String normalized = cleaned.toLowerCase(Locale.ROOT);
+        boolean sensitiveOutput = normalized.contains("secret")
+                || normalized.contains("token")
+                || normalized.contains("password")
+                || normalized.contains("credential")
+                || normalized.contains("authorization")
+                || normalized.contains("api key")
+                || normalized.contains("apikey")
+                || normalized.contains("bearer")
+                || normalized.contains("claim");
+        String safeDetail = sensitiveOutput ? "[redacted sensitive Playit output]" : cleaned;
+
+        Matcher addressMatcher = PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(normalized);
+        if (addressMatcher.find()) {
+            if (filter == null || filter.shouldLog(cleaned)) {
+                logRuntimeEvent(rootDir, "INFO", "playit.tunnel.address",
+                        "address=" + addressMatcher.group());
+            }
+            return;
+        }
+
+        boolean isWarnOrError = PlayitOutputFilter.isPlayitErrorLine(normalized)
+                || normalized.contains("expired")
+                || normalized.contains("conflict")
+                || normalized.contains("sessionnotsetup")
+                || normalized.contains("timeout")
+                || normalized.contains("reset by peer");
+        if (isWarnOrError) {
+            logRuntimeEvent(rootDir, "WARN", "playit.event",
+                    "detail=" + quoteRuntimeLogField(safeDetail));
+            return;
+        }
+
+        boolean isImportantStatus = normalized.contains("tunnels")
+                || normalized.contains("tunnel")
+                || normalized.contains("claim")
+                || normalized.contains("secret")
+                || normalized.contains("connected")
+                || normalized.contains("authenticated")
+                || normalized.contains("registered")
+                || normalized.contains("agent");
+        if (isImportantStatus && (filter == null || filter.shouldLog(safeDetail))) {
+            logRuntimeEvent(rootDir, "INFO", "playit.event",
+                    "detail=" + quoteRuntimeLogField(safeDetail));
+        }
+    }
+
+    /** Records Playit process exit telemetry once stdout closes, briefly awaiting OS teardown if needed. */
+    public static void logPlayitProcessExit(Path rootDir, Process process, boolean expectedShutdown) {
+        if (process == null) return;
+        if (process.isAlive()) {
+            try {
+                process.waitFor(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (!process.isAlive()) {
+            long pid = -1;
+            try {
+                pid = process.pid();
+            } catch (UnsupportedOperationException ignored) {}
+            int exitCode = -1;
+            try {
+                exitCode = process.exitValue();
+            } catch (Exception ignored) {}
+            logRuntimeEvent(rootDir, expectedShutdown ? "INFO" : "WARN", "playit.process.exited",
+                    "pid=" + pid + ", exitCode=" + exitCode);
         }
     }
 
@@ -1138,7 +1222,9 @@ public class ServerLauncher {
                             return;
                         }
                         String reason = (args.length > 1) ? String.join(" ", Arrays.copyOfRange(args, 1, args.length)) : "Admin maintenance";
-                        dispatchRemoteStop(rootDir, rclone, b2Target, localHost, reason);
+                        if (!dispatchRemoteStop(rootDir, rclone, b2Target, localHost, reason)) {
+                            System.exit(1);
+                        }
                         return;
 
                     case "cancel-stop":
@@ -1497,12 +1583,15 @@ public class ServerLauncher {
                     playitPb.redirectErrorStream(true);
                     activePlayitProcess = playitPb.start();
                     Process startedPlayitProcess = activePlayitProcess;
+                    logRuntimeEvent(rootDir, "INFO", "playit.process.started",
+                            "pid=" + startedPlayitProcess.pid());
                     Thread playitOutputReader = new Thread(() -> {
                         PlayitOutputFilter outputFilter = new PlayitOutputFilter();
                         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                                 startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                             String line;
                             while ((line = reader.readLine()) != null) {
+                                logPlayitOutputLine(rootDir, outputFilter, line);
                                 if (outputFilter.shouldLog(line)) {
                                     System.out.println("[PlayIt] " + line);
                                 }
@@ -1511,15 +1600,20 @@ public class ServerLauncher {
                             if (startedPlayitProcess.isAlive()) {
                                 System.err.println("[WARN] PlayIt output reader failed: " + e.getMessage());
                             }
+                        } finally {
+                            logPlayitProcessExit(rootDir, startedPlayitProcess, isShuttingDown);
                         }
                     }, "playit-output-reader");
                     playitOutputReader.setDaemon(true);
                     playitOutputReader.start();
                     System.out.println("[Playit Sidecar] Standalone tunnel agent active.");
                 } catch (Exception e) {
+                    logRuntimeEvent(rootDir, "ERROR", "playit.process.failed",
+                            "reason=" + quoteRuntimeLogField(e.getMessage()));
                     System.err.println("[WARN] Failed to launch Playit sidecar: " + e.getMessage());
                 }
             } else {
+                logRuntimeEvent(rootDir, "INFO", "playit.process.skipped", "reason=binary_not_found");
                 System.out.println("[Playit Sidecar] Notice: Standalone binary not found in bin/. Anycast tunnel skipped.");
             }
 
@@ -1846,16 +1940,26 @@ public class ServerLauncher {
         }
 
         CommandResult res = runCommand(15, rootDir, rclone, "cat", b2Target + "/remote_stop.signal", "--retries", "1");
-        if (res.exitCode == 0 && !res.stdout.isEmpty()) {
-            if (extractJsonBoolean(res.stdout, "active", true) == false) {
+        if (res.exitCode != 0) {
+            logRuntimeEvent(rootDir, "WARN", "remote_stop.read.failed",
+                    "exitCode=" + res.exitCode()
+                            + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(res.stderr())));
+            return;
+        }
+        if (!res.stdout.isEmpty()) {
+            boolean signalActive = extractJsonBoolean(res.stdout, "active", true);
+            String reason = extractJsonString(res.stdout, "reason");
+            if (reason == null || reason.isEmpty()) reason = "Admin requested server stop";
+            String requestedBy = extractJsonString(res.stdout, "requested_by");
+            if (requestedBy == null || requestedBy.isEmpty()) requestedBy = "Admin";
+            logRuntimeEvent(rootDir, signalActive ? "WARN" : "INFO", "remote_stop.signal.received",
+                    "requestedBy=" + quoteRuntimeLogField(requestedBy)
+                            + ", reason=" + quoteRuntimeLogField(reason)
+                            + ", active=" + signalActive);
+            if (!signalActive) {
                 return;
             }
             if (remoteStopTriggered.compareAndSet(false, true)) {
-                String reason = extractJsonString(res.stdout, "reason");
-                if (reason == null || reason.isEmpty()) reason = "Admin requested server stop";
-                String requestedBy = extractJsonString(res.stdout, "requested_by");
-                if (requestedBy == null || requestedBy.isEmpty()) requestedBy = "Admin";
-
                 System.out.println("\n========================================================");
                 System.out.printf("[REMOTE STOP] Signal received from %s!%n", requestedBy);
                 System.out.printf("[REMOTE STOP] Reason: %s%n", reason);
@@ -1889,6 +1993,8 @@ public class ServerLauncher {
                                 mcStdin.write("stop\n");
                                 mcStdin.flush();
                             }
+                            logRuntimeEvent(rootDir, "INFO", "remote_stop.countdown.complete",
+                                    "action=stop_issued");
                         }
                     } catch (Exception ignored) {}
                 }, "RemoteStopWatcher").start();
@@ -1896,24 +2002,44 @@ public class ServerLauncher {
         }
     }
 
-    public static void dispatchRemoteStop(Path rootDir, String rclone, String b2Target, String host, String reason) {
+    public static boolean dispatchRemoteStop(Path rootDir, String rclone, String b2Target, String host, String reason) {
+        String resolvedHost = host != null ? host : "Admin";
+        String resolvedReason = reason != null ? reason : "Admin requested server stop";
+        logRuntimeEvent(rootDir, "INFO", "remote_stop.dispatch.begin",
+                "requestedBy=" + quoteRuntimeLogField(resolvedHost)
+                        + ", reason=" + quoteRuntimeLogField(resolvedReason));
         String json = String.format("{\"requested_by\":\"%s\",\"reason\":\"%s\",\"timestamp\":\"%s\"}",
-                escapeJsonString(host != null ? host : "Admin"),
-                escapeJsonString(reason != null ? reason : "Admin requested server stop"),
+                escapeJsonString(resolvedHost),
+                escapeJsonString(resolvedReason),
                 DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
-        runCommandWithInput(json, rootDir, rclone, "rcat", b2Target + "/remote_stop.signal", "--s3-no-head", "--s3-no-head-object");
+        CommandResult res = runCommandWithInput(json, rootDir, rclone, "rcat", b2Target + "/remote_stop.signal", "--s3-no-head", "--s3-no-head-object");
+        logRuntimeEvent(rootDir, res.exitCode() == 0 ? "INFO" : "ERROR", "remote_stop.dispatch.result",
+                "requestedBy=" + quoteRuntimeLogField(resolvedHost)
+                        + ", exitCode=" + res.exitCode()
+                        + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(res.stderr())));
+        if (res.exitCode() != 0) {
+            System.err.println("[ERROR] Remote stop signal could not be verified as published to Backblaze B2.");
+            System.err.printf("  rclone exit code: %d%n%n", res.exitCode());
+            return false;
+        }
         System.out.println("\n========================================================");
         System.out.println("[SUCCESS] Remote stop signal dispatched to Backblaze B2!");
-        System.out.printf("  Reason: %s%n", reason);
+        System.out.printf("  Reason: %s%n", resolvedReason);
         System.out.println("  The running host will detect this within 30 seconds,");
         System.out.println("  broadcast a 30s countdown to online players, save,");
         System.out.println("  sync to the cloud, and release the lock.");
         System.out.println("========================================================\n");
+        return true;
     }
 
     public static boolean cancelRemoteStop(Path rootDir, String rclone, String b2Target) {
         CommandResult result = runCommand(15, rootDir, rclone, "delete",
                 b2Target, "--include", "/remote_stop.signal", "--retries", "1");
+        if (result.exitCode() != 0) {
+            logRuntimeEvent(rootDir, "WARN", "remote_stop.cancel.failed",
+                    "exitCode=" + result.exitCode()
+                            + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(result.stderr())));
+        }
         return result.exitCode() == 0;
     }
 
@@ -2098,7 +2224,9 @@ public class ServerLauncher {
             return true;
         } else {
             logRuntimeEvent(rootDir, "ERROR", "sync.pull.transfer.failed",
-                    "exitCode=" + res.exitCode + ", quotaExceeded=" + isQuotaExceeded(res));
+                    "exitCode=" + res.exitCode
+                            + ", quotaExceeded=" + isQuotaExceeded(res)
+                            + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(res.stderr)));
             if (isQuotaExceeded(res)) {
                 System.err.println("\n========================================================");
                 System.err.println("[QUOTA GUARD] Backblaze B2 daily download quota exceeded (403 Cap).");
@@ -2265,6 +2393,10 @@ public class ServerLauncher {
             System.out.printf("[B2 Sync] Outbound synchronization complete (Advanced to Generation #%d).%n", nextGen);
             return true;
         } else {
+            logRuntimeEvent(rootDir, "ERROR", "sync.push.transfer.failed",
+                    "exitCode=" + res.exitCode
+                            + ", quotaExceeded=" + isQuotaExceeded(res)
+                            + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(res.stderr)));
             System.err.println("[WARN] Outbound sync returned code " + res.exitCode + ": " + res.stderr);
             return false;
         }
@@ -3000,14 +3132,17 @@ public class ServerLauncher {
     }
 
     public static boolean forceReleaseCloudLock(Path rootDir, String rclone, String b2Target) {
+        logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.begin", "action=write_tombstone");
         String tombstone = "{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}";
         CommandResult res = runCommandWithInput(15, tombstone, rootDir, rclone, "rcat", b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
         if (res.exitCode != 0) {
-            return false;
+            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                    "tombstone_write", "cloud_write_error", res);
         }
         CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
         if (verifyRes.exitCode != 0 || verifyRes.stdout == null || verifyRes.stdout.trim().isEmpty()) {
-            return false;
+            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                    "readback", "verification_read_failed", verifyRes);
         }
         try {
             MiniJson.JsonObject verified = MiniJson.parseObjectStrict(verifyRes.stdout);
@@ -3015,12 +3150,15 @@ public class ServerLauncher {
                     || !verified.getStrictBoolean("released")
                     || !"".equals(verified.getString("host"))
                     || !"".equals(verified.getString("lock_id"))) {
-                return false;
+                return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                        "readback", "tombstone_verification_mismatch", verifyRes);
             }
         } catch (Exception e) {
-            return false;
+            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                    "readback", "malformed_json:" + e.getClass().getSimpleName(), verifyRes);
         }
         activeLockId = null;
+        logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.verified", "released=true");
         return true;
     }
 
@@ -3334,11 +3472,19 @@ public class ServerLauncher {
         String json = buildManifestJson(rootDir, gen, host);
         CommandResult res = runCommandWithInput(15, json, rootDir, rclone, "rcat", b2Target + "/manifest.json", "--s3-no-head", "--s3-no-head-object");
         if (res.exitCode != 0) {
+            logRuntimeEvent(rootDir, "ERROR", "manifest.write.failed",
+                    "generation=" + gen
+                            + ", exitCode=" + res.exitCode
+                            + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(res.stderr)));
             System.err.println("[SAFETY GUARD] Failed to write manifest.json to cloud (Code: " + res.exitCode + "): " + res.stderr);
             return false;
         }
         CloudGenerationResult verification = checkCloudGeneration(rootDir, rclone, b2Target);
         if (verification.status() != CloudGenerationResult.Status.OK || verification.generation() != gen) {
+            logRuntimeEvent(rootDir, "ERROR", "manifest.write.unverified",
+                    "expectedGeneration=" + gen
+                            + ", observedStatus=" + verification.status()
+                            + ", observedGeneration=" + verification.generation());
             System.err.println("[SAFETY GUARD] Manifest write could not be verified at Generation #" + gen
                     + ". Observed: " + verification.detailMessage());
             return false;
@@ -4062,7 +4208,9 @@ public class ServerLauncher {
                     } else {
                         allOk = false;
                         logRuntimeEvent(rootDir, "ERROR", "sync.incremental.dimension.failed",
-                                "dimension=" + dimName + ", exitCode=" + r.exitCode);
+                                "dimension=" + dimName
+                                        + ", exitCode=" + r.exitCode
+                                        + ", stderr=" + quoteRuntimeLogField(sanitizeRcloneStderrForLog(r.stderr)));
                         System.err.println("[Autosave] Warning: Incremental sync for '" + dimName + "' exited with code " + r.exitCode);
                     }
                 }
