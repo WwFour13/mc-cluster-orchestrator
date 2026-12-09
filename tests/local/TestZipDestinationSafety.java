@@ -1,3 +1,5 @@
+import com.cluster.cluster.StarterPackArchive;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -61,7 +63,7 @@ public class TestZipDestinationSafety {
             Path existingEntry = existingPathRoot.resolve(nestedEntry);
             Files.createDirectories(existingEntry.getParent());
             Files.createFile(existingEntry);
-            ServerLauncher.ensureZipDestinationWithinRoot(existingPathRoot, existingEntry);
+            StarterPackArchive.ensureZipDestinationWithinRoot(existingPathRoot, existingEntry);
             System.out.println("  PASS: Existing ordinary destination remains valid");
         } catch (Exception | AssertionError t) {
             failures++;
@@ -93,7 +95,7 @@ public class TestZipDestinationSafety {
             throw new AssertionError(label + " contains no file entries: " + zipPath);
         }
         for (Path entry : entries) {
-            ServerLauncher.ensureZipDestinationWithinRoot(validRoot, validRoot.resolve(entry));
+            StarterPackArchive.ensureZipDestinationWithinRoot(validRoot, validRoot.resolve(entry));
         }
         return entries;
     }
@@ -147,7 +149,7 @@ public class TestZipDestinationSafety {
 
     private static void assertRejected(Path targetRoot, Path destination, String description) throws IOException {
         try {
-            ServerLauncher.ensureZipDestinationWithinRoot(targetRoot, destination);
+            StarterPackArchive.ensureZipDestinationWithinRoot(targetRoot, destination);
         } catch (IOException expected) {
             return;
         }

@@ -26,7 +26,7 @@ rm -f "$ORCH_DIR/sources.txt"
 echo "[2/3] Packaging ServerLauncher.jar..."
 cat << 'EOF' > "$ORCH_DIR/build_out/META-INF/MANIFEST.MF"
 Manifest-Version: 1.0
-Main-Class: ServerLauncher
+Main-Class: com.cluster.app.LauncherApp
 
 EOF
 

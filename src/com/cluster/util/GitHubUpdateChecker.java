@@ -1,3 +1,5 @@
+package com.cluster.util;
+
 import java.io.*;
 import java.net.URI;
 import java.net.http.*;
@@ -41,7 +43,7 @@ public class GitHubUpdateChecker {
             }
 
             String body = resp.body();
-            String tagName = ServerLauncher.extractJsonString(body, "tag_name");
+            String tagName = ClusterUtils.extractJsonString(body, "tag_name");
             if (tagName == null || tagName.isBlank()) {
                 return new UpdateInfo(false, currentVersion, currentVersion, null, null);
             }
@@ -64,7 +66,7 @@ public class GitHubUpdateChecker {
                 }
             }
 
-            String releaseNotes = ServerLauncher.extractJsonString(body, "body");
+            String releaseNotes = ClusterUtils.extractJsonString(body, "body");
             return new UpdateInfo(isNewer, currentVersion, cleanTag, downloadUrl, releaseNotes);
 
         } catch (Exception ignored) {

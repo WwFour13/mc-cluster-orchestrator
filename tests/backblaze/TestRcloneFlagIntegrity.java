@@ -1,3 +1,7 @@
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.cloud.sync.SyncFilterValidator;
+import com.cluster.cloud.sync.WorldStructureValidationResult;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,9 +15,9 @@ public class TestRcloneFlagIntegrity {
         System.out.println("  [UNIT TEST 2/7] Rclone Command Construction & Flag Integrity                  ");
         System.out.println("================================================================================");
 
-        Path srcFile = Paths.get("src", "ServerLauncher.java");
+        Path srcFile = Paths.get("src", "com", "cluster", "cloud", "sync", "CloudSyncService.java");
         if (!Files.exists(srcFile)) {
-            System.err.println("  ✗ FAIL: src/ServerLauncher.java not found.");
+            System.err.println("  ✗ FAIL: src/com/cluster/cloud/sync/CloudSyncService.java not found.");
             System.exit(1);
         }
 
@@ -46,7 +50,7 @@ public class TestRcloneFlagIntegrity {
                 failures++;
             }
         } else {
-            System.err.println("  ✗ FAIL: Could not locate pullFromB2 method in ServerLauncher.java");
+            System.err.println("  ✗ FAIL: Could not locate pullFromB2 method in CloudSyncService.java");
             failures++;
         }
 
@@ -343,13 +347,13 @@ public class TestRcloneFlagIntegrity {
             Path legacyFilterPath = tempRoot.resolve("legacy-a201be2-filter.txt");
             Files.writeString(legacyFilterPath, legacyBaselineFilter, StandardCharsets.UTF_8);
 
-            // Generate runtime filters via ServerLauncher.ensureFilterIntegrity()
-            boolean freshFilterReady = ServerLauncher.ensureFilterIntegrity(freshGuardDir);
+            // Generate runtime filters via SyncFilterValidator.ensureFilterIntegrity()
+            boolean freshFilterReady = SyncFilterValidator.ensureFilterIntegrity(freshGuardDir);
             Path freshFilterPath = freshGuardDir.resolve("rclone-filter.txt");
 
             Path migratedFilterPath = migratedGuardDir.resolve("rclone-filter.txt");
             Files.writeString(migratedFilterPath, legacyBaselineFilter, StandardCharsets.UTF_8);
-            boolean migratedFilterReady = ServerLauncher.ensureFilterIntegrity(migratedGuardDir);
+            boolean migratedFilterReady = SyncFilterValidator.ensureFilterIntegrity(migratedGuardDir);
             if (freshFilterReady && migratedFilterReady) {
                 System.out.println("  ✓ PASS: Fresh filter creation and legacy permissive-filter migration were verified");
             } else {
@@ -362,8 +366,8 @@ public class TestRcloneFlagIntegrity {
             java.util.List<Path> strictFilters = java.util.List.of(templateFilterPath, freshFilterPath, migratedFilterPath);
             java.util.List<String> strictLabels = java.util.List.of(
                 "templates/rclone-filter.txt",
-                "ServerLauncher.ensureFilterIntegrity (fresh)",
-                "ServerLauncher.ensureFilterIntegrity (migrated a201be2)"
+                "SyncFilterValidator.ensureFilterIntegrity (fresh)",
+                "SyncFilterValidator.ensureFilterIntegrity (migrated a201be2)"
             );
 
             Path localRclone = findLocalRcloneBinary();
@@ -429,7 +433,7 @@ public class TestRcloneFlagIntegrity {
                 }
             }
 
-            // Double-Layer CLI Defense Verification: combine templates/rclone-filter.txt with ServerLauncher hardcoded --exclude flags
+            // Double-Layer CLI Defense Verification: combine templates/rclone-filter.txt with CloudSyncService hardcoded --exclude flags
             if (localRclone != null) {
                 java.util.Set<String> combinedCliEval = runRealRcloneLsf(templateFilterPath, serverDir, localRclone, java.util.List.of(
                     "--exclude", "/config.json",
@@ -451,7 +455,7 @@ public class TestRcloneFlagIntegrity {
                     "--exclude", "/backups/**"
                 ));
                 if (!combinedCliEval.equals(expectedSet)) {
-                    System.err.println("  ✗ FAIL: Combined (--filter-from + ServerLauncher CLI --exclude) drifted: diff="
+                    System.err.println("  ✗ FAIL: Combined (--filter-from + CloudSyncService CLI --exclude) drifted: diff="
                         + symmetricDiff(combinedCliEval, expectedSet));
                     failures++;
                 } else {
@@ -463,7 +467,7 @@ public class TestRcloneFlagIntegrity {
             Path unsafeFilterDir = Files.createDirectories(tempRoot.resolve("unsafe-filter"));
             Files.writeString(unsafeFilterDir.resolve("rclone-filter.txt"),
                     "+ /private/**\n- *\n", StandardCharsets.UTF_8);
-            if (!ServerLauncher.ensureFilterIntegrity(unsafeFilterDir)) {
+            if (!SyncFilterValidator.ensureFilterIntegrity(unsafeFilterDir)) {
                 System.out.println("  ✓ PASS: Unexpected custom include rule failed closed");
             } else {
                 System.err.println("  ✗ FAIL: Unexpected custom include rule was accepted");
@@ -475,7 +479,7 @@ public class TestRcloneFlagIntegrity {
             String priorTemplateWithStartServer = Files.readString(templateFilterPath, StandardCharsets.UTF_8)
                     .replace("+ /rclone-filter.txt", "+ /START_SERVER.bat\n+ /START_SERVER.command\n+ /rclone-filter.txt");
             Files.writeString(retiredWrapperDir.resolve("rclone-filter.txt"), priorTemplateWithStartServer, StandardCharsets.UTF_8);
-            boolean retiredMigrated = ServerLauncher.ensureFilterIntegrity(retiredWrapperDir);
+            boolean retiredMigrated = SyncFilterValidator.ensureFilterIntegrity(retiredWrapperDir);
             String migratedContent = Files.readString(retiredWrapperDir.resolve("rclone-filter.txt"), StandardCharsets.UTF_8);
             if (retiredMigrated && !migratedContent.contains("START_SERVER.bat") && !migratedContent.contains("START_SERVER.command")) {
                 System.out.println("  ✓ PASS: Retired + /START_SERVER.* rules auto-migrated out of strict allow-list");
@@ -488,7 +492,7 @@ public class TestRcloneFlagIntegrity {
             Path tamperedRetiredDir = Files.createDirectories(tempRoot.resolve("tampered-retired-filter"));
             Files.writeString(tamperedRetiredDir.resolve("rclone-filter.txt"),
                     priorTemplateWithStartServer.replace("- *", "+ /private/**\n- *"), StandardCharsets.UTF_8);
-            if (!ServerLauncher.ensureFilterIntegrity(tamperedRetiredDir)) {
+            if (!SyncFilterValidator.ensureFilterIntegrity(tamperedRetiredDir)) {
                 System.out.println("  ✓ PASS: Tampered filter carrying retired rules still failed closed");
             } else {
                 System.err.println("  ✗ FAIL: Tampered filter carrying retired rules was accepted");
@@ -496,9 +500,9 @@ public class TestRcloneFlagIntegrity {
             }
 
             Path writeFailureRoot = Files.createTempFile(tempRoot, "filter-write-failure-", ".tmp");
-            boolean writeFailureRejected = !ServerLauncher.ensureFilterIntegrity(writeFailureRoot);
+            boolean writeFailureRejected = !SyncFilterValidator.ensureFilterIntegrity(writeFailureRoot);
             MockRcloneHarness.reset();
-            ServerLauncher.pushToB2(writeFailureRoot, MockRcloneHarness.getMockRclonePath(),
+            CloudSyncService.pushToB2(writeFailureRoot, MockRcloneHarness.getMockRclonePath(),
                     "CLUSTER:unit-test-bucket/server", "FilterTestHost", 12, "10M", false);
             boolean cloudCopyBlocked = MockRcloneHarness.getRecordedInvocations().stream()
                     .noneMatch(invocation -> invocation.startsWith("copy"));
@@ -592,12 +596,12 @@ public class TestRcloneFlagIntegrity {
     }
 
     private static java.util.Set<String> evaluateRcloneFilterJava(Path filterFile, Path serverDir) throws Exception {
-        java.util.List<String> rules = ServerLauncher.parseRcloneFilterRules(filterFile);
+        java.util.List<String> rules = SyncFilterValidator.parseRcloneFilterRules(filterFile);
         java.util.Set<String> included = new java.util.TreeSet<>();
         try (java.util.stream.Stream<Path> walk = Files.walk(serverDir)) {
             walk.filter(Files::isRegularFile).forEach(file -> {
                 String rel = serverDir.relativize(file).toString().replace('\\', '/');
-                if (ServerLauncher.matchesRcloneRules(rel, rules)) {
+                if (SyncFilterValidator.matchesRcloneRules(rel, rules)) {
                     included.add(rel);
                 }
             });
@@ -706,7 +710,7 @@ public class TestRcloneFlagIntegrity {
             writeSampleFile(normalDir.resolve("bin/core.dat"), "jar");
             writeSampleFile(normalDir.resolve("logs/latest.log"), "log");
 
-            ServerLauncher.WorldStructureValidationResult validRes = ServerLauncher.validateWorldStructureForSync(normalDir);
+            WorldStructureValidationResult validRes = CloudSyncService.validateWorldStructureForSync(normalDir);
             if (!validRes.valid() || !validRes.issues().isEmpty()) {
                 System.err.println("  ✗ FAIL: Standard Paper + Vanilla/Modded internal world structure flagged false error: " + validRes.issues());
                 failures++;
@@ -723,7 +727,7 @@ public class TestRcloneFlagIntegrity {
             writeSampleFile(customDimDir.resolve("lobby/region/r.0.0.mca"), "uncovered-lobby");
             writeSampleFile(customDimDir.resolve("the_aether/DIM1/region/r.0.0.mca"), "uncovered-aether");
 
-            ServerLauncher.WorldStructureValidationResult customRes = ServerLauncher.validateWorldStructureForSync(customDimDir);
+            WorldStructureValidationResult customRes = CloudSyncService.validateWorldStructureForSync(customDimDir);
             String joinedCustom = String.join(" | ", customRes.issues());
             if (customRes.valid()
                     || !joinedCustom.contains("skyblock/")
@@ -750,7 +754,7 @@ public class TestRcloneFlagIntegrity {
             writeSampleFile(renamedLevelDir.resolve("smp_realm/level.dat"), "custom-level");
             writeSampleFile(renamedLevelDir.resolve("smp_realm_nether/DIM-1/region/r.0.0.mca"), "custom-nether");
 
-            ServerLauncher.WorldStructureValidationResult renamedRes = ServerLauncher.validateWorldStructureForSync(renamedLevelDir);
+            WorldStructureValidationResult renamedRes = CloudSyncService.validateWorldStructureForSync(renamedLevelDir);
             String joinedRenamed = String.join(" | ", renamedRes.issues());
             if (renamedRes.valid() || !joinedRenamed.contains("level-name=smp_realm") || !joinedRenamed.contains("smp_realm_nether/")) {
                 System.err.println("  ✗ FAIL: Custom server.properties level-name='smp_realm' was not caught: " + renamedRes.issues());
@@ -769,7 +773,7 @@ public class TestRcloneFlagIntegrity {
             writeSampleFile(moddedDir.resolve("defaultconfigs/mod-server.toml"), "cfg");
             writeSampleFile(moddedDir.resolve("datapacks/global_pack/pack.mcmeta"), "dp");
 
-            ServerLauncher.WorldStructureValidationResult moddedRes = ServerLauncher.validateWorldStructureForSync(moddedDir);
+            WorldStructureValidationResult moddedRes = CloudSyncService.validateWorldStructureForSync(moddedDir);
             String joinedModded = String.join(" | ", moddedRes.issues());
             if (moddedRes.valid()
                     || !joinedModded.contains("mods/")
@@ -790,7 +794,7 @@ public class TestRcloneFlagIntegrity {
             writeSampleFile(rootUnpackedDir.resolve("region/r.0.0.mca"), "stray-root-region");
             writeSampleFile(rootUnpackedDir.resolve("DIM-1/region/r.0.0.mca"), "stray-root-dim");
 
-            ServerLauncher.WorldStructureValidationResult rootUnpackedRes = ServerLauncher.validateWorldStructureForSync(rootUnpackedDir);
+            WorldStructureValidationResult rootUnpackedRes = CloudSyncService.validateWorldStructureForSync(rootUnpackedDir);
             String joinedUnpacked = String.join(" | ", rootUnpackedRes.issues());
             if (rootUnpackedRes.valid() || !joinedUnpacked.contains("Unpacked world data in server root")) {
                 System.err.println("  ✗ FAIL: World unpacked into server root was not caught: " + rootUnpackedRes.issues());

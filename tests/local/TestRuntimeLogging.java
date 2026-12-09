@@ -1,3 +1,15 @@
+import com.cluster.app.ServerKiller;
+import com.cluster.cloud.lock.CloudLockManager;
+import com.cluster.cloud.lock.EmergencyHosting;
+import com.cluster.cloud.lock.EmergencyModeFileState;
+import com.cluster.cloud.lock.RemoteStopService;
+import com.cluster.cloud.sync.CloudGenerationResult;
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.server.PlayitOutputFilter;
+import com.cluster.server.PlayitService;
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.RuntimeLogger;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -18,9 +30,9 @@ public class TestRuntimeLogging {
         Path tempRoot2 = Files.createTempDirectory("test-runtime-logging-2");
         try {
             // 1. Readable timestamp, Big startup banner deduplication, and Medium session divider
-            ServerLauncher.configureRuntimeLogging(tempRoot1);
-            ServerLauncher.configureRuntimeLogging(tempRoot1);
-            ServerLauncher.logRuntimeEvent(tempRoot1, "INFO", "application.start.requested",
+            RuntimeLogger.configureRuntimeLogging(tempRoot1);
+            RuntimeLogger.configureRuntimeLogging(tempRoot1);
+            RuntimeLogger.logRuntimeEvent(tempRoot1, "INFO", "application.start.requested",
                     "source=gui, localServerRunning=false");
 
             Path mainLog1 = tempRoot1.resolve("logs").resolve("cluster-orchestrator.log");
@@ -38,7 +50,7 @@ public class TestRuntimeLogging {
             System.out.println("  [PASS] Readable timestamp, deduplicated startup banner, and session divider verified.");
 
             // 2. Start dedicated titled test log (including path-traversal/special character sanitization)
-            Path testLog = ServerLauncher.startTestLog(tempRoot1, "../../Race #1: Simultaneous Start?!");
+            Path testLog = RuntimeLogger.startTestLog(tempRoot1, "../../Race #1: Simultaneous Start?!");
             Path logsDir1 = tempRoot1.resolve("logs").normalize();
             if (testLog == null || !testLog.normalize().getParent().equals(logsDir1)) {
                 throw new AssertionError("Test log path must stay strictly inside logs/: " + testLog);
@@ -47,11 +59,11 @@ public class TestRuntimeLogging {
             if (!testFileName.startsWith("test-") || !testFileName.endsWith(".log") || testFileName.contains("..")) {
                 throw new AssertionError("Unexpected sanitized test log filename: " + testFileName);
             }
-            if (!ServerLauncher.isTestLogActive() || !testLog.equals(ServerLauncher.getActiveTestLogFile())) {
-                throw new AssertionError("Expected ServerLauncher.isTestLogActive() to reflect active test log.");
+            if (!RuntimeLogger.isTestLogActive() || !testLog.equals(RuntimeLogger.getActiveTestLogFile())) {
+                throw new AssertionError("Expected RuntimeLogger.isTestLogActive() to reflect active test log.");
             }
 
-            ServerLauncher.logRuntimeEvent(tempRoot1, "INFO", "preflight.tunnel.ping", "endpoint=test, online=false");
+            RuntimeLogger.logRuntimeEvent(tempRoot1, "INFO", "preflight.tunnel.ping", "endpoint=test, online=false");
             String mainDuringTest = Files.readString(mainLog1);
             if (!mainDuringTest.contains("[test.log.started]")
                     || mainDuringTest.contains("[preflight.tunnel.ping]")) {
@@ -67,11 +79,11 @@ public class TestRuntimeLogging {
             System.out.println("  [PASS] Dedicated titled test log safely sanitized and isolated runtime events.");
 
             // 3. End test log and verify resumption in regular cluster-orchestrator.log
-            Path ended = ServerLauncher.endTestLog(tempRoot1);
-            if (!testLog.equals(ended) || ServerLauncher.isTestLogActive()) {
+            Path ended = RuntimeLogger.endTestLog(tempRoot1);
+            if (!testLog.equals(ended) || RuntimeLogger.isTestLogActive()) {
                 throw new AssertionError("Expected endTestLog() to close active test log and clear active state.");
             }
-            ServerLauncher.logRuntimeEvent(tempRoot1, "INFO", "post.test.event", "status=resumed");
+            RuntimeLogger.logRuntimeEvent(tempRoot1, "INFO", "post.test.event", "status=resumed");
 
             String testAfterEnd = Files.readString(testLog);
             if (!testAfterEnd.contains("=== [TEST LOG ENDED]") || testAfterEnd.contains("[post.test.event]")) {
@@ -84,9 +96,9 @@ public class TestRuntimeLogging {
             System.out.println("  [PASS] endTestLog() wrote closing banner and resumed regular cluster-orchestrator.log.");
 
             // 4. Switching cluster root auto-ends active test log cleanly
-            Path secondTestLog = ServerLauncher.startTestLog(tempRoot1, "Switch Cluster Test");
-            ServerLauncher.configureRuntimeLogging(tempRoot2);
-            if (ServerLauncher.isTestLogActive()) {
+            Path secondTestLog = RuntimeLogger.startTestLog(tempRoot1, "Switch Cluster Test");
+            RuntimeLogger.configureRuntimeLogging(tempRoot2);
+            if (RuntimeLogger.isTestLogActive()) {
                 throw new AssertionError("Switching cluster root should automatically end any active test log.");
             }
             String switchedOutTestContent = Files.readString(secondTestLog);
@@ -104,69 +116,75 @@ public class TestRuntimeLogging {
                 MockRcloneHarness.reset();
                 String mockRclone = MockRcloneHarness.getMockRclonePath();
                 String b2Target = "CLUSTER:unit-test-bucket/server";
-                Path emLog = ServerLauncher.startTestLog(tempRoot1, "Emergency Telemetry Check");
+                Path emLog = RuntimeLogger.startTestLog(tempRoot1, "Emergency Telemetry Check",
+                        new RuntimeLogger.TestLogContext(
+                                ClusterManifest.readLocalGeneration(tempRoot1),
+                                ClusterUtils.isWorldEmpty(tempRoot1),
+                                ServerKiller.hasDivergentMarker(tempRoot1),
+                                EmergencyModeFileState.isMarkerActive(tempRoot1),
+                                Files.exists(tempRoot1.resolve(".server_active.lock"))));
 
-                ServerLauncher.CloudGenerationResult manifestOk =
-                        ServerLauncher.checkCloudGeneration(tempRoot1, mockRclone, b2Target);
-                if (manifestOk.status() != ServerLauncher.CloudGenerationResult.Status.OK || manifestOk.generation() != 26) {
+                CloudGenerationResult manifestOk =
+                        ClusterManifest.checkCloudGeneration(tempRoot1, mockRclone, b2Target);
+                if (manifestOk.status() != CloudGenerationResult.Status.OK || manifestOk.generation() != 26) {
                     throw new AssertionError("Expected OK manifest Gen #26 from mock harness, got " + manifestOk);
                 }
 
                 // Force initial_read failure for acquireEmergencyCloudLock (mirroring B2 quota block)
                 MockRcloneHarness.setRule("lockReadExitCode", "1");
-                String refusedLock = ServerLauncher.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
+                String refusedLock = EmergencyHosting.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
                 if (refusedLock != null) {
                     throw new AssertionError("Expected acquireEmergencyCloudLock to fail closed when lock read fails.");
                 }
 
                 // Clear failure rule and acquire + activate + verify + clear emergency lock
                 MockRcloneHarness.reset();
-                String acquiredLock = ServerLauncher.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
+                String acquiredLock = EmergencyHosting.acquireEmergencyCloudLock(tempRoot1, mockRclone, b2Target, "TesterHost", 12);
                 if (acquiredLock == null) {
                     throw new AssertionError("Expected acquireEmergencyCloudLock to succeed after resetting failure rule.");
                 }
-                if (!ServerLauncher.activateEmergencyMode(tempRoot1, "TesterHost", 26, "QUOTA_EXCEEDED", acquiredLock)) {
+                if (!EmergencyHosting.activateEmergencyMode(tempRoot1, "TesterHost", 26, "QUOTA_EXCEEDED", acquiredLock)) {
                     throw new AssertionError("Expected activateEmergencyMode to write marker cleanly.");
                 }
-                if (!ServerLauncher.verifyEmergencyCloudLock(tempRoot1, mockRclone, b2Target)) {
+                if (!EmergencyHosting.verifyEmergencyCloudLock(tempRoot1, mockRclone, b2Target)) {
                     throw new AssertionError("Expected verifyEmergencyCloudLock to succeed for matching reservation.");
                 }
-                if (!ServerLauncher.clearEmergencyMode(tempRoot1)) {
+                if (!EmergencyHosting.clearEmergencyMode(tempRoot1)) {
                     throw new AssertionError("Expected clearEmergencyMode to remove marker cleanly.");
                 }
 
                 // Force-unlock logging (failure + verified success) and remote-stop dispatch logging
                 MockRcloneHarness.setRule("lockWriteExitCode", "1");
-                if (ServerLauncher.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
+                if (CloudLockManager.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
                     throw new AssertionError("Expected forceReleaseCloudLock to fail when lock write fails.");
                 }
                 MockRcloneHarness.reset();
-                if (!ServerLauncher.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
+                if (!CloudLockManager.forceReleaseCloudLock(tempRoot1, mockRclone, b2Target)) {
                     throw new AssertionError("Expected forceReleaseCloudLock to succeed and verify tombstone.");
                 }
                 MockRcloneHarness.setRule("remoteStopWriteExitCode", "1");
-                if (ServerLauncher.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
+                if (RemoteStopService.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
                     throw new AssertionError("Expected remote stop dispatch to report a failed write.");
                 }
                 MockRcloneHarness.reset();
-                if (!ServerLauncher.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
+                if (!RemoteStopService.dispatchRemoteStop(tempRoot1, mockRclone, b2Target, "AdminHost", "Maintenance")) {
                     throw new AssertionError("Expected remote stop dispatch to report a successful write.");
                 }
 
                 // Important Playit telemetry filtering (strips ANSI, suppresses QR/duplicates, logs conflicts/addresses)
-                ServerLauncher.PlayitOutputFilter playitFilter = new ServerLauncher.PlayitOutputFilter();
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "\u001B[32mexample-node.auto.playit.gg\u001B[0m");
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "example-node.auto.playit.gg");
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "██████████");
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "WARN control session expired, retrying");
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "Agent secret: log-test-secret-value");
-                ServerLauncher.logPlayitOutputLine(tempRoot1, playitFilter, "WARN agent token: log-test-token-value");
-                ServerLauncher.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4242L, 7, false), false);
-                ServerLauncher.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4343L, 0, true), true);
-                if (!"\"line1\\n\\\"quoted\\\"\"".equals(ServerLauncher.quoteRuntimeLogField("line1\n\"quoted\""))) {
+                PlayitOutputFilter playitFilter = new PlayitOutputFilter();
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "\u001B[32mexample-node.auto.playit.gg\u001B[0m");
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "example-node.auto.playit.gg");
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "██████████");
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "WARN control session expired, retrying");
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "Agent secret: log-test-secret-value");
+                PlayitService.logPlayitOutputLine(tempRoot1, playitFilter, "WARN agent token: log-test-token-value");
+                PlayitService.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4242L, 7, false), false);
+                PlayitService.logPlayitProcessExit(tempRoot1, new MockPlayitProcess(4343L, 0, true), true);
+                if (!"\"line1\\n\\\"quoted\\\"\"".equals(RuntimeLogger.quoteRuntimeLogField("line1\n\"quoted\""))) {
                     throw new AssertionError("quoteRuntimeLogField must escape newlines and quotes safely.");
                 }
-                ServerLauncher.endTestLog(tempRoot1);
+                RuntimeLogger.endTestLog(tempRoot1);
 
                 String emLogContent = Files.readString(emLog);
                 String[] requiredMarkers = {
@@ -213,7 +231,7 @@ public class TestRuntimeLogging {
 
             System.out.println("TestRuntimeLogging: ALL ASSERTIONS PASSED (100% SUCCESS)");
         } finally {
-            ServerLauncher.endTestLog(null);
+            RuntimeLogger.endTestLog(null);
             deleteDirectoryRecursively(tempRoot1);
             deleteDirectoryRecursively(tempRoot2);
         }

@@ -1,3 +1,5 @@
+import com.cluster.util.ClusterUtils;
+
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -167,9 +169,9 @@ public class TestSecretLeakSanitizer {
             if (Files.isRegularFile(p)) {
                 try {
                     String json = Files.readString(p, StandardCharsets.UTF_8);
-                    addIfValidSecret(secrets, ServerLauncher.extractJsonString(json, "b2_application_key"));
-                    addIfValidSecret(secrets, ServerLauncher.extractJsonString(json, "b2_key_id"));
-                    addIfValidSecret(secrets, ServerLauncher.extractJsonString(json, "token"));
+                    addIfValidSecret(secrets, ClusterUtils.extractJsonString(json, "b2_application_key"));
+                    addIfValidSecret(secrets, ClusterUtils.extractJsonString(json, "b2_key_id"));
+                    addIfValidSecret(secrets, ClusterUtils.extractJsonString(json, "token"));
                 } catch (Exception ignored) {}
             }
         }

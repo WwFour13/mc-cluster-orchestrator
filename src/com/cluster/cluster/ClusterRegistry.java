@@ -1,3 +1,7 @@
+package com.cluster.cluster;
+
+import com.cluster.util.ClusterUtils;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -174,8 +178,8 @@ public class ClusterRegistry {
         if (Files.exists(localCfg)) {
             try {
                 String json = Files.readString(localCfg);
-                String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
-                String domain = ServerLauncher.extractJsonString(json, "domain");
+                String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
+                String domain = ClusterUtils.extractJsonString(json, "domain");
                 String name = "Default Cluster";
                 if (!bucket.isEmpty()) {
                     name = bucket;
@@ -236,8 +240,8 @@ public class ClusterRegistry {
 
     private void parseJson(String json) {
         clusters.clear();
-        this.activeClusterId = ServerLauncher.extractJsonString(json, "active_cluster");
-        this.storageRoot = ServerLauncher.extractJsonString(json, "storage_root");
+        this.activeClusterId = ClusterUtils.extractJsonString(json, "active_cluster");
+        this.storageRoot = ClusterUtils.extractJsonString(json, "storage_root");
 
         // Parse clusters array
         Pattern clusterObjPattern = Pattern.compile("\\{[^{}]*\"id\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", Pattern.DOTALL);
@@ -245,12 +249,12 @@ public class ClusterRegistry {
         while (matcher.find()) {
             String obj = matcher.group(0);
             ClusterProfile cp = new ClusterProfile();
-            cp.id = ServerLauncher.extractJsonString(obj, "id");
-            cp.name = ServerLauncher.extractJsonString(obj, "name");
-            cp.path = ServerLauncher.extractJsonString(obj, "path");
-            cp.bucket = ServerLauncher.extractJsonString(obj, "bucket");
-            cp.serverAddress = ServerLauncher.extractJsonString(obj, "server_address");
-            cp.lastActive = ServerLauncher.extractJsonLong(obj, "last_active", System.currentTimeMillis());
+            cp.id = ClusterUtils.extractJsonString(obj, "id");
+            cp.name = ClusterUtils.extractJsonString(obj, "name");
+            cp.path = ClusterUtils.extractJsonString(obj, "path");
+            cp.bucket = ClusterUtils.extractJsonString(obj, "bucket");
+            cp.serverAddress = ClusterUtils.extractJsonString(obj, "server_address");
+            cp.lastActive = ClusterUtils.extractJsonLong(obj, "last_active", System.currentTimeMillis());
             if (!cp.id.isEmpty()) {
                 clusters.add(cp);
             }

@@ -1,3 +1,8 @@
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.CommandResult;
+import com.cluster.util.ProcessRunner;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -47,10 +52,10 @@ public class TestEmergencyOperations {
                 return;
             }
 
-            bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
-            keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
-            appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-            endpoint = ServerLauncher.extractJsonString(json, "b2_endpoint");
+            bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
+            keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
+            appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
+            endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
         }
 
         if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty()) {
@@ -58,13 +63,13 @@ public class TestEmergencyOperations {
             System.exit(1);
         }
 
-        String rclone = ServerLauncher.findRclone(rootDir);
+        String rclone = ClusterUtils.findRclone(rootDir);
         if (rclone == null) {
             System.err.println("[ERROR] rclone executable not found.");
             System.exit(1);
         }
 
-        String b2Target = ServerLauncher.getB2Remote(bucket, keyId, appKey, endpoint.isEmpty() ? null : endpoint);
+        String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint.isEmpty() ? null : endpoint);
         System.out.println("[Config] Remote Target : " + b2Target);
         System.out.println("[Config] Rclone Binary  : " + rclone);
         System.out.println("\nTesting Zero-Class-C Emergency Lifecycle:");
@@ -81,7 +86,7 @@ public class TestEmergencyOperations {
         Instant t0 = Instant.now();
         String lockJson = String.format("{\"host\":\"EmergencyHostTest\",\"lock_id\":\"test-emergency-probe\",\"timestamp\":\"%s\"}",
                 DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
-        ServerLauncher.CommandResult res1 = ServerLauncher.runCommandWithInput(15, lockJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_lock.json");
+        CommandResult res1 = ProcessRunner.runCommandWithInput(15, lockJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_lock.json");
         long d1 = Duration.between(t0, Instant.now()).toMillis();
         if (res1.exitCode() == 0) {
             System.out.printf("  ✓ PASS: Lock written via Class A (PUT) in %dms [0 Class B, 0 Class C].%n%n", d1);
@@ -103,7 +108,7 @@ public class TestEmergencyOperations {
         }
 
         t0 = Instant.now();
-        ServerLauncher.CommandResult res2 = ServerLauncher.runCommand(rootDir, rclone, "copy", tmpWorld.toAbsolutePath().toString(), b2Target + "/world/.emergency_test_probe",
+        CommandResult res2 = ProcessRunner.runCommand(rootDir, rclone, "copy", tmpWorld.toAbsolutePath().toString(), b2Target + "/world/.emergency_test_probe",
                 "--fast-list", "--use-server-modtime", "--update", "--s3-no-head", "--s3-no-head-object", "--bwlimit", "10M");
         long d2 = Duration.between(t0, Instant.now()).toMillis();
         if (res2.exitCode() == 0) {
@@ -119,7 +124,7 @@ public class TestEmergencyOperations {
         t0 = Instant.now();
         String manifestJson = String.format("{\"generation\":9999,\"last_host\":\"EmergencyHostTest\",\"timestamp\":\"%s\",\"orchestrator_version\":\"v2.1.10\",\"min_orchestrator_version\":\"v2.1.10\"}",
                 DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
-        ServerLauncher.CommandResult res3 = ServerLauncher.runCommandWithInput(15, manifestJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_manifest.json");
+        CommandResult res3 = ProcessRunner.runCommandWithInput(15, manifestJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_manifest.json");
         long d3 = Duration.between(t0, Instant.now()).toMillis();
         if (res3.exitCode() == 0) {
             System.out.printf("  ✓ PASS: Manifest advanced via Class A (PUT) in %dms [0 Class B, 0 Class C].%n%n", d3);
@@ -134,7 +139,7 @@ public class TestEmergencyOperations {
         t0 = Instant.now();
         String tombstoneJson = String.format("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"%s\"}",
                 DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
-        ServerLauncher.CommandResult res4 = ServerLauncher.runCommandWithInput(15, tombstoneJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_lock.json");
+        CommandResult res4 = ProcessRunner.runCommandWithInput(15, tombstoneJson, rootDir, rclone, "rcat", b2Target + "/.emergency_test_lock.json");
         long d4 = Duration.between(t0, Instant.now()).toMillis();
         if (res4.exitCode() == 0) {
             System.out.printf("  ✓ PASS: Cloud lock tombstone written via Class A (PUT) in %dms [0 Class B, 0 Class C]!%n%n", d4);
@@ -146,16 +151,16 @@ public class TestEmergencyOperations {
 
         // Verification: Tombstone Evaluation
         boolean isReleased = tombstoneJson.contains("\"released\":true");
-        String host = ServerLauncher.extractJsonString(tombstoneJson, "host");
+        String host = ClusterUtils.extractJsonString(tombstoneJson, "host");
         if (isReleased && host.isEmpty()) {
             System.out.println("  ✓ VERIFIED: Tombstone logic confirms cluster lock evaluates as FREE.");
         }
 
         // Cleanup probe test files
         System.out.println("\nCleaning up probe cloud artifacts...");
-        ServerLauncher.runCommand(15, rootDir, rclone, "delete", b2Target + "/world", "--include", "/.emergency_test_probe/**", "--retries", "1");
-        ServerLauncher.runCommand(15, rootDir, rclone, "delete", b2Target, "--include", "/.emergency_test_manifest.json", "--retries", "1");
-        ServerLauncher.runCommand(15, rootDir, rclone, "delete", b2Target, "--include", "/.emergency_test_lock.json", "--retries", "1");
+        ProcessRunner.runCommand(15, rootDir, rclone, "delete", b2Target + "/world", "--include", "/.emergency_test_probe/**", "--retries", "1");
+        ProcessRunner.runCommand(15, rootDir, rclone, "delete", b2Target, "--include", "/.emergency_test_manifest.json", "--retries", "1");
+        ProcessRunner.runCommand(15, rootDir, rclone, "delete", b2Target, "--include", "/.emergency_test_lock.json", "--retries", "1");
         if (Files.exists(tmpWorld)) {
             try {
                 Files.walk(tmpWorld)

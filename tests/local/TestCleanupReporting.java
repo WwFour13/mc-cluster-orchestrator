@@ -1,3 +1,7 @@
+import com.cluster.app.CleanupResult;
+import com.cluster.app.ServerKiller;
+import com.cluster.util.RuntimeLogger;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -6,8 +10,8 @@ public class TestCleanupReporting {
     public static void main(String[] args) throws Exception {
         Path tempRoot = Files.createTempDirectory("test-cleanup-reporting");
         try {
-            ServerLauncher.configureRuntimeLogging(tempRoot);
-            ServerLauncher.CleanupResult result = ServerLauncher.cleanup(
+            RuntimeLogger.configureRuntimeLogging(tempRoot);
+            CleanupResult result = ServerKiller.cleanup(
                     tempRoot,
                     tempRoot.resolve(".server_active.lock"),
                     null,
@@ -19,7 +23,7 @@ public class TestCleanupReporting {
                     null,
                     true);
 
-            if (result != ServerLauncher.CleanupResult.LOCAL_ONLY) {
+            if (result != CleanupResult.LOCAL_ONLY) {
                 throw new AssertionError("Expected local-only cleanup result, got " + result);
             }
             String runtimeLog = Files.readString(
@@ -30,7 +34,7 @@ public class TestCleanupReporting {
             }
             System.out.println("[PASS] Local-only shutdown is not reported as cloud-synced.");
         } finally {
-            ServerLauncher.resetCleanupStateForTesting();
+            ServerKiller.resetCleanupStateForTesting();
             try (var paths = Files.walk(tempRoot)) {
                 paths.sorted((left, right) -> right.compareTo(left))
                         .forEach(path -> {

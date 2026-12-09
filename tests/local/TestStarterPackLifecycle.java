@@ -1,3 +1,8 @@
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.StarterPackArchive;
+import com.cluster.server.HostMotd;
+import com.cluster.server.PaperDownloader;
+
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -41,7 +46,7 @@ public class TestStarterPackLifecycle {
                     StandardCharsets.UTF_8);
             byte[] originalServerProperties = Files.readAllBytes(serverProperties);
             try {
-                ServerLauncher.applyHosterMotd(tempSrc, "HostAlpha");
+                HostMotd.applyHosterMotd(tempSrc, "HostAlpha");
                 Properties runtimeProperties = new Properties();
                 try (Reader reader = Files.newBufferedReader(serverProperties, StandardCharsets.UTF_8)) {
                     runtimeProperties.load(reader);
@@ -52,17 +57,17 @@ public class TestStarterPackLifecycle {
 
                 boolean exportBlockedDuringOverride = false;
                 try {
-                    ServerLauncher.exportStarterPack(tempSrc, tempZip, msg -> {});
+                    StarterPackArchive.exportStarterPack(tempSrc, tempZip, msg -> {});
                 } catch (IOException expected) {
                     exportBlockedDuringOverride = expected.getMessage().contains("temporary hoster MOTD");
                 }
                 assertTrue(exportBlockedDuringOverride,
                         "Co-host export must not package server.properties while the temporary hoster MOTD is active");
-                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+                HostMotd.restoreHosterMotdAfterServerReady(tempSrc);
                 assertTrue(Arrays.equals(originalServerProperties, Files.readAllBytes(serverProperties)),
                         "Successful startup must restore the exact original server.properties bytes");
             } finally {
-                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+                HostMotd.restoreHosterMotdAfterServerReady(tempSrc);
             }
 
             Properties staleProperties = new Properties();
@@ -71,7 +76,7 @@ public class TestStarterPackLifecycle {
             staleProperties.store(staleWriter, null);
             Files.writeString(serverProperties, staleWriter.toString(), StandardCharsets.UTF_8);
             try {
-                ServerLauncher.applyHosterMotd(tempSrc, "HostBeta");
+                HostMotd.applyHosterMotd(tempSrc, "HostBeta");
                 Properties recoveredProperties = new Properties();
                 try (Reader reader = Files.newBufferedReader(serverProperties, StandardCharsets.UTF_8)) {
                     recoveredProperties.load(reader);
@@ -80,13 +85,13 @@ public class TestStarterPackLifecycle {
                         "Cluster Test Server\nCurrently hosted by: HostBeta",
                         "A leftover hoster line must be replaced rather than stacked after an interrupted prior run");
             } finally {
-                ServerLauncher.restoreHosterMotdAfterServerReady(tempSrc);
+                HostMotd.restoreHosterMotdAfterServerReady(tempSrc);
             }
 
             Path emptyPropertiesRoot = tempSrc.resolve("without-server-properties");
             Files.createDirectories(emptyPropertiesRoot);
             try {
-                ServerLauncher.applyHosterMotd(emptyPropertiesRoot, "HostGamma");
+                HostMotd.applyHosterMotd(emptyPropertiesRoot, "HostGamma");
                 Path generatedProperties = emptyPropertiesRoot.resolve("server.properties");
                 Properties generated = new Properties();
                 try (Reader reader = Files.newBufferedReader(generatedProperties, StandardCharsets.UTF_8)) {
@@ -95,11 +100,11 @@ public class TestStarterPackLifecycle {
                 assertEquals(generated.getProperty("motd"),
                         "A Minecraft Server\nCurrently hosted by: HostGamma",
                         "Missing server.properties must receive a temporary default MOTD");
-                ServerLauncher.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
+                HostMotd.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
                 assertTrue(!Files.exists(generatedProperties),
                         "Restoring a generated properties file must remove it when none originally existed");
             } finally {
-                ServerLauncher.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
+                HostMotd.restoreHosterMotdAfterServerReady(emptyPropertiesRoot);
             }
 
             Path binDir = tempSrc.resolve("bin");
@@ -156,7 +161,7 @@ public class TestStarterPackLifecycle {
                     StandardCharsets.UTF_8);
 
             // 2. Execute exportStarterPack
-            ServerLauncher.exportStarterPack(tempSrc, tempZip, msg -> {});
+            StarterPackArchive.exportStarterPack(tempSrc, tempZip, msg -> {});
             assertTrue(Files.exists(tempZip), "Exported zip archive must exist");
             assertTrue(Files.size(tempZip) > 0, "Exported zip must not be empty");
 
@@ -211,7 +216,7 @@ public class TestStarterPackLifecycle {
                 Files.createDirectories(customSrc.resolve("bin"));
                 Files.writeString(customSrc.resolve("bin").resolve("core.dat"), "CUSTOM_PURPUR_JAR", StandardCharsets.UTF_8);
                 Files.writeString(customSrc.resolve("bin").resolve("rclone.exe"), "MOCK_RCLONE_EXE", StandardCharsets.UTF_8);
-                ServerLauncher.exportStarterPack(customSrc, customZip, msg -> {});
+                StarterPackArchive.exportStarterPack(customSrc, customZip, msg -> {});
                 Set<String> customEntries = new HashSet<>();
                 try (ZipInputStream czis = new ZipInputStream(Files.newInputStream(customZip))) {
                     ZipEntry ce;
@@ -228,7 +233,7 @@ public class TestStarterPackLifecycle {
             }
 
             // 4. Execute importStarterPack into clean destination (app binaries remain solely in Installed App folder)
-            String clusterId = ServerLauncher.importStarterPack(tempZip, tempDest, null, msg -> {});
+            String clusterId = StarterPackArchive.importStarterPack(tempZip, tempDest, null, msg -> {});
             assertNotNull(clusterId, "Import must return a valid cluster ID");
 
             // Verify unpacked destination files & onboarding readiness (no config.json until co-host enters mc-cluster:// invite key)
@@ -262,7 +267,7 @@ public class TestStarterPackLifecycle {
             assertTrue(Files.readString(importedEula).contains("eula=true"), "eula.txt must be automatically set to true");
 
             // Generation alignment assertion
-            int importedGen = ServerLauncher.readLocalGeneration(tempDest);
+            int importedGen = ClusterManifest.readLocalGeneration(tempDest);
             assertEquals(importedGen, 28, "Imported cluster session must be aligned to Generation #28 from manifest");
 
             // In-place update assertion: running Windows launcher executables must never be overwritten
@@ -287,7 +292,7 @@ public class TestStarterPackLifecycle {
                 zos.closeEntry();
             }
 
-            int updatedGen = ServerLauncher.updateClusterInPlace(updateZip, tempDest, msg -> {});
+            int updatedGen = StarterPackArchive.updateClusterInPlace(updateZip, tempDest, msg -> {});
             assertEquals(updatedGen, 29, "In-place update must apply the sync pack generation");
             assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.exe"), StandardCharsets.UTF_8),
                     "RUNNING_EXE", "Running MinecraftCluster.exe must not be overwritten in-place");
@@ -326,7 +331,7 @@ public class TestStarterPackLifecycle {
 
             Path nestedDest = Files.createTempDirectory("test-starterpack-nested-dest");
             try {
-                ServerLauncher.importStarterPack(nestedZip, nestedDest, null, msg -> {});
+                StarterPackArchive.importStarterPack(nestedZip, nestedDest, null, msg -> {});
                 assertTrue(Files.exists(nestedDest.resolve("world/level.dat")),
                         "Nested package root must flatten world/ to the target root");
                 assertTrue(Files.exists(nestedDest.resolve("plugins/Example.jar")),
@@ -339,7 +344,7 @@ public class TestStarterPackLifecycle {
                         "NESTED_LEVEL_DAT", "Nested world contents must remain intact");
 
                 Files.writeString(nestedDest.resolve("world/level.dat"), "OLD_LEVEL_DAT", StandardCharsets.UTF_8);
-                int nestedUpdateGen = ServerLauncher.updateClusterInPlace(nestedZip, nestedDest, msg -> {});
+                int nestedUpdateGen = StarterPackArchive.updateClusterInPlace(nestedZip, nestedDest, msg -> {});
                 assertEquals(nestedUpdateGen, 30, "In-place nested update must read the nested manifest generation");
                 assertEquals(Files.readString(nestedDest.resolve("world/level.dat"), StandardCharsets.UTF_8),
                         "NESTED_LEVEL_DAT", "In-place nested update must flatten and overwrite world data");
@@ -356,7 +361,7 @@ public class TestStarterPackLifecycle {
             }
             boolean emptyRejected = false;
             try {
-                ServerLauncher.importStarterPack(emptyZip,
+                StarterPackArchive.importStarterPack(emptyZip,
                         Files.createTempDirectory("test-starterpack-empty-dest"), null, msg -> {});
             } catch (IOException ex) {
                 emptyRejected = ex.getMessage() != null && ex.getMessage().contains("contains no files");

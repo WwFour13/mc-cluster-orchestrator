@@ -1,3 +1,6 @@
+import com.cluster.cloud.lock.EmergencyHosting;
+import com.cluster.cloud.lock.RemoteStopService;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.*;
@@ -8,7 +11,7 @@ public class TestDirectQuotaProtection {
 
     public static void main(String[] args) throws IOException {
         System.out.println("================================================================================");
-        System.out.println("  [DIRECT TEST 2/5] ServerLauncher Stop-Signal & Emergency Quota Protection     ");
+        System.out.println("  [DIRECT TEST 2/5] RemoteStopService Stop-Signal & Emergency Quota Protection  ");
         System.out.println("================================================================================");
 
         int failures = 0;
@@ -22,16 +25,16 @@ public class TestDirectQuotaProtection {
         try {
             // Assertion 1: Rapid checkRemoteStopSignal() rate-limiting
             MockRcloneHarness.reset();
-            ServerLauncher.lastStopSignalCheckMs.set(0L); // Reset atomic clock
-            ServerLauncher.remoteStopTriggered.set(false);
-            ServerLauncher.clearEmergencyMode(tempDir);
+            RemoteStopService.lastStopSignalCheckMs.set(0L); // Reset atomic clock
+            RemoteStopService.remoteStopTriggered.set(false);
+            EmergencyHosting.clearEmergencyMode(tempDir);
 
             // Call 1
-            ServerLauncher.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
+            RemoteStopService.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
             // Call 2 immediately (0ms elapsed)
-            ServerLauncher.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
+            RemoteStopService.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
             // Call 3 immediately
-            ServerLauncher.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
+            RemoteStopService.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
 
             List<String> calls = MockRcloneHarness.getRecordedInvocations();
             if (calls.size() == 1) {
@@ -43,11 +46,11 @@ public class TestDirectQuotaProtection {
 
             // Assertion 2: Emergency Mode Zero-Quota Bypass
             MockRcloneHarness.reset();
-            ServerLauncher.lastStopSignalCheckMs.set(0L); // Reset timer
-            ServerLauncher.activateEmergencyMode(tempDir, "TestHost", 26, "QUOTA_EXCEEDED", "emergency-lock-id");
+            RemoteStopService.lastStopSignalCheckMs.set(0L); // Reset timer
+            EmergencyHosting.activateEmergencyMode(tempDir, "TestHost", 26, "QUOTA_EXCEEDED", "emergency-lock-id");
 
             // Execute check under active Emergency Mode
-            ServerLauncher.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
+            RemoteStopService.checkRemoteStopSignal(tempDir, mockRclone, b2Target, null);
             List<String> emergencyCalls = MockRcloneHarness.getRecordedInvocations();
 
             if (emergencyCalls.isEmpty()) {
@@ -58,9 +61,9 @@ public class TestDirectQuotaProtection {
             }
 
             // Assertion 3: Stop Signal Cancellation Command
-            ServerLauncher.clearEmergencyMode(tempDir);
+            EmergencyHosting.clearEmergencyMode(tempDir);
             MockRcloneHarness.reset();
-            ServerLauncher.cancelRemoteStop(tempDir, mockRclone, b2Target);
+            RemoteStopService.cancelRemoteStop(tempDir, mockRclone, b2Target);
 
             List<String> cancelCalls = MockRcloneHarness.getRecordedInvocations();
             String cancelCall = cancelCalls.isEmpty() ? "" : cancelCalls.get(0);
@@ -74,7 +77,7 @@ public class TestDirectQuotaProtection {
 
         } finally {
             MockRcloneHarness.teardown();
-            ServerLauncher.clearEmergencyMode(tempDir);
+            EmergencyHosting.clearEmergencyMode(tempDir);
             if (Files.exists(tempDir)) {
                 Files.walk(tempDir)
                         .sorted(Comparator.reverseOrder())

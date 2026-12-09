@@ -1,3 +1,8 @@
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.ClusterToken;
+import com.cluster.server.PaperDownloader;
+import com.cluster.util.ClusterUtils;
+
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -75,9 +80,9 @@ public class TestAdminOnboarding {
             Files.writeString(cfgPath, cfgJson, StandardCharsets.UTF_8);
 
             assertTrue(Files.exists(cfgPath), "config.json must be written");
-            assertEquals(ServerLauncher.extractJsonString(cfgJson, "b2_bucket"), bucket, "b2_bucket must match");
-            assertEquals(ServerLauncher.extractJsonString(cfgJson, "b2_key_id"), keyId, "b2_key_id must match");
-            assertEquals(ServerLauncher.extractJsonString(cfgJson, "b2_application_key"), appKey, "b2_application_key must match");
+            assertEquals(ClusterUtils.extractJsonString(cfgJson, "b2_bucket"), bucket, "b2_bucket must match");
+            assertEquals(ClusterUtils.extractJsonString(cfgJson, "b2_key_id"), keyId, "b2_key_id must match");
+            assertEquals(ClusterUtils.extractJsonString(cfgJson, "b2_application_key"), appKey, "b2_application_key must match");
 
             // Verify Universal Invite Token Encoding & Decoding
             ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(
@@ -95,9 +100,9 @@ public class TestAdminOnboarding {
             assertEquals(decodedCfg.domain(), "example-cluster.gl.joinmc.link", "Decoded domain must match original");
 
             // --- PHASE 3: Initial Generation Stamping (Dual Persistence) ---
-            ServerLauncher.writeLocalGeneration(tempRoot, 1);
+            ClusterManifest.writeLocalGeneration(tempRoot, 1);
 
-            int readGen = ServerLauncher.readLocalGeneration(tempRoot);
+            int readGen = ClusterManifest.readLocalGeneration(tempRoot);
             assertEquals(readGen, 1, "Initial local generation must read 1");
 
             Path sessionFile = tempRoot.resolve(".cluster_session");

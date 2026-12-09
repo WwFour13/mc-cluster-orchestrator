@@ -1,3 +1,6 @@
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.MiniJson;
+
 public class TestJsonParsing {
 
     public static void main(String[] args) {
@@ -15,44 +18,44 @@ public class TestJsonParsing {
         String json5 = "{\"host\":\"ClusterNode-Alpha\",\"generation\":26}"; // missing key
         String jsonMalformed = "{malformed-json-content}";
 
-        if (ServerLauncher.extractJsonBoolean(json1, "released", false) == true) {
+        if (ClusterUtils.extractJsonBoolean(json1, "released", false) == true) {
             System.out.println("  ✓ PASS: extractJsonBoolean parses standard lowercase 'true'");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean failed on standard lowercase 'true'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonBoolean(json2, "released", true) == false) {
+        if (ClusterUtils.extractJsonBoolean(json2, "released", true) == false) {
             System.out.println("  ✓ PASS: extractJsonBoolean parses standard lowercase 'false'");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean failed on standard lowercase 'false'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonBoolean(json3, "released", false) == true) {
+        if (ClusterUtils.extractJsonBoolean(json3, "released", false) == true) {
             System.out.println("  ✓ PASS: extractJsonBoolean handles uppercase 'TRUE' with whitespace");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean failed on uppercase 'TRUE'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonBoolean(json4, "released", true) == false) {
+        if (ClusterUtils.extractJsonBoolean(json4, "released", true) == false) {
             System.out.println("  ✓ PASS: extractJsonBoolean handles uppercase 'FALSE' with whitespace");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean failed on uppercase 'FALSE'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonBoolean(json5, "released", true) == true
-                && ServerLauncher.extractJsonBoolean(json5, "released", false) == false) {
+        if (ClusterUtils.extractJsonBoolean(json5, "released", true) == true
+                && ClusterUtils.extractJsonBoolean(json5, "released", false) == false) {
             System.out.println("  ✓ PASS: extractJsonBoolean falls back to provided default on missing key");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean did not honor fallback defaults");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonBoolean(jsonMalformed, "released", true) == true
-                && ServerLauncher.extractJsonBoolean(null, "released", false) == false) {
+        if (ClusterUtils.extractJsonBoolean(jsonMalformed, "released", true) == true
+                && ClusterUtils.extractJsonBoolean(null, "released", false) == false) {
             System.out.println("  ✓ PASS: extractJsonBoolean handles null and malformed payloads safely");
         } else {
             System.err.println("  ✗ FAIL: extractJsonBoolean failed on null or malformed payload");
@@ -61,21 +64,21 @@ public class TestJsonParsing {
 
         // 2. String, Int, and Long Extraction Tests
         String payload = "{\"host\": \"Node-Alpha\", \"timeout\": 12, \"bytes\": 10737418240}";
-        if ("Node-Alpha".equals(ServerLauncher.extractJsonString(payload, "host"))) {
+        if ("Node-Alpha".equals(ClusterUtils.extractJsonString(payload, "host"))) {
             System.out.println("  ✓ PASS: extractJsonString correctly parses string with whitespace");
         } else {
             System.err.println("  ✗ FAIL: extractJsonString failed on 'host'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonInt(payload, "timeout", 0) == 12) {
+        if (ClusterUtils.extractJsonInt(payload, "timeout", 0) == 12) {
             System.out.println("  ✓ PASS: extractJsonInt correctly extracts integer value (12)");
         } else {
             System.err.println("  ✗ FAIL: extractJsonInt failed on 'timeout'");
             failures++;
         }
 
-        if (ServerLauncher.extractJsonLong(payload, "bytes", 0L) == 10737418240L) {
+        if (ClusterUtils.extractJsonLong(payload, "bytes", 0L) == 10737418240L) {
             System.out.println("  ✓ PASS: extractJsonLong correctly extracts 64-bit long integer (10 GB)");
         } else {
             System.err.println("  ✗ FAIL: extractJsonLong failed on 'bytes'");

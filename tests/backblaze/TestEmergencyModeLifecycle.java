@@ -1,3 +1,10 @@
+import com.cluster.cloud.lock.CloudLockManager;
+import com.cluster.cloud.lock.EmergencyHosting;
+import com.cluster.cloud.lock.EmergencyModeFileState;
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.CommandResult;
+import com.cluster.util.MiniJson;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -18,8 +25,8 @@ public class TestEmergencyModeLifecycle {
 
         try {
             // Assertion 1: Fresh directory starts inactive
-            ServerLauncher.clearEmergencyMode(tempDir);
-            if (!ServerLauncher.isEmergencyModeActive(tempDir)) {
+            EmergencyHosting.clearEmergencyMode(tempDir);
+            if (!EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: Fresh workspace initial state is NOT in Emergency Mode");
             } else {
                 System.err.println("  ✗ FAIL: Fresh workspace falsely reported Emergency Mode as active");
@@ -27,7 +34,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 2: Activate Emergency Mode and verify disk state
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-1");
+            EmergencyHosting.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-1");
             Path flagFile = tempDir.resolve(".emergency_host.json");
 
             if (Files.exists(flagFile)) {
@@ -38,9 +45,9 @@ public class TestEmergencyModeLifecycle {
             }
 
             String content = Files.readString(flagFile);
-            String host = ServerLauncher.extractJsonString(content, "host");
-            int gen = ServerLauncher.extractJsonInt(content, "local_generation", -1);
-            String lockId = ServerLauncher.extractJsonString(content, "lock_id");
+            String host = ClusterUtils.extractJsonString(content, "host");
+            int gen = ClusterUtils.extractJsonInt(content, "local_generation", -1);
+            String lockId = ClusterUtils.extractJsonString(content, "lock_id");
 
             if ("TesterHost".equals(host) && gen == 26 && "emergency-lock-1".equals(lockId)) {
                 System.out.println("  ✓ PASS: Flag payload records host, generation, and persistent cloud lock ID");
@@ -49,13 +56,13 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            if (!ServerLauncher.extractJsonString(content, "expires_at").isEmpty()) {
+            if (!ClusterUtils.extractJsonString(content, "expires_at").isEmpty()) {
                 System.err.println("  ✗ FAIL: Persistent emergency marker must not expire automatically");
                 failures++;
             } else {
                 System.out.println("  ✓ PASS: Emergency marker has no automatic expiry");
             }
-            String resetInstructions = ServerLauncher.getEmergencyQuotaResetInstructions(tempDir);
+            String resetInstructions = EmergencyHosting.getEmergencyQuotaResetInstructions(tempDir);
             if (resetInstructions.contains("00:00 GMT") && resetInstructions.contains("your local time:")) {
                 System.out.println("  ✓ PASS: Emergency instructions show GMT quota reset and its local-time conversion");
             } else {
@@ -64,7 +71,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 3: Active state verified via isEmergencyModeActive()
-            if (ServerLauncher.isEmergencyModeActive(tempDir)) {
+            if (EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: isEmergencyModeActive() evaluates to TRUE when valid flag is present");
             } else {
                 System.err.println("  ✗ FAIL: isEmergencyModeActive() returned false with valid flag");
@@ -72,11 +79,11 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 4: Legacy expiry metadata must not release a persistent reservation
-            ServerLauncher.clearEmergencyMode(tempDir);
+            EmergencyHosting.clearEmergencyMode(tempDir);
             String expiredJson = "{\"host\":\"OldHost\",\"local_generation\":25,\"lock_id\":\"old-lock\",\"expires_at\":\"2020-01-01T00:00:00Z\"}";
             Files.writeString(flagFile, expiredJson);
 
-            boolean expiredActive = ServerLauncher.isEmergencyModeActive(tempDir);
+            boolean expiredActive = EmergencyModeFileState.isMarkerActive(tempDir);
             if (expiredActive) {
                 System.out.println("  ✓ PASS: Expired legacy marker remains active until explicitly released");
             } else {
@@ -85,7 +92,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             Files.writeString(flagFile, "{\"host\":\"OldHost\",\"local_generation\":25}");
-            if (ServerLauncher.isEmergencyModeActive(tempDir)) {
+            if (EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: Legacy marker remains fail-closed pending reservation verification");
             } else {
                 System.err.println("  ✗ FAIL: Legacy emergency marker was silently discarded");
@@ -93,9 +100,9 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 5: Manual clearing
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-2");
-            ServerLauncher.clearEmergencyMode(tempDir);
-            if (!Files.exists(flagFile) && !ServerLauncher.isEmergencyModeActive(tempDir)) {
+            EmergencyHosting.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-2");
+            EmergencyHosting.clearEmergencyMode(tempDir);
+            if (!Files.exists(flagFile) && !EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: clearEmergencyMode() cleanly deletes the workspace marker");
             } else {
                 System.err.println("  ✗ FAIL: clearEmergencyMode() did not clean up properly");
@@ -103,7 +110,7 @@ public class TestEmergencyModeLifecycle {
             }
 
             // String fields containing quotes, slashes, and control characters must remain valid JSON.
-            ServerLauncher.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"", "emergency-lock-3");
+            EmergencyHosting.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"", "emergency-lock-3");
             MiniJson.JsonObject escapedFlag = MiniJson.parseObjectStrict(Files.readString(flagFile));
             if ("Tester\"Host".equals(escapedFlag.getString("host"))
                     && "quota\\limit\n\"reason\"".equals(escapedFlag.getString("reason"))) {
@@ -113,12 +120,12 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            ServerLauncher.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED", "emergency-lock-4");
+            EmergencyHosting.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED", "emergency-lock-4");
             MiniJson.JsonObject fallbackHostMarker = MiniJson.parseObjectStrict(Files.readString(flagFile));
-            String expectedHost = ServerLauncher.getHostName();
+            String expectedHost = ClusterUtils.getHostName();
             if (expectedHost == null || expectedHost.trim().isEmpty()) expectedHost = "UnknownHost";
             if (expectedHost.equals(fallbackHostMarker.getString("host"))
-                    && ServerLauncher.isEmergencyModeActive(tempDir)) {
+                    && EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: Empty host uses a valid local-host fallback");
             } else {
                 System.err.println("  ✗ FAIL: Empty host produced an invalid emergency marker");
@@ -126,8 +133,8 @@ public class TestEmergencyModeLifecycle {
             }
 
             // Assertion 6: Emergency mode refuses normal cluster lock heartbeats
-            ServerLauncher.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-5");
-            ServerLauncher.CommandResult heartbeat = ServerLauncher.writeCloudHeartbeat(
+            EmergencyHosting.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-5");
+            CommandResult heartbeat = CloudLockManager.writeCloudHeartbeat(
                     tempDir, "unused-rclone", "unused:bucket/server", "TesterHost");
             if (heartbeat != null && heartbeat.toString().contains("Emergency mode heartbeat write rejected")) {
                 System.out.println("  ✓ PASS: Emergency mode refuses normal cluster lock heartbeat writes");

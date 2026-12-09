@@ -1,3 +1,7 @@
+import com.cluster.cloud.lock.CloudLockManager;
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.cloud.sync.ClusterManifest;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -9,7 +13,7 @@ public class TestDirectWorldSafety {
 
     public static void main(String[] args) throws IOException {
         System.out.println("================================================================================");
-        System.out.println("  [DIRECT TEST 1/5] ServerLauncher.pushToB2 Direct Execution & World Safety      ");
+        System.out.println("  [DIRECT TEST 1/5] CloudSyncService.pushToB2 Direct Execution & World Safety      ");
         System.out.println("================================================================================");
 
         int failures = 0;
@@ -27,7 +31,7 @@ public class TestDirectWorldSafety {
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"PeerNode\",\"min_orchestrator_version\":\"2.1.10\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":25}", StandardCharsets.UTF_8);
 
-            boolean pushResult1 = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
+            boolean pushResult1 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
             if (!pushResult1) {
                 System.out.println("  ✓ PASS: pushToB2() DIRECTLY aborted push when local (#25) is behind cloud (#26)");
             } else {
@@ -51,7 +55,7 @@ public class TestDirectWorldSafety {
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"OtherNode\",\"min_orchestrator_version\":\"2.1.10\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
-            boolean pushResult2 = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
+            boolean pushResult2 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
             if (pushResult2) {
                 System.out.println("  ✓ PASS: pushToB2() DIRECTLY succeeded for aligned generation");
             } else {
@@ -76,7 +80,7 @@ public class TestDirectWorldSafety {
             MockRcloneHarness.setRule("exitCode", "1"); // Force copy to fail
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
-            boolean pushResult3 = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
+            boolean pushResult3 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
             if (!pushResult3) {
                 System.out.println("  ✓ PASS: pushToB2() cleanly returned false upon transfer failure");
             } else {
@@ -87,7 +91,7 @@ public class TestDirectWorldSafety {
             // Simulate teardown contract
             boolean lockReleased = false;
             if (pushResult3) {
-                ServerLauncher.releaseCloudLock(tempServerDir, mockRclone, b2Target);
+                CloudLockManager.releaseCloudLock(tempServerDir, mockRclone, b2Target);
                 lockReleased = true;
             }
 
@@ -104,7 +108,7 @@ public class TestDirectWorldSafety {
             MockRcloneHarness.setRule("manifestWriteExitCode", "1"); // Force manifest write to fail
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
-            boolean pushResult4 = ServerLauncher.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
+            boolean pushResult4 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
             if (!pushResult4) {
                 System.out.println("  ✓ PASS: pushToB2() DIRECTLY returned false when manifest.json write failed");
             } else {
@@ -112,7 +116,7 @@ public class TestDirectWorldSafety {
                 failures++;
             }
 
-            int localGenAfterFail = ServerLauncher.readLocalGeneration(tempServerDir);
+            int localGenAfterFail = ClusterManifest.readLocalGeneration(tempServerDir);
             if (localGenAfterFail == 26) {
                 System.out.println("  ✓ PASS: Local generation remained at #26 (unbumped) following manifest failure");
             } else {

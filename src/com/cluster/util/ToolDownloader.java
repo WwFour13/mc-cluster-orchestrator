@@ -1,3 +1,5 @@
+package com.cluster.util;
+
 import java.io.*;
 import java.net.URI;
 import java.net.http.*;
@@ -27,7 +29,7 @@ public class ToolDownloader {
     private static final String RCLONE_MIRROR_BASE = "https://downloads.rclone.org/" + RCLONE_VERSION;
     private static final String PLAYIT_GITHUB_BASE = "https://github.com/playit-cloud/playit-agent/releases/download/" + PLAYIT_VERSION;
     private static final String USER_AGENT =
-            "mc-cluster-orchestrator/" + ServerLauncher.APP_VERSION + " (https://github.com/WwFour13/mc-cluster-orchestrator)";
+            "mc-cluster-orchestrator/" + ClusterUtils.APP_VERSION + " (https://github.com/WwFour13/mc-cluster-orchestrator)";
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(20))
@@ -89,7 +91,7 @@ public class ToolDownloader {
      */
     public static Path resolveInstallBinDir(Path workspaceRoot) {
         try {
-            Path jarPath = ServerLauncher.getRunningJarPath();
+            Path jarPath = ClusterUtils.getRunningJarPath();
             if (jarPath != null && Files.isRegularFile(jarPath) && jarPath.getParent() != null) {
                 return jarPath.getParent().resolve("bin");
             }
@@ -450,9 +452,15 @@ public class ToolDownloader {
                 .build();
         HttpResponse<InputStream> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofInputStream());
         if (resp.statusCode() != 200) {
-            try (InputStream ignored = resp.body()) {
-                throw new IOException("HTTP " + resp.statusCode() + " from " + url);
+            InputStream errorBody = resp.body();
+            if (errorBody != null) {
+                try {
+                    errorBody.close();
+                } catch (IOException closeErr) {
+                    // Best-effort cleanup before throwing HTTP status error.
+                }
             }
+            throw new IOException("HTTP " + resp.statusCode() + " from " + url);
         }
 
         MessageDigest md = MessageDigest.getInstance("SHA-256");

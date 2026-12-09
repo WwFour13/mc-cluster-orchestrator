@@ -1,6 +1,11 @@
+import com.cluster.cloud.sync.CloudGenerationResult;
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.ClusterToken;
+import com.cluster.server.PaperDownloader;
+
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -149,16 +154,16 @@ public class TestPaperCoreLifecycle {
             assertTrue(Arrays.equals(Files.readAllBytes(adminCore), servePaper270Bytes),
                     "Admin setupFreshServer must pick highest STABLE build #270 over ALPHA #271");
 
-            assertTrue(ServerLauncher.publishInitialManifestIfFresh(adminRoot, mockRclone, b2Target, "AdminNode"),
+            assertTrue(ClusterManifest.publishInitialManifestIfFresh(adminRoot, mockRclone, b2Target, "AdminNode"),
                     "Admin onboarding must automatically publish Gen #1 manifest with pinned Paper 26.3 #270 on a fresh bucket");
             MockRcloneHarness.setRule("manifestMissing", "false");
-            assertEquals(1, ServerLauncher.readLocalGeneration(adminRoot),
+            assertEquals(1, ClusterManifest.readLocalGeneration(adminRoot),
                     "Admin local generation must be initialized to #1");
 
             assertTrue(!Files.exists(MockRcloneHarness.DIST_CORE_FILE),
                     "Official Paper builds must NOT upload 50MB+ JAR to B2 /dist channel (uses Fill v3)");
 
-            ServerLauncher.CloudGenerationResult cloudState1 = ServerLauncher.checkCloudGeneration(adminRoot, mockRclone, b2Target);
+            CloudGenerationResult cloudState1 = ClusterManifest.checkCloudGeneration(adminRoot, mockRclone, b2Target);
             assertEquals(1, cloudState1.generation(), "Cloud manifest generation must be #1");
             assertEquals("paper", cloudState1.coreSource(), "Cloud manifest core_source must be 'paper'");
             assertEquals("26.3", cloudState1.mcVersion(), "Cloud manifest mc_version must be '26.3'");
@@ -172,7 +177,7 @@ public class TestPaperCoreLifecycle {
                     "Precondition: brand-new cohost starts without bin/core.dat");
 
             downloadRequestCount.set(0);
-            boolean newCohostSynced = ServerLauncher.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState1, msg -> {});
+            boolean newCohostSynced = CloudSyncService.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState1, msg -> {});
             assertTrue(newCohostSynced, "New co-host must provision missing bin/core.dat from Fill v3 matching manifest pin");
             assertTrue(Arrays.equals(Files.readAllBytes(cohostRoot.resolve("bin").resolve("core.dat")), servePaper270Bytes),
                     "Co-host bin/core.dat bytes must match Admin's #270 JAR");
@@ -182,7 +187,7 @@ public class TestPaperCoreLifecycle {
             // Fail-closed test on tampered PaperMC download
             Path corruptTestRoot = Files.createDirectories(tempRoot.resolve("corrupt-cohost"));
             serveCorruptDownloadFor270 = true;
-            boolean blockedCorrupt = !ServerLauncher.ensureCoreBinarySynchronized(corruptTestRoot, mockRclone, b2Target, cloudState1, msg -> {});
+            boolean blockedCorrupt = !CloudSyncService.ensureCoreBinarySynchronized(corruptTestRoot, mockRclone, b2Target, cloudState1, msg -> {});
             serveCorruptDownloadFor270 = false;
             assertTrue(blockedCorrupt, "SHA-256 mismatch on downloaded JAR must fail closed");
             assertTrue(!Files.exists(corruptTestRoot.resolve("bin").resolve("core.dat")),
@@ -208,7 +213,7 @@ public class TestPaperCoreLifecycle {
             omitChecksumsFor270 = true;
             boolean pinnedChecksumlessAccepted;
             try {
-                pinnedChecksumlessAccepted = ServerLauncher.ensureCoreBinarySynchronized(
+                pinnedChecksumlessAccepted = CloudSyncService.ensureCoreBinarySynchronized(
                         manifestPinnedChecksumlessRoot, mockRclone, b2Target, cloudState1, msg -> {});
             } finally {
                 omitChecksumsFor270 = false;
@@ -219,7 +224,7 @@ public class TestPaperCoreLifecycle {
 
             // Repeat sync on healthy co-host -> 0 downloads
             downloadRequestCount.set(0);
-            assertTrue(ServerLauncher.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState1, msg -> {}),
+            assertTrue(CloudSyncService.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState1, msg -> {}),
                     "Healthy SHA-matched co-host must pass immediately");
             assertEquals(0, downloadRequestCount.get(), "Matching local SHA-256 must trigger ZERO network downloads");
             System.out.println("  ✓ PASS: Verified matching co-host core executes 0 redundant downloads");
@@ -228,9 +233,9 @@ public class TestPaperCoreLifecycle {
             includeBuild285InApi = true;
             PaperDownloader.CoreMetadata upgradedMeta = PaperDownloader.downloadPaperBuild(adminRoot, "26.3", -1, null, msg -> {});
             assertEquals(285, upgradedMeta.paperBuild(), "Admin upgrade must fetch newest stable build #285");
-            assertTrue(ServerLauncher.publishAdminUpdate(adminRoot, mockRclone, b2Target),
+            assertTrue(CloudSyncService.publishAdminUpdate(adminRoot, mockRclone, b2Target),
                     "Admin core update publish must succeed");
-            ServerLauncher.CloudGenerationResult cloudState2 = ServerLauncher.checkCloudGeneration(adminRoot, mockRclone, b2Target);
+            CloudGenerationResult cloudState2 = ClusterManifest.checkCloudGeneration(adminRoot, mockRclone, b2Target);
             assertEquals(285, cloudState2.paperBuild(), "Cloud manifest must advance to #285");
             assertEquals(servePaper285Sha, cloudState2.coreSha256(), "Cloud manifest SHA-256 must update to #285");
             System.out.println("  ✓ PASS: Current Admin updated cluster core from #270 -> #285 in manifest.json");
@@ -238,7 +243,7 @@ public class TestPaperCoreLifecycle {
             // 5. Flow 4: Current Co-Host with outdated #270 JAR (and artificially FUTURE file mtime) is FORCIBLY updated
             Path cohostCore = cohostRoot.resolve("bin").resolve("core.dat");
             Files.setLastModifiedTime(cohostCore, FileTime.from(Instant.now().plusSeconds(86400L * 365)));
-            boolean forcedOk = ServerLauncher.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState2, msg -> {});
+            boolean forcedOk = CloudSyncService.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudState2, msg -> {});
             assertTrue(forcedOk, "Current co-host must be forcibly updated to #285");
             assertTrue(Arrays.equals(Files.readAllBytes(cohostCore), servePaper285Bytes),
                     "Co-host bin/core.dat must contain upgraded #285 payload despite future file modtime");
@@ -251,15 +256,15 @@ public class TestPaperCoreLifecycle {
             Files.write(customJarSrc, customJarBytes);
 
             PaperDownloader.installCustomCoreJar(adminRoot, customJarSrc, "26.3", msg -> {});
-            assertTrue(ServerLauncher.publishAdminUpdate(adminRoot, mockRclone, b2Target),
+            assertTrue(CloudSyncService.publishAdminUpdate(adminRoot, mockRclone, b2Target),
                     "Admin custom JAR publish must succeed");
             assertTrue(Files.exists(MockRcloneHarness.DIST_CORE_FILE),
                     "Custom server JAR must be uploaded to /dist/bin/core.dat");
-            ServerLauncher.CloudGenerationResult cloudStateCustom = ServerLauncher.checkCloudGeneration(adminRoot, mockRclone, b2Target);
+            CloudGenerationResult cloudStateCustom = ClusterManifest.checkCloudGeneration(adminRoot, mockRclone, b2Target);
             assertEquals("custom", cloudStateCustom.coreSource(), "Custom JAR manifest must record core_source='custom'");
             assertEquals(customSha, cloudStateCustom.coreSha256(), "Custom JAR manifest must record custom SHA-256");
 
-            assertTrue(ServerLauncher.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudStateCustom, msg -> {}),
+            assertTrue(CloudSyncService.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudStateCustom, msg -> {}),
                     "Co-host must pull custom server JAR from /dist/bin/core.dat");
             assertTrue(Arrays.equals(Files.readAllBytes(cohostCore), customJarBytes),
                     "Co-host bin/core.dat must match Admin's custom JAR byte-for-byte");
@@ -267,7 +272,7 @@ public class TestPaperCoreLifecycle {
             // Fail-closed if /dist/bin/core.dat is tampered relative to manifest pin
             Files.writeString(MockRcloneHarness.DIST_CORE_FILE, "WRONG_CORE_PAYLOAD", StandardCharsets.UTF_8);
             Files.deleteIfExists(cohostCore);
-            assertTrue(!ServerLauncher.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudStateCustom, msg -> {}),
+            assertTrue(!CloudSyncService.ensureCoreBinarySynchronized(cohostRoot, mockRclone, b2Target, cloudStateCustom, msg -> {}),
                     "Tampered /dist/bin/core.dat must fail closed on SHA-256 mismatch");
             System.out.println("  ✓ PASS: Custom server JAR synced via /dist/bin/core.dat & rejected tampered SHA-256");
 
@@ -332,7 +337,7 @@ public class TestPaperCoreLifecycle {
                     "installCustomCoreJar failure must roll back custom bin/core.dat");
 
             List<String> syncFailureLogs = new ArrayList<>();
-            boolean syncFailClosed = !ServerLauncher.ensureCoreBinarySynchronized(
+            boolean syncFailClosed = !CloudSyncService.ensureCoreBinarySynchronized(
                     blockedFreshRoot, mockRclone, b2Target, cloudState1, syncFailureLogs::add);
             assertTrue(syncFailClosed, "ensureCoreBinarySynchronized must fail closed when .core_state.json cannot be persisted");
             assertTrue(!Files.exists(blockedFreshRoot.resolve("bin").resolve("core.dat")),

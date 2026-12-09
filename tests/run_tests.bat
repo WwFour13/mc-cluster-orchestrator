@@ -14,17 +14,19 @@ echo.
 if not exist "tests\bin" mkdir "tests\bin"
 
 echo [Compiling Test Harnesses] Compiling domain-separated test classes...
-javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;tests\common;tests\local;tests\backblaze;tests\playit;src" -d "tests\bin" ^
-  src\*.java ^
+dir /b /s "src\*.java" > "tests\bin\sources.txt"
+javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;tests\common;tests\local;tests\backblaze;tests\playit;src" -d "tests\bin" @"tests\bin\sources.txt" ^
   tests\common\*.java ^
   tests\local\*.java ^
   tests\backblaze\*.java ^
   tests\playit\*.java
+set "COMPILE_ERR=%ERRORLEVEL%"
+if exist "tests\bin\sources.txt" del "tests\bin\sources.txt"
 
-if %ERRORLEVEL% neq 0 (
+if %COMPILE_ERR% neq 0 (
     echo [ERROR] Compilation failed.
     if "%DO_PAUSE%"=="1" pause
-    exit /b %ERRORLEVEL%
+    exit /b %COMPILE_ERR%
 )
 echo [OK] All domain test suites compiled cleanly.
 echo.

@@ -8,11 +8,14 @@ echo ========================================================
 
 if not exist "tests\bin" mkdir "tests\bin"
 
-javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;src" -d "tests\bin" src\*.java tests\backblaze\TestEmergencyOperations.java
-if %ERRORLEVEL% neq 0 (
+dir /b /s "src\*.java" > "tests\bin\sources.txt"
+javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;src" -d "tests\bin" @"tests\bin\sources.txt" tests\backblaze\TestEmergencyOperations.java
+set "COMPILE_ERR=%ERRORLEVEL%"
+if exist "tests\bin\sources.txt" del "tests\bin\sources.txt"
+if %COMPILE_ERR% neq 0 (
     echo [ERROR] Compilation failed.
     if /i not "%~1"=="--no-pause" if /i not "%~2"=="--no-pause" pause
-    exit /b %ERRORLEVEL%
+    exit /b %COMPILE_ERR%
 )
 
 echo [OK] Compiled successfully. Executing Cloud Probe...

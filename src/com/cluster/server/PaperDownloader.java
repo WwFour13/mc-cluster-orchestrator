@@ -1,3 +1,8 @@
+package com.cluster.server;
+
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.MiniJson;
+
 import java.io.*;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -21,7 +26,7 @@ public class PaperDownloader {
 
     public static final String DEFAULT_API_BASE_URL = "https://fill.papermc.io/v3";
     private static final String USER_AGENT =
-            "mc-cluster-orchestrator/" + ServerLauncher.APP_VERSION + " (https://github.com/WwFour13/mc-cluster-orchestrator)";
+            "mc-cluster-orchestrator/" + ClusterUtils.APP_VERSION + " (https://github.com/WwFour13/mc-cluster-orchestrator)";
     public static final String CORE_STATE_RELATIVE_PATH = "bin/.core_state.json";
 
     private static volatile String apiBaseUrlOverride = null;
@@ -260,9 +265,15 @@ public class PaperDownloader {
                 .build();
         HttpResponse<InputStream> dlResp = HTTP_CLIENT.send(dlReq, HttpResponse.BodyHandlers.ofInputStream());
         if (dlResp.statusCode() != 200) {
-            try (InputStream errorBody = dlResp.body()) {
-                throw new IOException("Failed to download Paper binary (HTTP " + dlResp.statusCode() + ")");
+            InputStream errorBody = dlResp.body();
+            if (errorBody != null) {
+                try {
+                    errorBody.close();
+                } catch (IOException closeErr) {
+                    // Best-effort cleanup before throwing HTTP status error.
+                }
             }
+            throw new IOException("Failed to download Paper binary (HTTP " + dlResp.statusCode() + ")");
         }
 
         Path tempDownload = binDir.resolve("core.dat.download." + UUID.randomUUID().toString().substring(0, 8) + ".tmp");

@@ -1,3 +1,10 @@
+import com.cluster.cloud.lock.CloudLockManager;
+import com.cluster.cloud.lock.EmergencyHosting;
+import com.cluster.cloud.lock.EmergencyModeFileState;
+import com.cluster.cloud.sync.CloudGenerationResult;
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.util.ClusterUtils;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -9,7 +16,7 @@ public class TestDirectLockProtocol {
 
     public static void main(String[] args) throws IOException {
         System.out.println("================================================================================");
-        System.out.println("  [DIRECT TEST 3/5] ServerLauncher Lock Acquisition & Tombstone Protocol        ");
+        System.out.println("  [DIRECT TEST 3/5] CloudLockManager Lock Acquisition & Tombstone Protocol      ");
         System.out.println("================================================================================");
 
         int failures = 0;
@@ -20,7 +27,7 @@ public class TestDirectLockProtocol {
         try {
             // Case 1: Direct acquireCloudLock() Execution
             MockRcloneHarness.reset();
-            boolean acquired = ServerLauncher.acquireCloudLock(null, mockRclone, b2Target, "TestHost", 12);
+            boolean acquired = CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "TestHost", 12);
             List<String> acquireInvocations = MockRcloneHarness.getRecordedInvocations();
             // System.out.println("DEBUG acquire: acquired=" + acquired + " count=" + acquireInvocations.size() + " inv=" + acquireInvocations);
 
@@ -41,7 +48,7 @@ public class TestDirectLockProtocol {
 
             // Case 2: Direct releaseCloudLock() Execution via Class A Tombstone
             MockRcloneHarness.reset();
-            ServerLauncher.releaseCloudLock(null, mockRclone, b2Target);
+            CloudLockManager.releaseCloudLock(null, mockRclone, b2Target);
 
             List<String> releaseInvocations = MockRcloneHarness.getRecordedInvocations();
             boolean hasReleaseRcat = false;
@@ -75,7 +82,7 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
 
-            boolean lockedOnTombstone = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+            boolean lockedOnTombstone = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
             if (!lockedOnTombstone) {
                 System.out.println("  ✓ PASS: isCloudLocked() DIRECTLY evaluates tombstone JSON as UNLOCKED");
             } else {
@@ -95,7 +102,7 @@ public class TestDirectLockProtocol {
             boolean lockedOnActive;
             String lockDiagnostics;
             try {
-                lockedOnActive = ServerLauncher.isCloudLocked(diagnosticRoot, mockRclone, b2Target, 12);
+                lockedOnActive = CloudLockManager.isCloudLocked(diagnosticRoot, mockRclone, b2Target, 12);
                 lockDiagnostics = Files.readString(
                         diagnosticRoot.resolve("logs").resolve("cluster-orchestrator.log"));
             } finally {
@@ -105,7 +112,7 @@ public class TestDirectLockProtocol {
                     }
                 }
             }
-            String lockHost = ServerLauncher.readLockHost(null, mockRclone, b2Target);
+            String lockHost = CloudLockManager.readLockHost(null, mockRclone, b2Target);
 
             String escapedPayload = activeLockJson.replace("\\", "\\\\").replace("\"", "\\\"");
             if (lockedOnActive && "ActiveHost".equals(lockHost)
@@ -126,7 +133,7 @@ public class TestDirectLockProtocol {
             String staleIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(15 * 60));
             MockRcloneHarness.setLockJson(String.format("{\"host\":\"StaleHost\",\"lock_id\":\"uuid-456\",\"released\":false,\"timestamp\":\"%s\"}", staleIso));
 
-            boolean lockedOnStale = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+            boolean lockedOnStale = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
             if (!lockedOnStale) {
                 System.out.println("  ✓ PASS: isCloudLocked() DIRECTLY evaluates 15-minute lock as STALE (Auto-Unlocked)");
             } else {
@@ -138,16 +145,16 @@ public class TestDirectLockProtocol {
             // When another host ('ForeignHost') holds an active lock, our ownership ID must be retained.
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
-            boolean establishedOwnership = ServerLauncher.acquireCloudLock(
+            boolean establishedOwnership = CloudLockManager.acquireCloudLock(
                     null, mockRclone, b2Target, "TestHost", 12);
-            String heldBeforeForeignRelease = ServerLauncher.getActiveLockId();
+            String heldBeforeForeignRelease = CloudLockManager.getActiveLockId();
             MockRcloneHarness.reset();
             String foreignLockJson = String.format("{\"host\":\"ForeignHost\",\"lock_id\":\"foreign-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", nowIso);
             MockRcloneHarness.setLockJson(foreignLockJson);
 
-            boolean foreignReleased = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, heldBeforeForeignRelease);
+            boolean foreignReleased = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, heldBeforeForeignRelease);
             if (establishedOwnership && heldBeforeForeignRelease != null && !foreignReleased
-                    && heldBeforeForeignRelease.equals(ServerLauncher.getActiveLockId())) {
+                    && heldBeforeForeignRelease.equals(CloudLockManager.getActiveLockId())) {
                 System.out.println("  ✓ PASS: releaseCloudLock() refused foreign lock and retained local ownership state");
             } else {
                 System.err.println("  ✗ FAIL: releaseCloudLock() overwrote foreign lock or cleared local ownership!");
@@ -157,7 +164,7 @@ public class TestDirectLockProtocol {
             // Case 7: Emergency forceReleaseCloudLock() overrides foreign lock
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson(foreignLockJson);
-            boolean forceReleased = ServerLauncher.forceReleaseCloudLock(null, mockRclone, b2Target);
+            boolean forceReleased = CloudLockManager.forceReleaseCloudLock(null, mockRclone, b2Target);
             if (forceReleased) {
                 System.out.println("  ✓ PASS: forceReleaseCloudLock() successfully executed emergency override");
             } else {
@@ -168,7 +175,7 @@ public class TestDirectLockProtocol {
             // Case 8: Fail-closed lock release on remote read error (e.g. network/auth/timeout)
             MockRcloneHarness.reset();
             MockRcloneHarness.setRule("lockReadExitCode", "1");
-            boolean releaseOnNetError = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
+            boolean releaseOnNetError = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
             if (!releaseOnNetError) {
                 System.out.println("  ✓ PASS: releaseCloudLock() FAILS CLOSED (aborts release) on cloud read errors");
             } else {
@@ -179,7 +186,7 @@ public class TestDirectLockProtocol {
             // Case 9: Fail-closed lock release on empty lock payload
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("   ");
-            boolean releaseOnEmpty = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
+            boolean releaseOnEmpty = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
             if (!releaseOnEmpty) {
                 System.out.println("  ✓ PASS: releaseCloudLock() FAILS CLOSED on empty/blank lock payload");
             } else {
@@ -190,7 +197,7 @@ public class TestDirectLockProtocol {
             // Case 10: Fail-closed lock release on malformed/unparseable lock JSON
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("INVALID_CORRUPTED_NON_JSON_DATA");
-            boolean releaseOnMalformed = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
+            boolean releaseOnMalformed = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-candidate-id");
             if (!releaseOnMalformed) {
                 System.out.println("  ✓ PASS: releaseCloudLock() FAILS CLOSED on malformed/unparseable lock payload");
             } else {
@@ -202,7 +209,7 @@ public class TestDirectLockProtocol {
             // JSON is syntactically valid with empty host/id and released:false, but caller holds no lock ID
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson(String.format("{\"host\":\"\",\"lock_id\":\"\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
-            boolean releaseOnUnowned = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, null);
+            boolean releaseOnUnowned = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, null);
             if (!releaseOnUnowned) {
                 System.out.println("  ✓ PASS: releaseCloudLock() FAILS CLOSED on unowned plausible active lock");
             } else {
@@ -215,7 +222,7 @@ public class TestDirectLockProtocol {
             // releaseCloudLock() MUST fail closed and withhold tombstone write to prevent clobbering successor hosts
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson(String.format("{\"host\":\"TestHost\",\"lock_id\":\"our-expired-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", staleIso));
-            boolean releaseOnExpiredLease = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-expired-lock-id");
+            boolean releaseOnExpiredLease = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-expired-lock-id");
             List<String> expiredInvocations = MockRcloneHarness.getRecordedInvocations();
             boolean wroteTombstoneOnExpired = expiredInvocations.stream().anyMatch(inv -> inv.startsWith("rcat"));
             if (!releaseOnExpiredLease && !wroteTombstoneOnExpired) {
@@ -228,7 +235,7 @@ public class TestDirectLockProtocol {
             // Case 13: Authorized release with matching lock ID and unexpired lease
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson(String.format("{\"host\":\"TestHost\",\"lock_id\":\"our-valid-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
-            boolean releaseValid = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "our-valid-lock-id");
+            boolean releaseValid = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-valid-lock-id");
             List<String> validInvocations = MockRcloneHarness.getRecordedInvocations();
             boolean wroteTombstoneValid = validInvocations.stream().anyMatch(inv -> inv.startsWith("rcat"));
             if (releaseValid && wroteTombstoneValid) {
@@ -264,7 +271,7 @@ public class TestDirectLockProtocol {
 
             // Host A attempts to release 'lock-a'. The tombstone write hits the mock hook,
             // so the store ends up with lock-b. Post-write read-back detects this.
-            boolean interleavedReleased = ServerLauncher.releaseCloudLock(null, mockRclone, b2Target, "lock-a");
+            boolean interleavedReleased = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "lock-a");
             List<String> interleavedInvocations = MockRcloneHarness.getRecordedInvocations();
             boolean tombstoneAttempted = interleavedInvocations.stream().anyMatch(inv -> inv.startsWith("rcat"));
             String remainingLockContent = Files.exists(MockRcloneHarness.LOCK_FILE)
@@ -287,7 +294,7 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
             MockRcloneHarness.setLockReplaceOnNextWrite("{\"host\":\"NewHost\",\"lock_id\":\"candidate\",\"released\":\"false\",\"timestamp\":\"" + nowIso + "\"}");
-            boolean acquiredFromMalformedReadBack = ServerLauncher.acquireCloudLock(
+            boolean acquiredFromMalformedReadBack = CloudLockManager.acquireCloudLock(
                     null, mockRclone, b2Target, "NewHost", 12);
             if (!acquiredFromMalformedReadBack) {
                 System.out.println("  ✓ PASS: Acquisition rejected a malformed 'released' field in read-back");
@@ -301,7 +308,7 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
             MockRcloneHarness.setLockReplaceOnNextWrite(
                     "{\"host\":\"NewHost\",\"released\":false,\"timestamp\":\"" + nowIso + "\"}");
-            boolean acquiredWithoutReadBackId = ServerLauncher.acquireCloudLock(
+            boolean acquiredWithoutReadBackId = CloudLockManager.acquireCloudLock(
                     null, mockRclone, b2Target, "NewHost", 12);
             if (!acquiredWithoutReadBackId) {
                 System.out.println("  ✓ PASS: Acquisition rejected read-back missing 'lock_id'");
@@ -316,7 +323,7 @@ public class TestDirectLockProtocol {
                     "{\"host\":\"HostA\",\"lock_id\":\"lock-a\",\"released\":false,\"timestamp\":\"%s\"}", nowIso));
             MockRcloneHarness.setLockReplaceOnNextWrite(
                     "{\"host\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
-            boolean releasedWithoutIdentity = ServerLauncher.releaseCloudLock(
+            boolean releasedWithoutIdentity = CloudLockManager.releaseCloudLock(
                     null, mockRclone, b2Target, "lock-a");
             if (!releasedWithoutIdentity) {
                 System.out.println("  ✓ PASS: Release rejected a tombstone read-back missing its lock identity");
@@ -328,7 +335,7 @@ public class TestDirectLockProtocol {
             // Case 15: Fail-Closed isCloudLocked() on Malformed Lock Payload
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("CORRUPT_MALFORMED_NON_JSON_DATA");
-            boolean lockedOnMalformed = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+            boolean lockedOnMalformed = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
             if (lockedOnMalformed) {
                 System.out.println("  ✓ PASS: isCloudLocked() FAILS CLOSED (evaluates as locked) on malformed payload");
             } else {
@@ -341,7 +348,7 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.setLockJson(
                     "{\"host\":\"ActiveHost\",\"lock_id\":\"bad-lock\",\"released\":\"false\",\"timestamp\":\""
                             + nowIso + "\"}");
-            boolean lockedOnMalformedReleased = ServerLauncher.isCloudLocked(
+            boolean lockedOnMalformedReleased = CloudLockManager.isCloudLocked(
                     null, mockRclone, b2Target, 12);
             if (lockedOnMalformedReleased) {
                 System.out.println("  ✓ PASS: isCloudLocked() fails closed on non-boolean 'released'");
@@ -353,7 +360,7 @@ public class TestDirectLockProtocol {
             // Case 16: Fail-Closed acquireCloudLock() on Malformed Lock Payload
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("CORRUPT_MALFORMED_NON_JSON_DATA");
-            boolean acquiredOnMalformed = ServerLauncher.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
+            boolean acquiredOnMalformed = CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
             if (!acquiredOnMalformed) {
                 System.out.println("  ✓ PASS: acquireCloudLock() FAILS CLOSED (aborts acquisition) on malformed payload");
             } else {
@@ -364,8 +371,8 @@ public class TestDirectLockProtocol {
             // Case 17: Strict Manifest Parsing in checkCloudGeneration()
             MockRcloneHarness.reset();
             MockRcloneHarness.setManifestJson("CORRUPTED_NON_JSON_MANIFEST generation: 26");
-            ServerLauncher.CloudGenerationResult corruptGenResult = ServerLauncher.checkCloudGeneration(null, mockRclone, b2Target);
-            if (corruptGenResult.status() == ServerLauncher.CloudGenerationResult.Status.CORRUPT_JSON) {
+            CloudGenerationResult corruptGenResult = ClusterManifest.checkCloudGeneration(null, mockRclone, b2Target);
+            if (corruptGenResult.status() == CloudGenerationResult.Status.CORRUPT_JSON) {
                 System.out.println("  ✓ PASS: checkCloudGeneration() strictly rejects malformed manifest (CORRUPT_JSON)");
             } else {
                 System.err.println("  ✗ FAIL: checkCloudGeneration() accepted malformed manifest: " + corruptGenResult.status());
@@ -376,7 +383,7 @@ public class TestDirectLockProtocol {
             // An empty lock file listed as present is indeterminate/corrupt, NOT unlocked.
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("   ");
-            boolean lockedOnEmpty = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
+            boolean lockedOnEmpty = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
             if (lockedOnEmpty) {
                 System.out.println("  ✓ PASS: isCloudLocked() FAILS CLOSED (evaluates as locked) on empty lock payload");
             } else {
@@ -387,8 +394,8 @@ public class TestDirectLockProtocol {
             // Case 19: Fractional generation value rejected as CORRUPT_JSON
             MockRcloneHarness.reset();
             MockRcloneHarness.setManifestJson("{\"generation\":26.5,\"last_host\":\"Node\",\"min_orchestrator_version\":\"2.1.10\"}");
-            ServerLauncher.CloudGenerationResult fractionalGenResult = ServerLauncher.checkCloudGeneration(null, mockRclone, b2Target);
-            if (fractionalGenResult.status() == ServerLauncher.CloudGenerationResult.Status.CORRUPT_JSON) {
+            CloudGenerationResult fractionalGenResult = ClusterManifest.checkCloudGeneration(null, mockRclone, b2Target);
+            if (fractionalGenResult.status() == CloudGenerationResult.Status.CORRUPT_JSON) {
                 System.out.println("  ✓ PASS: checkCloudGeneration() rejects fractional 'generation' field (26.5) as CORRUPT_JSON");
             } else {
                 System.err.println("  ✗ FAIL: checkCloudGeneration() accepted fractional generation 26.5: " + fractionalGenResult.status() + " gen=" + fractionalGenResult.generation());
@@ -398,8 +405,8 @@ public class TestDirectLockProtocol {
             // Case 20: String generation value rejected as CORRUPT_JSON
             MockRcloneHarness.reset();
             MockRcloneHarness.setManifestJson("{\"generation\":\"26\",\"last_host\":\"Node\",\"min_orchestrator_version\":\"2.1.10\"}");
-            ServerLauncher.CloudGenerationResult stringGenResult = ServerLauncher.checkCloudGeneration(null, mockRclone, b2Target);
-            if (stringGenResult.status() == ServerLauncher.CloudGenerationResult.Status.CORRUPT_JSON) {
+            CloudGenerationResult stringGenResult = ClusterManifest.checkCloudGeneration(null, mockRclone, b2Target);
+            if (stringGenResult.status() == CloudGenerationResult.Status.CORRUPT_JSON) {
                 System.out.println("  ✓ PASS: checkCloudGeneration() rejects string 'generation' field (\"26\") as CORRUPT_JSON");
             } else {
                 System.err.println("  ✗ FAIL: checkCloudGeneration() accepted string generation \"26\": " + stringGenResult.status());
@@ -409,7 +416,7 @@ public class TestDirectLockProtocol {
             // Case 21: Fail-Closed acquireCloudLock() on Empty Lock Payload
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("   ");
-            boolean acquiredOnEmpty = ServerLauncher.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
+            boolean acquiredOnEmpty = CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
             if (!acquiredOnEmpty) {
                 System.out.println("  ✓ PASS: acquireCloudLock() FAILS CLOSED (aborts acquisition) on empty lock payload");
             } else {
@@ -421,7 +428,7 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"NewHost\",\"lock_id\":\"bad-lock\",\"released\":\"false\",\"timestamp\":\"" +
                     DateTimeFormatter.ISO_INSTANT.format(Instant.now()) + "\"}");
-            boolean acquiredOnMalformedBoolean = ServerLauncher.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
+            boolean acquiredOnMalformedBoolean = CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "NewHost", 12);
             if (!acquiredOnMalformedBoolean) {
                 System.out.println("  ✓ PASS: acquireCloudLock() FAILS CLOSED on string-valued 'released' field");
             } else {
@@ -432,12 +439,12 @@ public class TestDirectLockProtocol {
             // Case 23: Tombstone Write Failure Retains Ownership
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
-            boolean lockForTombstoneTest = ServerLauncher.acquireCloudLock(null, mockRclone, b2Target, "TombstoneHost", 12);
-            String heldLockId = ServerLauncher.getActiveLockId();
+            boolean lockForTombstoneTest = CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "TombstoneHost", 12);
+            String heldLockId = CloudLockManager.getActiveLockId();
             if (lockForTombstoneTest && heldLockId != null && !heldLockId.isEmpty()) {
                 MockRcloneHarness.setRule("lockWriteExitCode", "31");
-                boolean tombstoneReleaseFailed = ServerLauncher.forceReleaseCloudLock(null, mockRclone, b2Target);
-                if (tombstoneReleaseFailed == false && heldLockId.equals(ServerLauncher.getActiveLockId())) {
+                boolean tombstoneReleaseFailed = CloudLockManager.forceReleaseCloudLock(null, mockRclone, b2Target);
+                if (tombstoneReleaseFailed == false && heldLockId.equals(CloudLockManager.getActiveLockId())) {
                     System.out.println("  ✓ PASS: Failed force tombstone retained active lock ownership");
                 } else {
                     System.err.println("  ✗ FAIL: Failed tombstone cleared ownership or reported success!");
@@ -452,28 +459,28 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.reset();
             Path emergencyRoot = Files.createTempDirectory("test-emergency-cloud-lock");
             try {
-                String emergencyLockId = ServerLauncher.acquireEmergencyCloudLock(
+                String emergencyLockId = EmergencyHosting.acquireEmergencyCloudLock(
                         emergencyRoot, mockRclone, b2Target, "EmergencyHost", 12);
                 String reservationJson = Files.readString(MockRcloneHarness.LOCK_FILE);
                 boolean legacyCompatibleReservation = reservationJson.contains("\"timestamp\":\"9999-12-31T23:59:59Z\"");
-                String quotaResetAt = ServerLauncher.extractJsonString(reservationJson, "quota_reset_at");
+                String quotaResetAt = ClusterUtils.extractJsonString(reservationJson, "quota_reset_at");
                 String staleEmergencyJson = String.format(
                         "{\"host\":\"EmergencyHost\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":true,\"quota_reset_at\":\"%s\",\"timestamp\":\"%s\"}",
                         emergencyLockId, quotaResetAt, DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(3600)));
                 MockRcloneHarness.setLockJson(staleEmergencyJson);
-                boolean emergencyLocked = ServerLauncher.isCloudLocked(null, mockRclone, b2Target, 12);
-                boolean successorAcquired = ServerLauncher.acquireCloudLock(
+                boolean emergencyLocked = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
+                boolean successorAcquired = CloudLockManager.acquireCloudLock(
                         null, mockRclone, b2Target, "SuccessorHost", 12);
                 boolean ordinaryRelease = emergencyLockId != null
-                        && ServerLauncher.releaseCloudLock(emergencyRoot, mockRclone, b2Target, emergencyLockId);
+                        && CloudLockManager.releaseCloudLock(emergencyRoot, mockRclone, b2Target, emergencyLockId);
                 boolean markerWritten = emergencyLockId != null
-                        && ServerLauncher.activateEmergencyMode(
+                        && EmergencyHosting.activateEmergencyMode(
                                 emergencyRoot, "EmergencyHost", 26, "QUOTA_EXCEEDED", emergencyLockId);
                 boolean reservationVerified = markerWritten
-                        && ServerLauncher.verifyEmergencyCloudLock(
+                        && EmergencyHosting.verifyEmergencyCloudLock(
                                 emergencyRoot, mockRclone, b2Target);
                 boolean reservationReachable = markerWritten
-                        && ServerLauncher.isEmergencyCloudReservationReachable(
+                        && EmergencyHosting.isEmergencyCloudReservationReachable(
                                 emergencyRoot, mockRclone, b2Target);
 
                 if (emergencyLockId != null && legacyCompatibleReservation && emergencyLocked && !successorAcquired
@@ -487,14 +494,14 @@ public class TestDirectLockProtocol {
                     failures++;
                 }
             } finally {
-                ServerLauncher.clearEmergencyMode(emergencyRoot);
+                EmergencyHosting.clearEmergencyMode(emergencyRoot);
                 deleteDirectoryRecursively(emergencyRoot);
             }
 
             // Case 25: Reservation cannot be claimed when lock state is unreadable
             MockRcloneHarness.reset();
             MockRcloneHarness.setRule("lockReadExitCode", "1");
-            String unverifiedEmergencyLock = ServerLauncher.acquireEmergencyCloudLock(
+            String unverifiedEmergencyLock = EmergencyHosting.acquireEmergencyCloudLock(
                     null, mockRclone, b2Target, "EmergencyHost", 12);
             boolean wroteUnverifiedReservation = MockRcloneHarness.getRecordedInvocations().stream()
                     .anyMatch(inv -> inv.startsWith("rcat"));
@@ -512,33 +519,33 @@ public class TestDirectLockProtocol {
             try {
                 Files.createDirectories(retryWorld);
                 Files.writeString(retryWorld.resolve("level.dat"), "test world");
-                ServerLauncher.writeLocalGeneration(retryRoot, 26);
-                String retryLockId = ServerLauncher.acquireEmergencyCloudLock(
+                ClusterManifest.writeLocalGeneration(retryRoot, 26);
+                String retryLockId = EmergencyHosting.acquireEmergencyCloudLock(
                         retryRoot, mockRclone, b2Target, "EmergencyHost", 12);
                 boolean retryMarkerWritten = retryLockId != null
-                        && ServerLauncher.activateEmergencyMode(
+                        && EmergencyHosting.activateEmergencyMode(
                                 retryRoot, "EmergencyHost", 26, "QUOTA_EXCEEDED", retryLockId);
                 List<String> progress = new java.util.ArrayList<>();
                 boolean retryCompleted = retryMarkerWritten
-                        && ServerLauncher.retryEmergencyFinalPush(
+                        && EmergencyHosting.retryEmergencyFinalPush(
                                 retryRoot, mockRclone, b2Target, "EmergencyHost", 12, "10M", progress::add);
                 String releasedLock = Files.exists(MockRcloneHarness.LOCK_FILE)
                         ? Files.readString(MockRcloneHarness.LOCK_FILE) : "";
-                boolean cloudReleased = ServerLauncher.extractJsonBoolean(releasedLock, "released", false);
-                boolean localArtifactsCleared = !ServerLauncher.isEmergencyModeActive(retryRoot)
+                boolean cloudReleased = ClusterUtils.extractJsonBoolean(releasedLock, "released", false);
+                boolean localArtifactsCleared = !EmergencyModeFileState.isMarkerActive(retryRoot)
                         && !Files.exists(retryRoot.resolve(".server_active.lock"));
                 if (retryCompleted && cloudReleased && localArtifactsCleared
-                        && ServerLauncher.readLocalGeneration(retryRoot) == 27
+                        && ClusterManifest.readLocalGeneration(retryRoot) == 27
                         && progress.stream().anyMatch(line -> line.contains("reservation released"))) {
                     System.out.println("  ✓ PASS: Emergency final retry verifies the push, releases B2, and clears local emergency artifacts");
                 } else {
                     System.err.println("  ✗ FAIL: Emergency final retry incomplete (completed=" + retryCompleted
                             + ", cloudReleased=" + cloudReleased + ", localCleared=" + localArtifactsCleared
-                            + ", generation=" + ServerLauncher.readLocalGeneration(retryRoot) + ")");
+                            + ", generation=" + ClusterManifest.readLocalGeneration(retryRoot) + ")");
                     failures++;
                 }
             } finally {
-                ServerLauncher.clearEmergencyMode(retryRoot);
+                EmergencyHosting.clearEmergencyMode(retryRoot);
                 deleteDirectoryRecursively(retryRoot);
             }
 

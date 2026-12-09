@@ -1,3 +1,11 @@
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.ClusterToken;
+import com.cluster.util.ClusterUtils;
+import com.cluster.util.CommandResult;
+import com.cluster.util.MiniJson;
+import com.cluster.util.ProcessRunner;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -160,18 +168,18 @@ public class TestTokenDecoder {
     }
 
     private static void testCloudConnectivityAndManifest(Path rootDir, ClusterToken.ClusterConfig config) {
-        String rclone = ServerLauncher.findRclone(rootDir);
+        String rclone = ClusterUtils.findRclone(rootDir);
         if (rclone == null) {
             System.err.println("  [ERROR] rclone executable not found. Cannot perform live B2 authentication check.");
             return;
         }
         System.out.println("  * Rclone Binary: " + rclone);
 
-        String b2Target = ServerLauncher.getB2Remote(config.bucket(), config.keyId(), config.appKey(), null);
+        String b2Target = CloudSyncService.getB2Remote(config.bucket(), config.keyId(), config.appKey(), null);
         System.out.println("  * B2 Remote Target: " + redactKnownSecrets(maskB2Target(b2Target), config));
 
         System.out.println("\n  [1/2] Probing Backblaze B2 root connectivity ('rclone lsd')...");
-        ServerLauncher.CommandResult lsdRes = ServerLauncher.runCommand(15, rootDir, rclone, "lsd", b2Target);
+        CommandResult lsdRes = ProcessRunner.runCommand(15, rootDir, rclone, "lsd", b2Target);
         if (lsdRes.exitCode() == 0) {
             System.out.println("  [SUCCESS] Backblaze B2 authentication verified! Status: 200 OK.");
         } else {
@@ -186,13 +194,13 @@ public class TestTokenDecoder {
         }
 
         System.out.println("\n  [2/2] Inspecting cluster 'manifest.json' from cloud...");
-        ServerLauncher.CommandResult catRes = ServerLauncher.runCommand(15, rootDir, rclone, "cat", b2Target + "/manifest.json");
+        CommandResult catRes = ProcessRunner.runCommand(15, rootDir, rclone, "cat", b2Target + "/manifest.json");
         if (catRes.exitCode() == 0 && !catRes.stdout().isEmpty()) {
             String mJson = catRes.stdout().trim();
-            int cloudGen = ServerLauncher.extractJsonInt(mJson, "generation", -1);
-            String cloudHost = ServerLauncher.extractJsonString(mJson, "last_host");
-            String cloudSync = ServerLauncher.extractJsonString(mJson, "last_sync");
-            String cloudVer = ServerLauncher.extractJsonString(mJson, "orchestrator_version");
+            int cloudGen = ClusterUtils.extractJsonInt(mJson, "generation", -1);
+            String cloudHost = ClusterUtils.extractJsonString(mJson, "last_host");
+            String cloudSync = ClusterUtils.extractJsonString(mJson, "last_sync");
+            String cloudVer = ClusterUtils.extractJsonString(mJson, "orchestrator_version");
 
             System.out.println("  [Cloud Manifest Detected]:");
             System.out.printf("    • Active World Generation : #%d%n", cloudGen);
@@ -200,7 +208,7 @@ public class TestTokenDecoder {
             System.out.printf("    • Timestamp               : %s%n", cloudSync);
             System.out.printf("    • Orchestrator Version    : v%s%n", cloudVer);
 
-            int localGen = ServerLauncher.readLocalGeneration(rootDir);
+            int localGen = ClusterManifest.readLocalGeneration(rootDir);
             System.out.printf("    • Local Base Generation   : #%d%n", localGen);
             if (localGen == cloudGen) {
                 System.out.println("  [SYNC STATUS] Local storage is 100% IN-SYNC with cloud generation.");
@@ -287,14 +295,14 @@ public class TestTokenDecoder {
             Path cfg = rootDir.resolve("config.json");
             if (!Files.exists(cfg)) return null;
             String json = Files.readString(cfg);
-            String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
-            String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
-            String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-            int stale = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 10);
-            String bw = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
-            String domain = ServerLauncher.extractJsonString(json, "server_address");
-            if (domain.isEmpty()) domain = ServerLauncher.extractJsonString(json, "domain");
-            String token = ServerLauncher.extractJsonString(json, "token");
+            String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
+            String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
+            String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
+            int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 10);
+            String bw = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
+            String domain = ClusterUtils.extractJsonString(json, "server_address");
+            if (domain.isEmpty()) domain = ClusterUtils.extractJsonString(json, "domain");
+            String token = ClusterUtils.extractJsonString(json, "token");
 
             ClusterToken.ClusterConfig config = new ClusterToken.ClusterConfig(bucket, keyId, appKey, stale, bw, domain, token);
             return ClusterToken.encode(config);

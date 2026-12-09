@@ -1,3 +1,7 @@
+import com.cluster.server.PlayitOutputFilter;
+import com.cluster.server.PlayitService;
+import com.cluster.util.ClusterUtils;
+
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -35,7 +39,7 @@ public class TestPlayitTunnelParsing {
                     "  ]\n" +
                     "}";
 
-            String srv = ServerLauncher.extractJsonString(mockPlayitSrvJson, "assigned_srv");
+            String srv = ClusterUtils.extractJsonString(mockPlayitSrvJson, "assigned_srv");
             assertNotNull(srv, "assigned_srv should be extracted from JSON");
             assertEquals(srv, "example-cluster.gl.joinmc.link", "SRV domain should match expected");
 
@@ -50,8 +54,8 @@ public class TestPlayitTunnelParsing {
                     "  ]\n" +
                     "}";
 
-            String missingSrv = ServerLauncher.extractJsonString(mockPlayitDomainJson, "assigned_srv");
-            String assignedDomain = ServerLauncher.extractJsonString(mockPlayitDomainJson, "assigned_domain");
+            String missingSrv = ClusterUtils.extractJsonString(mockPlayitDomainJson, "assigned_srv");
+            String assignedDomain = ClusterUtils.extractJsonString(mockPlayitDomainJson, "assigned_domain");
 
             assertTrue(missingSrv == null || missingSrv.isEmpty(), "missingSrv should be null or empty");
             assertNotNull(assignedDomain, "assigned_domain must be present");
@@ -61,17 +65,17 @@ public class TestPlayitTunnelParsing {
             Path cfgFile = tempDir.resolve("config.json");
             Files.writeString(cfgFile, "{\n  \"b2_bucket\": \"test-bucket\"\n}\n", StandardCharsets.UTF_8);
 
-            ServerLauncher.saveServerAddressToConfig(tempDir, "example-cluster.gl.joinmc.link");
+            ClusterUtils.saveServerAddressToConfig(tempDir, "example-cluster.gl.joinmc.link");
 
             assertTrue(Files.exists(cfgFile), "config.json must exist");
             String updatedCfg = Files.readString(cfgFile, StandardCharsets.UTF_8);
-            String savedAddr = ServerLauncher.extractJsonString(updatedCfg, "server_address");
+            String savedAddr = ClusterUtils.extractJsonString(updatedCfg, "server_address");
             assertEquals(savedAddr, "example-cluster.gl.joinmc.link", "server_address must be persisted into config.json");
 
             // Re-saving with a new address should update, not duplicate
-            ServerLauncher.saveServerAddressToConfig(tempDir, "example-cluster-new.gl.joinmc.link");
+            ClusterUtils.saveServerAddressToConfig(tempDir, "example-cluster-new.gl.joinmc.link");
             String reUpdatedCfg = Files.readString(cfgFile, StandardCharsets.UTF_8);
-            String reSavedAddr = ServerLauncher.extractJsonString(reUpdatedCfg, "server_address");
+            String reSavedAddr = ClusterUtils.extractJsonString(reUpdatedCfg, "server_address");
             assertEquals(reSavedAddr, "example-cluster-new.gl.joinmc.link", "server_address must be updated in place");
 
             // --- TEST 4: Binary Discovery across Candidate Paths ---
@@ -83,13 +87,13 @@ public class TestPlayitTunnelParsing {
             Path mockPlayitBin = binDir.resolve(exeName);
             Files.writeString(mockPlayitBin, "MOCK_PLAYIT_BINARY", StandardCharsets.UTF_8);
 
-            String foundBin = ServerLauncher.findPlayit(tempDir);
+            String foundBin = PlayitService.findPlayit(tempDir);
             assertNotNull(foundBin, "findPlayit should discover binary in bin/");
             assertTrue(foundBin.contains("bin"), "Discovered path should point to bin/");
             assertTrue(foundBin.endsWith(exeName), "Discovered path should match exeName");
 
             // --- TEST 5: Repeated tunnel status output is filtered, diagnostics are retained ---
-            ServerLauncher.PlayitOutputFilter outputFilter = new ServerLauncher.PlayitOutputFilter();
+            PlayitOutputFilter outputFilter = new PlayitOutputFilter();
             String tunnelStatus = "[playit] Tunnels: example-node.play.gg";
             assertTrue(outputFilter.shouldLog(tunnelStatus), "The initial tunnel status should be logged");
             assertTrue(!outputFilter.shouldLog(tunnelStatus), "Repeated tunnel status should be suppressed");

@@ -1,3 +1,7 @@
+package com.cluster.cluster;
+
+import com.cluster.util.ClusterUtils;
+
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
@@ -55,15 +59,15 @@ public class ClusterToken {
             byte[] bytes = Base64.getUrlDecoder().decode(raw);
             String json = new String(bytes, StandardCharsets.UTF_8);
 
-            String bucket = ServerLauncher.extractJsonString(json, "b2_bucket");
-            String keyId = ServerLauncher.extractJsonString(json, "b2_key_id");
-            String appKey = ServerLauncher.extractJsonString(json, "b2_application_key");
-            int stale = ServerLauncher.extractJsonInt(json, "stale_timeout_minutes", 10);
-            String bw = ServerLauncher.extractJsonString(json, "b2_bandwidth_limit");
+            String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
+            String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
+            String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
+            int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 10);
+            String bw = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
             if (bw == null || bw.isEmpty()) bw = "10M";
 
-            String domain = ServerLauncher.extractJsonString(json, "domain");
-            String token = ServerLauncher.extractJsonString(json, "token");
+            String domain = ClusterUtils.extractJsonString(json, "domain");
+            String token = ClusterUtils.extractJsonString(json, "token");
 
             if (bucket == null || keyId == null || appKey == null) {
                 return null;

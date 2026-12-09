@@ -1,3 +1,5 @@
+import com.cluster.util.ClusterUtils;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -15,8 +17,8 @@ public class TestLockTombstoneCompatibility {
         String tombstoneJson = "{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}";
 
         // 1. Modern Node Evaluation (v2.1.10+)
-        boolean modernReleased = ServerLauncher.extractJsonBoolean(tombstoneJson, "released", false);
-        String modernHost = ServerLauncher.extractJsonString(tombstoneJson, "host");
+        boolean modernReleased = ClusterUtils.extractJsonBoolean(tombstoneJson, "released", false);
+        String modernHost = ClusterUtils.extractJsonString(tombstoneJson, "host");
 
         boolean modernIsLocked = (!modernReleased && modernHost != null && !modernHost.trim().isEmpty());
         if (!modernIsLocked) {
@@ -28,8 +30,8 @@ public class TestLockTombstoneCompatibility {
 
         // 2. Legacy Node Evaluation (v2.1.9 and earlier)
         // Legacy nodes do not know about 'released'. They inspect 'timestamp' and compare with stale timeout.
-        String legacyHost = ServerLauncher.extractJsonString(tombstoneJson, "host");
-        String legacyTimestamp = ServerLauncher.extractJsonString(tombstoneJson, "timestamp");
+        String legacyHost = ClusterUtils.extractJsonString(tombstoneJson, "host");
+        String legacyTimestamp = ClusterUtils.extractJsonString(tombstoneJson, "timestamp");
 
         Instant beatTime = Instant.parse(legacyTimestamp);
         long elapsedMinutes = Duration.between(beatTime, Instant.now()).toMinutes();
@@ -54,8 +56,8 @@ public class TestLockTombstoneCompatibility {
         String nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now());
         String activeHeartbeatJson = String.format("{\"host\":\"ClusterNode-Alpha\",\"lock_id\":\"uuid-test-999\",\"released\":false,\"timestamp\":\"%s\"}", nowIso);
 
-        boolean activeReleased = ServerLauncher.extractJsonBoolean(activeHeartbeatJson, "released", false);
-        String activeHost = ServerLauncher.extractJsonString(activeHeartbeatJson, "host");
+        boolean activeReleased = ClusterUtils.extractJsonBoolean(activeHeartbeatJson, "released", false);
+        String activeHost = ClusterUtils.extractJsonString(activeHeartbeatJson, "host");
         long activeElapsed = Duration.between(Instant.parse(nowIso), Instant.now()).toMinutes();
 
         boolean modernActiveLocked = (!activeReleased && activeHost != null && !activeHost.isEmpty());

@@ -27,7 +27,7 @@ Designing reliable distributed state synchronization on Backblaze B2 presents ha
 
 To solve these constraints without external cloud databases or third-party Java libraries, the orchestrator adheres to five core design principles:
 1. **Fail-Closed by Default**: Any indeterminate state (network timeout, blank payload, malformed JSON, missing schema key, expired lease) aborts acquisition or triggers fail-stop rather than guessing.
-2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`HostingSession`) and irreversible `ACTIVE -> LOST` transitions.
+2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`CloudLockLease`) and irreversible `ACTIVE -> LOST` transitions.
 3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads.
 4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
 5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool SHA-256 sync, and leak checks execute deterministically in memory across **22 automated test suites** with zero external network calls.
@@ -73,13 +73,14 @@ flowchart TB
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| **Orchestrator Engine & CLI** | [ServerLauncher.java](src/ServerLauncher.java) | Distributed consensus, monotonic session leases, rclone sync orchestration, TCP SLP telemetry ping engine, dynamic MOTD management, zip packager, and headless CLI. |
-| **Desktop Control Plane** | [ClusterGUI.java](src/ClusterGUI.java) | Multi-cluster dark-mode Swing HUD, 5-milestone launch pipeline, 12s live player/latency radar, 60s cached cloud radar, emergency recovery banner, and interactive console. |
-| **RFC 8259 JSON Engine** | [MiniJson.java](src/MiniJson.java) | Zero-dependency strict/lenient JSON parser enforcing exact type contracts (`getStrictInt()`, `getStrictLong()`, `getStrictBoolean()`). |
+| **Orchestrator Engine & CLI** | [LauncherApp.java](src/com/cluster/app/LauncherApp.java), [ServerStarter.java](src/com/cluster/app/ServerStarter.java), [ServerKiller.java](src/com/cluster/app/ServerKiller.java) | Application entry/CLI router, single-session launch orchestration, fail-stop & cleanup teardown. |
+| **Cloud Lock & Sync** | [CloudLockManager.java](src/com/cluster/cloud/lock/CloudLockManager.java), [CloudLockLease.java](src/com/cluster/cloud/lock/CloudLockLease.java), [CloudSyncService.java](src/com/cluster/cloud/sync/CloudSyncService.java), [EmergencyHosting.java](src/com/cluster/cloud/lock/EmergencyHosting.java) | Distributed consensus, monotonic session leases, rclone sync orchestration, and persistent emergency reservations. |
+| **Server Runtime & Tunnel** | [PaperDownloader.java](src/com/cluster/server/PaperDownloader.java), [MinecraftServerPinger.java](src/com/cluster/server/MinecraftServerPinger.java), [PlayitService.java](src/com/cluster/server/PlayitService.java), [HostMotd.java](src/com/cluster/server/HostMotd.java) | PaperMC Fill v3 core pinning, TCP SLP telemetry ping engine, Playit Anycast tunnel, and dynamic MOTD guard. |
+| **Desktop Control Plane** | [ClusterGUI.java](src/com/cluster/ui/ClusterGUI.java) | Modular Swing HUD (`ui`, `ui/panel`, `ui/dialog`, `ui/component`), 5-milestone launch pipeline, 12s live player/latency radar, 60s cached cloud radar, emergency recovery banner, and interactive console. |
+| **RFC 8259 JSON Engine** | [MiniJson.java](src/com/cluster/util/MiniJson.java) | Zero-dependency strict/lenient JSON parser enforcing exact type contracts (`getStrictInt()`, `getStrictLong()`, `getStrictBoolean()`). |
 | **Paper Fail-Safe Plugin** | [ClusterGuard.java](cluster-guard/src/main/java/com/cluster/guard/ClusterGuard.java) | Enforces `-Dcluster.safe_launch=true` on server boot (`onLoad` -> `Bukkit.shutdown()`) and cancels uncoordinated `/restart`, `/reset`, `/reload`, `/rl` commands. |
-| **Cluster Invite Codec** | [ClusterToken.java](src/ClusterToken.java) | Encodes/decodes URL-safe Base64 `mc-cluster://...` onboarding tokens containing bucket access keys, bandwidth limits, and tunnel config. |
-| **Workspace Registry** | [ClusterRegistry.java](src/ClusterRegistry.java) | Persists multi-cluster host profiles in `~/.minecraft-cluster/clusters.json`. |
-| **Updater & Fetchers** | [GitHubUpdateChecker.java](src/GitHubUpdateChecker.java), [PaperDownloader.java](src/PaperDownloader.java), [ToolDownloader.java](src/ToolDownloader.java) | Polls GitHub Releases SemVer tags, enumerates PaperMC builds via Fill v3 API (`https://fill.papermc.io/v3`) pinning `bin/core.dat` in `bin/.core_state.json`, and fetches pinned `rclone` / `playit` binaries with SHA-256 verification on installation/startup. |
+| **Cluster Invite & Registry** | [ClusterToken.java](src/com/cluster/cluster/ClusterToken.java), [ClusterRegistry.java](src/com/cluster/cluster/ClusterRegistry.java), [StarterPackArchive.java](src/com/cluster/cluster/StarterPackArchive.java) | URL-safe Base64 `mc-cluster://...` invite tokens, `~/.minecraft-cluster/clusters.json` profile registry, and offline Co-Host Sync ZIP packaging. |
+| **Updater & Tool Fetchers** | [GitHubUpdateChecker.java](src/com/cluster/util/GitHubUpdateChecker.java), [ToolDownloader.java](src/com/cluster/util/ToolDownloader.java) | Polls GitHub Releases SemVer tags and fetches pinned `rclone` / `playit` binaries with SHA-256 verification on installation/startup. |
 
 ---
 
@@ -111,14 +112,14 @@ sequenceDiagram
 ```
 
 * **Mandatory Schema Validation**: Lock verification parses payloads strictly via `MiniJson.parseObjectStrict()`. Empty payloads, unparseable JSON, missing keys (`released`, `host`, `timestamp`), string-typed booleans (`"false"`), or unowned empty hosts cause `isCloudLocked()` / `acquireCloudLock()` to **fail closed** (treat cluster as locked).
-* **Residual Provider Race Transparency**: As explicitly documented in [ServerLauncher.java](src/ServerLauncher.java), B2's lack of hardware CAS means two simultaneously starting nodes outside quiescence timing cannot achieve 100% linearizability at the storage layer alone; read-back narrows rather than mathematically closes an adversarial race.
+* **Residual Provider Race Transparency**: As explicitly documented in [CloudLockManager.java](src/com/cluster/cloud/lock/CloudLockManager.java), B2's lack of hardware CAS means two simultaneously starting nodes outside quiescence timing cannot achieve 100% linearizability at the storage layer alone; read-back narrows rather than mathematically closes an adversarial race.
 * **Pre-Launch Lease Coverage**: `heartbeatScheduler` is initialized immediately after `acquireCloudLock()` succeeds—*before* Step 4 inbound world downloads—preventing slow world pulls from letting the lease lapse mid-startup.
 
 ---
 
 ### 2. Clock-Skew-Immune Monotonic Leases & Stale-Host Fail-Stop
 
-Long-running sessions are protected by `HostingSession`, which decouples internal lease expiration from system wall-clock shifts using `System.nanoTime()`:
+Long-running sessions are protected by `CloudLockLease`, which decouples internal lease expiration from system wall-clock shifts using `System.nanoTime()`:
 
 ```mermaid
 stateDiagram-v2
@@ -136,7 +137,7 @@ stateDiagram-v2
   1. **Pre-Renewal Check**: Fetches `cluster.lock` and rejects immediately if `lock_id`, `host`, `timestamp`, or `released` are absent/malformed, if `released == true`, or if `remoteLockId != ourLockId`.
   2. **Heartbeat Write**: Publishes refreshed timestamp via `rclone rcat` with our `lock_id`.
   3. **Authoritative Read-Back**: Re-reads `cluster.lock` and verifies our exact `lock_id`, valid `Instant` timestamp, non-empty `host`, and `released == false` before updating `leaseDeadlineNanos`.
-* **Transient Fault Resilience vs. Permanent Timeout**: Transient cloud read/write errors during a beat do not advance `leaseDeadlineNanos`, but avoid abrupt kills within the safety margin; once `System.nanoTime() >= leaseDeadlineNanos`, `HostingSession` transitions irreversibly to `LOST`.
+* **Transient Fault Resilience vs. Permanent Timeout**: Transient cloud read/write errors during a beat do not advance `leaseDeadlineNanos`, but avoid abrupt kills within the safety margin; once `System.nanoTime() >= leaseDeadlineNanos`, `CloudLockLease` transitions irreversibly to `LOST`.
 * **Immediate Fail-Stop & Local Quarantine**:
   - Upon transition to `LOST`, `failStopActiveHosting()` immediately calls `destroyForcibly()` on `activePlayitProcess` to sever inbound player connections, dispatches `kick @a` and `stop` over Paper stdin (escalating to `destroyForcibly()` after 15s), permanently cancels `heartbeatScheduler`, and writes `.lost_host_recovery.json`.
   - Any subsequent `triggerIncrementalPush()`, `pushToB2()`, or `releaseCloudLock()` call is rejected with zero remote side-effects so a successor host is never clobbered.
@@ -170,7 +171,7 @@ World versioning separates **public cluster state** from **private node ancestry
 | **`.cluster_session`** | **Node-Private (Never Synced)** | Tracks local `base_generation` pulled or saved by *this* machine, strictly excluded from cloud sync and Git. |
 
 * **Conflict Guard**: Before `pushToB2()` uploads chunks, it checks `cloudGen` against `localGen`. If `localGen < cloudGen`, upload aborts immediately to prevent rolling back newer peer progress.
-* **Verified Atomic Advancement**: `nextGen = max(cloudGen, localGen) + 1`. `ServerLauncher` re-verifies session state before writing `manifest.json`, performs read-back verification after `writeCloudGeneration()`, and refuses to advance `.cluster_session` or release `cluster.lock` if the manifest commit fails.
+* **Verified Atomic Advancement**: `nextGen = max(cloudGen, localGen) + 1`. `CloudSyncService` re-verifies session state before writing `manifest.json`, performs read-back verification after `writeCloudGeneration()`, and refuses to advance `.cluster_session` or release `cluster.lock` if the manifest commit fails.
 * **Mandatory Server Core Pinning & Forced Co-Host Sync (`ensureCoreBinarySynchronized`)**: Whenever `manifest.json` pins `core_sha256` / `mc_version` / `paper_build`, every launching node checks local `bin/core.dat` SHA-256 before booting Paper (even during zero-egress world bypasses). Missing or mismatched JARs are forcibly replaced atomically via PaperMC Fill v3 API (when `core_source == "paper"`, costing zero B2 bandwidth) or pulled/verified from `b2Target/dist/bin/core.dat` (for adopted/custom cores), failing closed if SHA-256 verification fails.
 
 ---
@@ -189,7 +190,7 @@ When Backblaze B2's daily transaction/egress quota (`QUOTA_EXCEEDED`) blocks nor
 ## Live Telemetry, Zero-B2 Polling & Operator UX
 
 ### Raw TCP Minecraft Server List Ping (SLP) Radar
-Rather than burning Backblaze API transactions to check if a friend's server is online, [ServerLauncher.pingMinecraftServer()](src/ServerLauncher.java) implements the native Minecraft binary TCP handshake & status protocol from scratch (VarInt framing + `_minecraft._tcp.` DNS SRV lookup via JNDI):
+Rather than burning Backblaze API transactions to check if a friend's server is online, [MinecraftServerPinger.pingMinecraftServer()](src/com/cluster/server/MinecraftServerPinger.java) implements the native Minecraft binary TCP handshake & status protocol from scratch (VarInt framing + `_minecraft._tcp.` DNS SRV lookup via JNDI):
 
 * **Zero-B2 Polling Loop (`liveRadarTimer`)**: Polls `127.0.0.1:25565` (when local) or the resolved Playit/DuckDNS tunnel address every **12 seconds** (`2500ms` socket timeout).
 * **Telemetry HUD Badges**: Displays live player counts (`X / Y Online`), connected player names in tooltips, and color-coded RTT latency (`<75 ms` Emerald, `<180 ms` Amber, `>=180 ms` Rose).
@@ -238,7 +239,7 @@ Every commit is validated offline using an in-memory command & fault-injection t
 | Domain | Suites | Key Verification Invariants |
 | :--- | :---: | :--- |
 | **Local, Packaging & Security** ([tests/local/](tests/local/)) | **12** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), runtime telemetry & titled test logs (`TestRuntimeLogging`), admin adoption, dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`), and third-party tool SHA-256 / Zip-Slip provisioning (`TestToolDownloader`). |
-| **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `HostingSession` fail-stop lockout (`TestStaleHostLifecycle`). |
+| **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `CloudLockLease` fail-stop lockout (`TestStaleHostLifecycle`). |
 | **Anycast Tunneling** ([tests/playit/](tests/playit/)) | **1** | Playit binary lookup and tunnel claim domain parsing (`TestPlayitTunnelParsing`). |
 
 ---

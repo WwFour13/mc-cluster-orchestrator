@@ -1,3 +1,6 @@
+import com.cluster.cloud.sync.CloudSyncService;
+import com.cluster.util.ProcessRunner;
+
 import java.util.UUID;
 
 public class TestCredentialIsolation {
@@ -16,7 +19,7 @@ public class TestCredentialIsolation {
         String customEndpoint = args.length > 3 ? args[3] : "s3.us-west-004.backblazeb2.com";
 
         // 1. Generate remote with custom endpoint
-        String remote = ServerLauncher.getB2Remote(bucket, keyId, secretKey, customEndpoint);
+        String remote = CloudSyncService.getB2Remote(bucket, keyId, secretKey, customEndpoint);
 
         // Assertion 1: Clean remote string format
         String expectedRemote = "CLUSTER:" + bucket + "/server";
@@ -36,10 +39,10 @@ public class TestCredentialIsolation {
         }
 
         // Assertion 3: Environment map isolation
-        String envKey = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ACCESS_KEY_ID");
-        String envSecret = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_SECRET_ACCESS_KEY");
-        String envEndpoint = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
-        String envType = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_TYPE");
+        String envKey = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ACCESS_KEY_ID");
+        String envSecret = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_SECRET_ACCESS_KEY");
+        String envEndpoint = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
+        String envType = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_TYPE");
 
         if (keyId.equals(envKey) && secretKey.equals(envSecret) && customEndpoint.equals(envEndpoint) && "s3".equals(envType)) {
             System.out.println("  ✓ PASS: Credentials correctly isolated in RCLONE_ENV map");
@@ -49,7 +52,7 @@ public class TestCredentialIsolation {
         }
 
         // Assertion 4: Stripped no_head_object to fix single-file rclone cat
-        String envNoHeadObj = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_HEAD_OBJECT");
+        String envNoHeadObj = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_HEAD_OBJECT");
         if (envNoHeadObj == null || !Boolean.parseBoolean(envNoHeadObj)) {
             System.out.println("  ✓ PASS: no_head_object correctly excluded from connection config (cat works)");
         } else {
@@ -58,8 +61,8 @@ public class TestCredentialIsolation {
         }
 
         // Assertion 5: Preserved no_head and no_check_bucket for zero-Class-B bucket probing
-        String envNoHead = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_HEAD");
-        String envNoCheckBucket = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET");
+        String envNoHead = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_HEAD");
+        String envNoCheckBucket = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET");
         if ("true".equalsIgnoreCase(envNoHead) && "true".equalsIgnoreCase(envNoCheckBucket)) {
             System.out.println("  ✓ PASS: no_head and no_check_bucket preserved to prevent bucket HEAD calls");
         } else {
@@ -70,10 +73,10 @@ public class TestCredentialIsolation {
         // Assertion 6: Automatic endpoint calculation from cluster ID prefix (004 vs 005)
         String dynamic004Key = "004" + UUID.randomUUID().toString().replace("-", "");
         String dynamic005Key = "005" + UUID.randomUUID().toString().replace("-", "");
-        ServerLauncher.getB2Remote(bucket, dynamic004Key, secretKey, null);
-        String endpoint004 = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
-        ServerLauncher.getB2Remote(bucket, dynamic005Key, secretKey, null);
-        String endpoint005 = ServerLauncher.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
+        CloudSyncService.getB2Remote(bucket, dynamic004Key, secretKey, null);
+        String endpoint004 = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
+        CloudSyncService.getB2Remote(bucket, dynamic005Key, secretKey, null);
+        String endpoint005 = ProcessRunner.RCLONE_ENV.get("RCLONE_CONFIG_CLUSTER_ENDPOINT");
 
         if ("s3.us-west-004.backblazeb2.com".equals(endpoint004) && "s3.us-east-005.backblazeb2.com".equals(endpoint005)) {
             System.out.println("  ✓ PASS: Region endpoints auto-resolved from key prefix (004 -> us-west-004, 005 -> us-east-005)");
