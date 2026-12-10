@@ -92,8 +92,10 @@ mkdir -p "$INSTALL_DIR/bin"
 # 3. Fetch Runtime Assets from GitHub
 echo ""
 echo "[3/5] Downloading latest orchestrator binary..."
-curl -fsSL -o "$INSTALL_DIR/ServerLauncher.jar" "https://github.com/$GITHUB_REPO/releases/latest/download/ServerLauncher.jar" 2>/dev/null || \
-curl -fsSL -o "$INSTALL_DIR/ServerLauncher.jar" "https://raw.githubusercontent.com/$GITHUB_REPO/master/minecraft-server/ServerLauncher.jar"
+curl -fsSL -o "$INSTALL_DIR/MinecraftCluster.jar" "https://github.com/$GITHUB_REPO/releases/latest/download/MinecraftCluster.jar" || {
+    echo "[ERROR] Failed to download MinecraftCluster.jar from GitHub Releases."
+    exit 1
+}
 
 # Write native launcher wrapper matching templates/linux/MinecraftCluster
 cat << 'EOF' > "$INSTALL_DIR/MinecraftCluster"
@@ -101,23 +103,23 @@ cat << 'EOF' > "$INSTALL_DIR/MinecraftCluster"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-if [ -f "ServerLauncher.jar.update" ]; then
-    mv -f "ServerLauncher.jar.update" "ServerLauncher.jar"
+if [ -f "MinecraftCluster.jar.update" ]; then
+    mv -f "MinecraftCluster.jar.update" "MinecraftCluster.jar"
 fi
 
-if [ ! -f "ServerLauncher.jar" ]; then
-    echo "[ERROR] ServerLauncher.jar not found in $SCRIPT_DIR"
+if [ ! -f "MinecraftCluster.jar" ]; then
+    echo "[ERROR] MinecraftCluster.jar not found in $SCRIPT_DIR"
     exit 1
 fi
 
 if [ "$#" -gt 0 ]; then
-    exec java -jar ServerLauncher.jar "$@"
+    exec java -jar MinecraftCluster.jar "$@"
 fi
 
 if command -v javaw >/dev/null 2>&1; then
-    nohup javaw -jar ServerLauncher.jar >/dev/null 2>&1 &
+    nohup javaw -jar MinecraftCluster.jar >/dev/null 2>&1 &
 else
-    nohup java -jar ServerLauncher.jar >/dev/null 2>&1 &
+    nohup java -jar MinecraftCluster.jar >/dev/null 2>&1 &
 fi
 exit 0
 EOF
@@ -126,7 +128,7 @@ chmod +x "$INSTALL_DIR/MinecraftCluster"
 # 4. Provision verified third-party helpers (rclone & playit)
 echo ""
 echo "[4/5] Fetching verified rclone and playit binaries..."
-(cd "$INSTALL_DIR" && java -jar ServerLauncher.jar install-tools)
+(cd "$INSTALL_DIR" && java -jar MinecraftCluster.jar install-tools)
 
 # 5. Create Desktop Entry (.desktop)
 echo ""

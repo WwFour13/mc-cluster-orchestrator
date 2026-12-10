@@ -52,17 +52,22 @@ public class GitHubUpdateChecker {
             boolean isNewer = isNewerVersion(currentVersion, cleanTag);
 
             String downloadUrl = null;
-            // Parse asset browser_download_url for ServerLauncher.jar
-            Pattern p = Pattern.compile("\"browser_download_url\":\\s*\"(https://[^\"]+ServerLauncher\\.jar)\"");
+            // Prefer MinecraftCluster.jar, falling back to legacy ServerLauncher.jar or any JAR asset
+            Pattern p = Pattern.compile("\"browser_download_url\":\\s*\"(https://[^\"]+MinecraftCluster\\.jar)\"");
             Matcher m = p.matcher(body);
             if (m.find()) {
                 downloadUrl = m.group(1);
             } else {
-                // Fallback to any jar asset
-                Pattern anyJar = Pattern.compile("\"browser_download_url\":\\s*\"(https://[^\"]+\\.jar)\"");
-                Matcher jm = anyJar.matcher(body);
-                if (jm.find()) {
-                    downloadUrl = jm.group(1);
+                Pattern legacy = Pattern.compile("\"browser_download_url\":\\s*\"(https://[^\"]+ServerLauncher\\.jar)\"");
+                Matcher lm = legacy.matcher(body);
+                if (lm.find()) {
+                    downloadUrl = lm.group(1);
+                } else {
+                    Pattern anyJar = Pattern.compile("\"browser_download_url\":\\s*\"(https://[^\"]+\\.jar)\"");
+                    Matcher jm = anyJar.matcher(body);
+                    if (jm.find()) {
+                        downloadUrl = jm.group(1);
+                    }
                 }
             }
 
@@ -97,7 +102,7 @@ public class GitHubUpdateChecker {
         if (downloadUrl == null) throw new IllegalArgumentException("Download URL is missing");
 
         Path updateFile = Files.isDirectory(targetLocation)
-                ? targetLocation.resolve("ServerLauncher.jar.update")
+                ? targetLocation.resolve("MinecraftCluster.jar.update")
                 : targetLocation;
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(downloadUrl))

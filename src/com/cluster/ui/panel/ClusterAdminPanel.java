@@ -459,11 +459,20 @@ public final class ClusterAdminPanel {
     public void generateAndDisplayInviteToken() {
         try {
             Path cfg = ctx.rootDir.resolve("config.json");
-            if (!Files.exists(cfg)) return;
+            if (!Files.exists(cfg)) {
+                adminInviteKeyField.setText("");
+                if (settingsInviteTokenMirror != null) settingsInviteTokenMirror.accept("");
+                return;
+            }
             String json = Files.readString(cfg);
             String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
             String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
             String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
+            if (bucket == null || bucket.isEmpty() || keyId == null || keyId.isEmpty() || appKey == null || appKey.isEmpty()) {
+                adminInviteKeyField.setText("");
+                if (settingsInviteTokenMirror != null) settingsInviteTokenMirror.accept("");
+                return;
+            }
             int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 10);
             String bw = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
             if (bw == null || bw.isEmpty()) bw = "10M";

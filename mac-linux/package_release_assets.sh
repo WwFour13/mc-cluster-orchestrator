@@ -23,11 +23,14 @@ case "$platform" in
 esac
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-server_dir="$root_dir/minecraft-server"
+server_dir="$root_dir/dist"
+if [[ ! -d "$server_dir" && -d "$root_dir/minecraft-server" ]]; then
+    server_dir="$root_dir/minecraft-server"
+fi
 output_dir="${2:-$root_dir/out/release}"
 
-if [[ ! -f "$server_dir/ServerLauncher.jar" ]]; then
-    echo "Required build output not found: $server_dir/ServerLauncher.jar" >&2
+if [[ ! -f "$server_dir/MinecraftCluster.jar" ]]; then
+    echo "Required build output not found: $server_dir/MinecraftCluster.jar" >&2
     exit 1
 fi
 if [[ ! -f "$server_dir/plugins/ClusterGuard.jar" ]]; then
@@ -50,7 +53,7 @@ trap 'rm -rf "$stage_dir" "$verify_dir"' EXIT
 
 target_dir="$stage_dir/Minecraft-Cluster"
 mkdir -p "$target_dir"
-cp "$server_dir/ServerLauncher.jar" "$target_dir/"
+cp "$server_dir/MinecraftCluster.jar" "$target_dir/"
 
 if [[ "$platform" == "macos" ]]; then
     cp "$root_dir/templates/mac-linux/LAUNCH_ORCHESTRATOR.command" "$target_dir/"

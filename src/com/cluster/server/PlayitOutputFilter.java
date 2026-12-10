@@ -12,6 +12,9 @@ public final class PlayitOutputFilter {
     public boolean shouldLog(String line) {
         if (line == null || line.isBlank()) return true;
         String normalized = line.trim().toLowerCase(Locale.ROOT);
+        if (normalized.contains("loading secret file_path=")) {
+            return false;
+        }
         if (isPlayitErrorLine(normalized)) {
             return true;
         }

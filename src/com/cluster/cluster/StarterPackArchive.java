@@ -261,6 +261,7 @@ public final class StarterPackArchive {
                     || "rclone-filter.txt".equals(segment)
                     || "admin-dist-filter.txt".equals(segment)
                     || "minecraftcluster.exe".equals(segment)
+                    || "minecraftcluster.jar".equals(segment)
                     || "serverlauncher.jar".equals(segment)) {
                 return true;
             }
@@ -319,6 +320,7 @@ public final class StarterPackArchive {
                         || "rclone-filter.txt".equals(segment)
                         || "admin-dist-filter.txt".equals(segment)
                         || "minecraftcluster.exe".equals(segment)
+                        || "minecraftcluster.jar".equals(segment)
                         || "serverlauncher.jar".equals(segment)) {
                     String prefix = i == 0 ? "" : String.join("/", Arrays.copyOf(segments, i));
                     markerPrefixes.add(prefix);
@@ -566,17 +568,20 @@ public final class StarterPackArchive {
                 }
 
                 // Stage a JAR update beside the running JAR. The existing launcher startup
-                // applies ServerLauncher.jar.update after the process exits.
-                if ("ServerLauncher.jar".equalsIgnoreCase(name)) {
+                // applies *.jar.update after the process exits.
+                if ("MinecraftCluster.jar".equalsIgnoreCase(name) || "ServerLauncher.jar".equalsIgnoreCase(name)) {
+                    String updateFileName = "ServerLauncher.jar".equalsIgnoreCase(name)
+                            ? "ServerLauncher.jar.update"
+                            : "MinecraftCluster.jar.update";
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     int read;
                     while ((read = zis.read(buf)) != -1) {
                         baos.write(buf, 0, read);
                     }
-                    Path stagedJar = rootDir.resolve("ServerLauncher.jar.update");
+                    Path stagedJar = rootDir.resolve(updateFileName);
                     Files.write(stagedJar, baos.toByteArray(),
                             StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-                    logger.accept("[Co-host Sync] Staged launcher JAR for next restart: ServerLauncher.jar.update");
+                    logger.accept("[Co-host Sync] Staged launcher JAR for next restart: " + updateFileName);
                     zis.closeEntry();
                     continue;
                 }

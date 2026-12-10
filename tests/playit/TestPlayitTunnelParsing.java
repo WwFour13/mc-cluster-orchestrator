@@ -1,7 +1,12 @@
 import com.cluster.server.PlayitOutputFilter;
 import com.cluster.server.PlayitService;
+import com.cluster.ui.ClusterStatusPoller;
+import com.cluster.ui.GuiContext;
+import com.cluster.ui.panel.DashboardPanel;
 import com.cluster.util.ClusterUtils;
 
+import javax.swing.SwingUtilities;
+import java.awt.GraphicsEnvironment;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -101,6 +106,141 @@ public class TestPlayitTunnelParsing {
                     "Repeated reporting of the same tunnel address should be suppressed");
             assertTrue(outputFilter.shouldLog("[playit] Tunnel disconnected: example-node.play.gg"),
                     "Tunnel errors and connection changes must remain visible");
+
+            // --- TEST 6: Cross-cluster Playit address isolation & UI reset ---
+            Path clusterA = tempDir.resolve("cluster-a");
+            Path clusterB = tempDir.resolve("cluster-b");
+            Files.createDirectories(clusterA);
+            Files.createDirectories(clusterB);
+            Files.writeString(clusterA.resolve("config.json"),
+                    "{\"b2_bucket\":\"bucket-a\",\"server_address\":\"alpha-node.tun.ply.gg:41001\"}\n",
+                    StandardCharsets.UTF_8);
+            Files.writeString(clusterB.resolve("config.json"),
+                    "{\"b2_bucket\":\"bucket-b\"}\n",
+                    StandardCharsets.UTF_8);
+
+            assertEquals(ClusterStatusPoller.resolveDynamicServerAddress(clusterA),
+                    "alpha-node.tun.ply.gg:41001",
+                    "Cluster A must resolve its configured Playit address");
+            assertEquals(ClusterStatusPoller.resolveDynamicServerAddress(clusterB),
+                    "Connecting...",
+                    "Unconfigured Cluster B must not inherit Cluster A's address");
+            assertTrue(PlayitService.resolvePlayitAddressFromToml(clusterB) == null,
+                    "Cluster B without local playit.toml must return null");
+            assertTrue(DashboardPanel.isConfiguredAddress("alpha-node.tun.ply.gg:41001"),
+                    "Configured tunnel endpoint must count as valid");
+            assertTrue(!DashboardPanel.isConfiguredAddress("Connecting...")
+                    && !DashboardPanel.isConfiguredAddress("")
+                    && !DashboardPanel.isConfiguredAddress(DashboardPanel.UNASSIGNED_ADDRESS_PLACEHOLDER),
+                    "Placeholders and empty strings must not count as configured endpoints");
+
+            if (!GraphicsEnvironment.isHeadless()) {
+                GuiContext testCtx = new GuiContext(null, clusterA, null);
+                try {
+                    final DashboardPanel[] holder = new DashboardPanel[1];
+                    SwingUtilities.invokeAndWait(() -> {
+                        DashboardPanel dash = new DashboardPanel(testCtx);
+                        testCtx.ipAddressSetter = dash::setIpAddress;
+                        dash.setIpAddress("alpha-node.tun.ply.gg:41001");
+                        assertEquals(dash.getIpAddressText(), "alpha-node.tun.ply.gg:41001",
+                                "Dashboard should display Cluster A's IP before switch");
+                        assertTrue(dash.isCopyIpEnabled(), "Copy IP should be enabled for real endpoint");
+                        holder[0] = dash;
+                    });
+                    // Switching to Cluster B must clear Cluster A's IP immediately and never retain "Connecting..."
+                    testCtx.activateClusterWorkspace(clusterB, false);
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertEquals(holder[0].getIpAddressText(), DashboardPanel.UNASSIGNED_ADDRESS_PLACEHOLDER,
+                                "Switching to unconfigured Cluster B must clear Cluster A's stale Playit IP");
+                        assertTrue(!holder[0].isCopyIpEnabled(), "Copy IP should be disabled when unassigned");
+                        holder[0].setIpAddress("Connecting...");
+                        assertEquals(holder[0].getIpAddressText(), DashboardPanel.UNASSIGNED_ADDRESS_PLACEHOLDER,
+                                "Setting Connecting... placeholder must normalize to Not assigned yet");
+                    });
+                } finally {
+                    testCtx.workerPool.shutdownNow();
+                }
+            }
+
+            // --- TEST 7: Per-cluster Playit secret isolation & legacy EXE cross-compatibility ---
+            Path installDir = tempDir.resolve("installed-app");
+            Path globalPlayitDir = tempDir.resolve("global-playit-gg");
+            Path globalSecret = globalPlayitDir.resolve("playit.toml");
+            Files.createDirectories(installDir);
+            Files.createDirectories(globalPlayitDir);
+            Files.writeString(globalSecret, "secret_key = \"legacy-global-secret-value\"\n", StandardCharsets.UTF_8);
+
+            // 7a. New non-portable cluster must stay isolated (never inherit global secret)
+            Path freshCluster = tempDir.resolve("Cluster With Spaces");
+            Files.createDirectories(freshCluster);
+            Files.writeString(freshCluster.resolve("config.json"),
+                    "{\"b2_bucket\":\"fresh-bucket\"}\n", StandardCharsets.UTF_8);
+            Path resolvedFreshSecret = PlayitService.prepareClusterSecretPath(
+                    freshCluster, mockPlayitBin.toString(), installDir, List.of(), globalSecret);
+            assertEquals(resolvedFreshSecret, freshCluster.resolve("playit.toml").toAbsolutePath().normalize(),
+                    "Fresh cluster must bind to its own playit.toml path");
+            assertTrue(!Files.exists(resolvedFreshSecret),
+                    "Fresh cluster must NOT copy legacy global secret");
+            List<String> freshCmd = PlayitService.buildPlayitStartCommand(mockPlayitBin.toString(), resolvedFreshSecret);
+            assertEquals(freshCmd.size(), 5, "Playit start command must pass --secret_path and -s stdout flag cleanly");
+            assertEquals(freshCmd.get(1), "--secret_path", "Second arg must be --secret_path");
+            assertEquals(freshCmd.get(2), resolvedFreshSecret.toString(), "Third arg must preserve cluster secret path with spaces");
+            assertEquals(freshCmd.get(3), "-s", "Fourth arg must enable line-buffered stdout logging (-s)");
+            assertEquals(freshCmd.get(4), "start", "Final arg must be start");
+
+            // 7b. Legacy portable server folder (EXE running in actual server folder) migrates non-destructively
+            Path legacyPortableCluster = tempDir.resolve("legacy-server-folder");
+            Files.createDirectories(legacyPortableCluster);
+            Files.writeString(legacyPortableCluster.resolve("config.json"),
+                    "{\"b2_bucket\":\"legacy-bucket\"}\n", StandardCharsets.UTF_8);
+            Path migratedSecret = PlayitService.prepareClusterSecretPath(
+                    legacyPortableCluster, mockPlayitBin.toString(), legacyPortableCluster, List.of(freshCluster), globalSecret);
+            assertEquals(migratedSecret, legacyPortableCluster.resolve("playit.toml").toAbsolutePath().normalize(),
+                    "Legacy folder must resolve local playit.toml");
+            assertTrue(Files.isRegularFile(migratedSecret),
+                    "Legacy portable folder must non-destructively copy global secret to local playit.toml");
+            assertTrue(Files.isRegularFile(globalSecret),
+                    "Global playit.toml must remain intact so legacy EXEs remain compatible");
+
+            // 7c. Once migrated, another cluster (even portable) must NOT also copy the already-claimed global secret
+            Path secondPortableCluster = tempDir.resolve("second-portable-folder");
+            Files.createDirectories(secondPortableCluster);
+            Files.writeString(secondPortableCluster.resolve("config.json"),
+                    "{\"b2_bucket\":\"second-bucket\"}\n", StandardCharsets.UTF_8);
+            Path secondSecret = PlayitService.prepareClusterSecretPath(
+                    secondPortableCluster, mockPlayitBin.toString(), secondPortableCluster,
+                    List.of(legacyPortableCluster, freshCluster), globalSecret);
+            assertTrue(!Files.exists(secondSecret),
+                    "Second cluster must never copy global secret once another cluster already owns it");
+
+            // 7d. Legacy installed workspace (has logs/latest.log + server_address) migrates only when unowned
+            Path legacyInstalledCluster = tempDir.resolve("legacy-installed-folder");
+            Files.createDirectories(legacyInstalledCluster.resolve("logs"));
+            Files.writeString(legacyInstalledCluster.resolve("config.json"),
+                    "{\"b2_bucket\":\"legacy-inst\",\"server_address\":\"legacy-node.tun.ply.gg:12345\"}\n",
+                    StandardCharsets.UTF_8);
+            Files.writeString(legacyInstalledCluster.resolve("logs").resolve("latest.log"),
+                    "[Server] Starting\n", StandardCharsets.UTF_8);
+            Path migratedInstalled = PlayitService.prepareClusterSecretPath(
+                    legacyInstalledCluster, mockPlayitBin.toString(), installDir, List.of(), globalSecret);
+            assertTrue(Files.isRegularFile(migratedInstalled),
+                    "Unowned legacy installed cluster with local logs + server_address must migrate cleanly");
+
+            // 7e. Claim URL extraction & filter suppression of loading-secret line in -s stdout mode
+            String claimLine = "\u001B[32m2026-12-09T22:16:03Z INFO playit_cli::ui: Visit link to setup https://playit.gg/claim/0095c2616e\u001B[0m";
+            assertTrue(PlayitService.isPlayitClaimPromptLine(claimLine),
+                    "Playit claim URL line with ANSI/timestamp must be recognized");
+            assertEquals(PlayitService.extractPlayitClaimUrl(claimLine),
+                    "https://playit.gg/claim/0095c2616e",
+                    "Claim URL must extract cleanly without ANSI escapes");
+            assertTrue(!outputFilter.shouldLog("2026-12-09T22:16:03Z INFO playit_cli::playit_secret: loading secret file_path=C:\\test\\playit.toml"),
+                    "Noisy secret path loading log line must be suppressed from console output");
+            assertTrue(ClusterStatusPoller.extractDetectedServerAddress(claimLine) == null,
+                    "Playit claim URL must never be saved as server_address");
+            assertEquals(ClusterStatusPoller.extractDetectedServerAddress(
+                    "\u001B[32mfound minecraft java tunnel: sample-cluster.tun.ply.gg:59293\u001B[0m"),
+                    "sample-cluster.tun.ply.gg:59293",
+                    "Detected Playit tunnel endpoint must strip ANSI and extract cleanly");
 
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 

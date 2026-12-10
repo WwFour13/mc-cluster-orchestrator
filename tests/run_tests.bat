@@ -15,7 +15,7 @@ if not exist "tests\bin" mkdir "tests\bin"
 
 echo [Compiling Test Harnesses] Compiling domain-separated test classes...
 dir /b /s "src\*.java" > "tests\bin\sources.txt"
-javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;tests\common;tests\local;tests\backblaze;tests\playit;src" -d "tests\bin" @"tests\bin\sources.txt" ^
+javac --release 21 -encoding UTF-8 -cp "tests\common;tests\local;tests\backblaze;tests\playit;src" -d "tests\bin" @"tests\bin\sources.txt" ^
   tests\common\*.java ^
   tests\local\*.java ^
   tests\backblaze\*.java ^
@@ -91,7 +91,7 @@ if !FAILED_COUNT! equ 0 (
 :run_test
 set TEST_CLASS=%1
 set TEST_NAME=%~2
-java -cp "tests\bin;minecraft-server\ServerLauncher.jar" %TEST_CLASS%
+java -cp "tests\bin" %TEST_CLASS%
 if !ERRORLEVEL! equ 0 (
     set /a PASSED_COUNT+=1
 ) else (

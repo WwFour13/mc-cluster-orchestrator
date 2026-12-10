@@ -31,12 +31,12 @@ namespace MinecraftCluster
                 // 1. Apply pending runtime update if present
                 ApplyPendingUpdate(baseDir);
 
-                // 2. Locate ServerLauncher.jar
-                string jarPath = Path.Combine(baseDir, "ServerLauncher.jar");
+                // 2. Locate MinecraftCluster.jar
+                string jarPath = Path.Combine(baseDir, "MinecraftCluster.jar");
                 if (!File.Exists(jarPath))
                 {
                     MessageBox.Show(
-                        "ServerLauncher.jar was not found in:\n" + baseDir + "\n\n" +
+                        "MinecraftCluster.jar was not found in:\n" + baseDir + "\n\n" +
                         "Please ensure all cluster files were extracted properly.",
                         "Minecraft Cluster Error",
                         MessageBoxButtons.OK,
@@ -106,7 +106,7 @@ namespace MinecraftCluster
                         int exitCode = proc.ExitCode;
 
                         // Exit Code 100 is the orchestrator's designated self-update trigger
-                        if (exitCode == 100 || File.Exists(Path.Combine(baseDir, "ServerLauncher.jar.update")))
+                        if (exitCode == 100 || File.Exists(Path.Combine(baseDir, "MinecraftCluster.jar.update")))
                         {
                             Thread.Sleep(500); // Allow file handles to release
                             continue;          // Loop and apply the update
@@ -140,8 +140,8 @@ namespace MinecraftCluster
 
         private static void ApplyPendingUpdate(string baseDir)
         {
-            string updateJar = Path.Combine(baseDir, "ServerLauncher.jar.update");
-            string targetJar = Path.Combine(baseDir, "ServerLauncher.jar");
+            string updateJar = Path.Combine(baseDir, "MinecraftCluster.jar.update");
+            string targetJar = Path.Combine(baseDir, "MinecraftCluster.jar");
 
             if (File.Exists(updateJar))
             {

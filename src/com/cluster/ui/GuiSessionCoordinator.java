@@ -23,11 +23,14 @@ import com.cluster.util.ToolDownloader;
 
 import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
+import java.awt.Desktop;
+import java.awt.GraphicsEnvironment;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -358,7 +361,7 @@ public final class GuiSessionCoordinator {
                             CloudLockManager.writeLockFile(lockPath, localHost);
                             CloudLockManager.renewHostingLease(activeRoot, finalRclone, finalB2, localHost);
                         } catch (Exception ignored) {}
-                    }, 0, heartbeatSec, TimeUnit.SECONDS);
+                    }, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
                 }
 
                 // Milestone 3: World Sync, Admin Distribution & Mandatory Core Binary Verification
@@ -374,8 +377,6 @@ public final class GuiSessionCoordinator {
                     CloudGenerationResult cloudCheck = ClusterManifest.checkCloudGeneration(activeRoot, rclone, b2Target);
                     if (cloudCheck.status() != CloudGenerationResult.Status.OK && cloudCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
                         dashboard.appendConsoleLog("[SPLIT-BRAIN GUARD] Cloud check failed: " + cloudCheck.detailMessage());
-                        CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                        Files.deleteIfExists(lockPath);
                         abortLaunch("CLOUD STATE INDETERMINATE (LAUNCH BLOCKED)\n\n" +
                                 "The orchestrator cannot verify the remote cloud state:\n" +
                                 "Reason: " + cloudCheck.detailMessage() + "\n\n" +
@@ -397,13 +398,9 @@ public final class GuiSessionCoordinator {
                     } else {
                         double estMb = CloudSyncService.estimateEgressMb(activeRoot, rclone, b2Target, cloudGen);
                         dashboard.appendConsoleLog(String.format("[B2 Sync] Cloud sync volume: %.1f MB estimated.", estMb));
-                        if (estMb > 600.0 || (estMb > 0 && ClusterUtils.isWorldEmpty(activeRoot))) {
-                            CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                            Files.deleteIfExists(lockPath);
-                            abortLaunch(String.format("LARGE CLOUD DOWNLOAD BLOCKED (%.1f MB)\n\n" +
-                                    "This download would consume over 60%% of the cluster's daily free bandwidth.\n" +
-                                    "To prevent locking out the cluster, automatic cloud download is restricted.\n\n" +
-                                    "Workaround: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with zero cloud egress.", estMb));
+                        String egressBlockReason = CloudSyncService.getBlockedEgressReason(activeRoot, estMb);
+                        if (egressBlockReason != null) {
+                            abortLaunch(egressBlockReason);
                             return;
                         } else if (estMb >= 350.0) {
                             final double finalEst = estMb;
@@ -417,8 +414,6 @@ public final class GuiSessionCoordinator {
                                         "Cloud Bandwidth Advisory", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE));
                             } catch (Exception ignored) {}
                             if (userChoice[0] != JOptionPane.YES_OPTION) {
-                                CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                                Files.deleteIfExists(lockPath);
                                 abortLaunch("Launch cancelled by user to preserve cloud download bandwidth.");
                                 return;
                             }
@@ -428,8 +423,6 @@ public final class GuiSessionCoordinator {
                         boolean syncOk = CloudSyncService.pullFromB2(activeRoot, rclone, b2Target, staleMin, true, cloudGen, estMb);
                         if (!syncOk) {
                             dashboard.appendConsoleLog("[ABORT] World synchronization failed.");
-                            CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                            Files.deleteIfExists(lockPath);
                             abortLaunch("WORLD SYNCHRONIZATION FAILED (LAUNCH BLOCKED)\n\n" +
                                     "Could not complete incremental sync with Backblaze B2.\n" +
                                     "Launch has been halted to prevent hosting an out-of-sync local world.");
@@ -443,8 +436,6 @@ public final class GuiSessionCoordinator {
                     dashboard.updateMilestoneStep(2, "3. Verifying Core JAR...", ClusterTheme.COLOR_AMBER, 70);
                     boolean coreSynced = CloudSyncService.ensureCoreBinarySynchronized(activeRoot, rclone, b2Target, cloudCheck, dashboard::appendConsoleLog);
                     if (!coreSynced) {
-                        CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                        Files.deleteIfExists(lockPath);
                         abortLaunch("SERVER CORE SYNCHRONIZATION FAILED (LAUNCH BLOCKED)\n\n" +
                                 "Could not acquire or SHA-256 verify bin/core.dat matching the cluster manifest.\n" +
                                 "Launch has been halted so this node does not run an incompatible or outdated Minecraft core.");
@@ -463,10 +454,6 @@ public final class GuiSessionCoordinator {
                 WorldStructureValidationResult structCheck = CloudSyncService.validateWorldStructureForSync(activeRoot);
                 if (!structCheck.valid()) {
                     dashboard.appendConsoleLog("[STRUCTURE GUARD] " + structCheck.detailedMessage());
-                    if (!isEmergency && b2Target != null) {
-                        CloudLockManager.releaseCloudLock(activeRoot, rclone, b2Target);
-                    }
-                    Files.deleteIfExists(lockPath);
                     abortLaunch("UNSYNCED DIRECTORY OR DIMENSION STRUCTURE (LAUNCH BLOCKED)\n\n" + structCheck.detailedMessage());
                     return;
                 }
@@ -476,7 +463,8 @@ public final class GuiSessionCoordinator {
                 if (playitBin != null) {
                     dashboard.appendConsoleLog("[Playit Sidecar] Launching Anycast tunnel agent...");
                     try {
-                        ProcessBuilder pb = new ProcessBuilder(playitBin, "start");
+                        Path clusterSecret = PlayitService.prepareClusterSecretPath(activeRoot, playitBin);
+                        ProcessBuilder pb = new ProcessBuilder(PlayitService.buildPlayitStartCommand(playitBin, clusterSecret));
                         pb.directory(activeRoot.toFile());
                         pb.redirectErrorStream(true);
                         ctx.activePlayitProcess = pb.start();
@@ -489,13 +477,24 @@ public final class GuiSessionCoordinator {
                         Process startedPlayitProcess = ctx.activePlayitProcess;
                         ctx.workerPool.submit(() -> {
                             PlayitOutputFilter outputFilter = new PlayitOutputFilter();
+                            boolean claimNoticeLogged = false;
                             try (BufferedReader pr = new BufferedReader(new InputStreamReader(startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                                 String pline;
                                 while ((pline = pr.readLine()) != null) {
-                                    poller.checkLineForServerAddress(pline);
+                                    String cleanLine = PlayitService.stripAnsi(pline);
+                                    poller.checkLineForServerAddress(cleanLine);
                                     PlayitService.logPlayitOutputLine(activeRoot, outputFilter, pline);
-                                    if (outputFilter.shouldLog(pline)) {
-                                        dashboard.appendConsoleLog("[PlayIt] " + pline);
+                                    if (!cleanLine.isEmpty() && outputFilter.shouldLog(cleanLine)) {
+                                        dashboard.appendConsoleLog("[PlayIt] " + cleanLine);
+                                    }
+                                    String claimUrl = PlayitService.extractPlayitClaimUrl(cleanLine);
+                                    if (!claimNoticeLogged && (claimUrl != null || PlayitService.isPlayitClaimPromptLine(cleanLine))) {
+                                        claimNoticeLogged = true;
+                                        dashboard.appendConsoleLog("[Playit Sidecar] Claim link ready for this server (" + clusterSecret.getFileName() + ")"
+                                                + (claimUrl != null ? ": " + claimUrl : "."));
+                                        if (claimUrl != null && !GraphicsEnvironment.isHeadless()) {
+                                            SwingUtilities.invokeLater(() -> showPlayitClaimPromptDialog(claimUrl, clusterSecret));
+                                        }
                                     }
                                 }
                             } catch (IOException e) {
@@ -538,7 +537,7 @@ public final class GuiSessionCoordinator {
                                 CloudLockManager.renewHostingLease(activeRoot, finalRclone, finalB2, localHost);
                             }
                         } catch (Exception ignored) {}
-                    }, 0, heartbeatSec, TimeUnit.SECONDS);
+                    }, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
                 }
 
                 if (finalB2 != null && !finalB2.isEmpty()) {
@@ -704,7 +703,10 @@ public final class GuiSessionCoordinator {
         dashboard.appendConsoleLog("[Step 5/5] Backing up final world state and releasing cloud lock...");
         boolean emergencySession = EmergencyModeFileState.isMarkerActive(activeRoot);
         dashboard.appendConsoleLog("[B2 Sync] Pushing and verifying the final world snapshot...");
-        if (ctx.heartbeatScheduler != null) ctx.heartbeatScheduler.shutdownNow();
+        if (ctx.heartbeatScheduler != null) {
+            ctx.heartbeatScheduler.shutdownNow();
+            try { ctx.heartbeatScheduler.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+        }
 
         if (ctx.activePlayitProcess != null && ctx.activePlayitProcess.isAlive()) {
             try {
@@ -791,6 +793,7 @@ public final class GuiSessionCoordinator {
         ctx.isServerStopping = false;
         if (ctx.heartbeatScheduler != null && !ctx.heartbeatScheduler.isShutdown()) {
             ctx.heartbeatScheduler.shutdownNow();
+            try { ctx.heartbeatScheduler.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
         }
         if (ctx.activePlayitProcess != null && ctx.activePlayitProcess.isAlive()) {
             try {
@@ -822,12 +825,17 @@ public final class GuiSessionCoordinator {
         ctx.activeMcStdin = null;
         ServerKiller.clearActiveRuntimeProcesses();
         String lockIdToRelease = CloudLockManager.getActiveLockId();
-        if (lockIdToRelease != null && !lockIdToRelease.isEmpty()) {
-            Future<?> releaseFuture = ctx.workerPool.submit(() -> releaseActiveCloudLockSync(activeRoot, lockIdToRelease));
-            if (waitForLockRelease) {
-                try {
-                    releaseFuture.get(8, TimeUnit.SECONDS);
-                } catch (Exception ignored) {}
+        boolean holdEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
+        if (lockIdToRelease != null && !lockIdToRelease.isEmpty() && !holdEmergency && !ctx.launchLeaseLost.get()) {
+            if (!SwingUtilities.isEventDispatchThread()) {
+                releaseActiveCloudLockSync(activeRoot, lockIdToRelease);
+            } else {
+                Future<?> releaseFuture = ctx.workerPool.submit(() -> releaseActiveCloudLockSync(activeRoot, lockIdToRelease));
+                if (waitForLockRelease) {
+                    try {
+                        releaseFuture.get(8, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {}
+                }
             }
         } else {
             try {
@@ -864,6 +872,37 @@ public final class GuiSessionCoordinator {
                 }
             }
         } catch (Exception ignored) {}
+    }
+
+    private void showPlayitClaimPromptDialog(String claimUrl, Path clusterSecret) {
+        String[] options = {"Open Claim Link", "Copy Link", "Dismiss"};
+        int choice = JOptionPane.showOptionDialog(
+                ctx.frame,
+                "This cluster needs a first-time Playit tunnel setup (saved to " + clusterSecret.getFileName() + ").\n\n"
+                        + "Claim URL:\n" + claimUrl + "\n\n"
+                        + "Open this link in your browser and claim the agent to assign a dedicated server address.\n"
+                        + "Minecraft will continue booting in the background.",
+                "Playit Tunnel Setup",
+                JOptionPane.DEFAULT_OPTION,
+                JOptionPane.INFORMATION_MESSAGE,
+                null,
+                options,
+                options[0]
+        );
+        if (choice == 0) {
+            try {
+                if (Desktop.isDesktopSupported()) {
+                    Desktop.getDesktop().browse(URI.create(claimUrl));
+                }
+            } catch (Exception ex) {
+                ClusterTheme.copyToClipboard(claimUrl);
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Could not launch your browser automatically. Claim URL copied to clipboard:\n" + claimUrl,
+                        "Playit Claim Link", JOptionPane.INFORMATION_MESSAGE);
+            }
+        } else if (choice == 1) {
+            ClusterTheme.copyToClipboard(claimUrl);
+        }
     }
 
     public void handleWindowClose() {

@@ -5,7 +5,7 @@ Minecraft Cluster Orchestrator is original orchestration software licensed under
 **Source Repository vs. Pre-Built Release Bundles:**
 * **Source Repository (Git)**: Tracks only original source code, build/packaging scripts, and templates; no third-party service backends, Minecraft game assets, or external runtime binaries are committed to Git.
 * **Release Archives**: Release ZIPs contain **zero third-party binaries** (`LICENSE`, `THIRD-PARTY-NOTICES.md`, templates, and first-party launchers/plugins only). External helper binaries (`rclone` / `rclone.exe`, and `playit` / `playit.exe` on Windows/Linux) plus `core.dat` (PaperMC / Minecraft server core) are fetched dynamically on demand with SHA-256 verification during installation / first launch (`playit` on macOS resolves from `bin/` or system `PATH`).
-* **Local Co-Host Sync Packs**: Lean peer-to-peer sync ZIPs exported via `StarterPackArchive` (`exportStarterPack`) never bundle `rclone`, `playit`, `ServerLauncher.jar`, or official Paper `core.dat`; they bundle `bin/core.dat` only for custom non-Paper cores.
+* **Local Co-Host Sync Packs**: Lean peer-to-peer sync ZIPs exported via `StarterPackArchive` (`exportStarterPack`) never bundle `rclone`, `playit`, `MinecraftCluster.jar`, `ServerLauncher.jar`, or official Paper `core.dat`; they bundle `bin/core.dat` only for custom non-Paper cores.
 * **No Re-Licensing**: Provisioning, bundling custom server cores, or invoking external binaries or APIs does **not** re-license them under this project's MIT License. Every third-party tool, runtime core, and cloud/tunnel service remains governed exclusively by its own upstream license and Terms of Service, provided on an "AS-IS" basis without warranty from this project.
 
 ---

@@ -4,19 +4,56 @@ import subprocess
 import sys
 import time
 
+def resolve_cluster_dirs():
+    dirs = []
+    registry_path = os.path.join(os.path.expanduser("~"), ".minecraft-cluster", "clusters.json")
+    if os.path.isfile(registry_path):
+        try:
+            with open(registry_path, "r", encoding="utf-8") as f:
+                reg = json.load(f)
+            active_id = reg.get("active_cluster", "")
+            for entry in reg.get("clusters", []):
+                p = entry.get("path", "")
+                if p and entry.get("id", "") == active_id:
+                    dirs.insert(0, p)
+                elif p:
+                    dirs.append(p)
+            storage_root = reg.get("storage_root", "")
+            if storage_root and os.path.isdir(storage_root):
+                for name in sorted(os.listdir(storage_root)):
+                    full = os.path.join(storage_root, name)
+                    if os.path.isdir(full) and full not in dirs:
+                        dirs.append(full)
+        except Exception:
+            pass
+    for base in (
+        os.path.abspath(os.path.join(os.getcwd(), "..", "MinecraftClusters")),
+        os.path.join(os.path.expanduser("~"), "MinecraftClusters"),
+        os.path.abspath("MinecraftClusters"),
+    ):
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                full = os.path.join(base, name)
+                if os.path.isdir(full) and full not in dirs:
+                    dirs.append(full)
+    for fallback in ("minecraft-server", "."):
+        if fallback not in dirs:
+            dirs.append(fallback)
+    return dirs
+
 def main():
     print("=" * 80)
     print("      MC CLUSTER BACKEND PROBE - PRODUCTION B2/S3 VERIFICATION")
     print("=" * 80)
 
+    cluster_dirs = resolve_cluster_dirs()
+
     # 1. Resolve config.json
     cfg_candidates = []
     if len(sys.argv) > 1:
         cfg_candidates.append(sys.argv[1])
-    cfg_candidates.extend([
-        os.path.join("minecraft-server", "config.json"),
-        "config.json"
-    ])
+    for d in cluster_dirs:
+        cfg_candidates.append(os.path.join(d, "config.json"))
     cfg_path = None
     for c in cfg_candidates:
         if os.path.exists(c):
@@ -24,7 +61,7 @@ def main():
             break
 
     if not cfg_path:
-        print("[ERROR] config.json not found in 'minecraft-server/' or current directory.")
+        print("[ERROR] config.json not found in active cluster registry, MinecraftClusters/, 'minecraft-server/', or current directory.")
         sys.exit(1)
 
     print(f"[1/5] Reading credentials from: {os.path.abspath(cfg_path)}")
@@ -68,12 +105,17 @@ def main():
     print(f"  • S3 Endpoint:     {endpoint}")
 
     # 3. Locate rclone
-    rclone_candidates = [
-        os.path.join("minecraft-server", "bin", "rclone.exe"),
+    rclone_candidates = []
+    for d in cluster_dirs:
+        rclone_candidates.append(os.path.join(d, "bin", "rclone.exe"))
+        rclone_candidates.append(os.path.join(d, "bin", "rclone"))
+    rclone_candidates.extend([
+        os.path.join("dist", "bin", "rclone.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "MinecraftCluster", "bin", "rclone.exe"),
         os.path.join("bin", "rclone.exe"),
         "rclone.exe",
         "rclone"
-    ]
+    ])
     rclone_bin = None
     for r in rclone_candidates:
         if os.path.exists(r):

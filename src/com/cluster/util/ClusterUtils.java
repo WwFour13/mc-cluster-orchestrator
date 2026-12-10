@@ -40,7 +40,7 @@ public final class ClusterUtils {
                 return f.toPath().toAbsolutePath();
             }
         } catch (Exception ignored) {}
-        return Paths.get("ServerLauncher.jar").toAbsolutePath();
+        return Paths.get("MinecraftCluster.jar").toAbsolutePath();
     }
 
     public static String resolveJava25Binary() {

@@ -11,7 +11,6 @@ if [ -f "$ORCH_DIR/mac-linux/build.sh" ]; then
     bash "$ORCH_DIR/mac-linux/build.sh" || exit 1
 fi
 
-cd "$ORCH_DIR/minecraft-server" || exit 1
 echo ""
 echo "[2/2] Publishing administrative update to Backblaze B2..."
-java -jar ServerLauncher.jar publish-update
+java -jar "$ORCH_DIR/dist/MinecraftCluster.jar" publish-update

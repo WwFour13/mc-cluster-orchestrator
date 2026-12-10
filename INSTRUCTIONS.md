@@ -41,7 +41,7 @@ Download the installer for your operating system from [GitHub Releases](https://
   ```
   On apt-based systems, the installer configures the official Eclipse Temurin repository to install Java 25. Playit is optional; if its download fails, the installer prints the official release asset, destination path, and Linux executable-permission command. The official assets are also available from [Playit v0.15.26](https://github.com/playit-cloud/playit-agent/releases/tag/v0.15.26).
 
-  For manual installation, place the matching Windows/Linux asset in the installed app's `bin` directory beside `ServerLauncher.jar`, naming it `playit.exe` on Windows or `playit` on Linux. Linux users must run `chmod +x` on the binary. The installer prints the exact asset and path for the detected architecture.
+  For manual installation, place the matching Windows/Linux asset in the installed app's `bin` directory beside `MinecraftCluster.jar`, naming it `playit.exe` on Windows or `playit` on Linux. Linux users must run `chmod +x` on the binary. The installer prints the exact asset and path for the detected architecture.
 
 ---
 
@@ -126,7 +126,7 @@ Whenever you install new plugins (e.g. Dynmap, Essentials, DiscordSRV), tweak `s
 2. Click **`☁️ SYNC CONFIGS & PLUGINS`** (Blue Button).
 3. Confirm the prompt.
 4. **What Happens Behind the Scenes**:
-   * Pushes the latest `ServerLauncher.jar` engine to the cloud update channel.
+   * Pushes the latest `MinecraftCluster.jar` engine to the cloud update channel.
    * Uploads all `plugins/`, server configs, and binary definitions to `/dist`.
    * Enforces `min_orchestrator_version` in the cloud manifest.
    * All co-hosts will automatically synchronize these files and software updates prior to their next boot!
@@ -177,23 +177,23 @@ To onboard a new co-host with a large world without consuming Backblaze download
 
 ## 4. Command-Line & Headless Reference
 
-For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `ServerLauncher.jar` provides full command-line control:
+For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `MinecraftCluster.jar` provides full command-line control:
 
 | Command | Action |
 | :--- | :--- |
-| `java -jar ServerLauncher.jar` | Launches the graphical desktop interface (GUI mode). |
-| `java -jar ServerLauncher.jar --cli` | Boots the server in headless CLI mode with console logging. |
-| `java -jar ServerLauncher.jar status` | Inspects live cloud lock, active host name, world generation number, and Anycast tunnel status. |
-| `java -jar ServerLauncher.jar pull` | Pulls the latest world generation from Backblaze B2 with anti-collision checks. |
-| `java -jar ServerLauncher.jar push` | Flushes local world saves, increments the generation counter, and syncs to B2. |
-| `java -jar ServerLauncher.jar publish-update` | Uploads plugins, runtime assets, configs, and the latest orchestrator to `/dist`. |
-| `java -jar ServerLauncher.jar push-launcher` | Uploads the standalone `ServerLauncher.jar` to B2 for co-host auto-updating. |
-| `java -jar ServerLauncher.jar install-tools` | Downloads and SHA-256 verifies missing `rclone` (`v1.75.2`) and attempts `playit` (`v0.15.26`) in `bin/`. Rclone failure stops setup; Playit failure is non-fatal and prints manual installation instructions. |
-| `java -jar ServerLauncher.jar cleanup` | Executes an immediate cloud storage sweep, purging dead historical chunk revisions. |
-| `java -jar ServerLauncher.jar unlock` | Releases stranded local and distributed cloud locks. |
-| `java -jar ServerLauncher.jar remote-stop [reason]` | Dispatches a remote stop signal to the active host. |
-| `java -jar ServerLauncher.jar export-starterpack [path]` | Exports an offline `cohost-starterpack.zip`. |
-| `java -jar ServerLauncher.jar import-starterpack <zip> [dir]` | Imports an offline starter pack into a new cluster workspace. |
+| `java -jar MinecraftCluster.jar` | Launches the graphical desktop interface (GUI mode). |
+| `java -jar MinecraftCluster.jar --cli` | Boots the server in headless CLI mode with console logging. |
+| `java -jar MinecraftCluster.jar status` | Inspects live cloud lock, active host name, world generation number, and Anycast tunnel status. |
+| `java -jar MinecraftCluster.jar pull` | Pulls the latest world generation from Backblaze B2 with anti-collision checks. |
+| `java -jar MinecraftCluster.jar push` | Flushes local world saves, increments the generation counter, and syncs to B2. |
+| `java -jar MinecraftCluster.jar publish-update` | Uploads plugins, runtime assets, configs, and the latest orchestrator to `/dist`. |
+| `java -jar MinecraftCluster.jar push-launcher` | Uploads the standalone `MinecraftCluster.jar` to B2 for co-host auto-updating. |
+| `java -jar MinecraftCluster.jar install-tools` | Downloads and SHA-256 verifies missing `rclone` (`v1.75.2`) and attempts `playit` (`v0.15.26`) in `bin/`. Rclone failure stops setup; Playit failure is non-fatal and prints manual installation instructions. |
+| `java -jar MinecraftCluster.jar cleanup` | Executes an immediate cloud storage sweep, purging dead historical chunk revisions. |
+| `java -jar MinecraftCluster.jar unlock` | Releases stranded local and distributed cloud locks. |
+| `java -jar MinecraftCluster.jar remote-stop [reason]` | Dispatches a remote stop signal to the active host. |
+| `java -jar MinecraftCluster.jar export-starterpack [path]` | Exports an offline `cohost-starterpack.zip`. |
+| `java -jar MinecraftCluster.jar import-starterpack <zip> [dir]` | Imports an offline starter pack into a new cluster workspace. |
 
 ### Finding Orchestrator Runtime Logs
 

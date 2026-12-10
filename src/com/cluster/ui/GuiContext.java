@@ -6,6 +6,7 @@ import com.cluster.cluster.ClusterRegistry;
 import com.cluster.cluster.ClusterToken;
 import com.cluster.server.PlayitService;
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.RuntimeLogger;
 import com.cluster.util.ToolDownloader;
 
 import javax.swing.JFrame;
@@ -78,6 +79,7 @@ public final class GuiContext {
     public volatile Runnable liveRadarRefresher = () -> {};
     public volatile Runnable adminTabRefresher = () -> {};
     public volatile Runnable mainAppViewShower = () -> {};
+    public volatile Runnable onboardingViewShower = () -> {};
     public volatile Consumer<String> tabSwitcher = tab -> {};
     public volatile Consumer<String> lineAddressChecker = line -> {};
     public volatile Runnable stoppingRadarStatusSetter = () -> {};
@@ -187,6 +189,39 @@ public final class GuiContext {
 
     public void showMainAppView() {
         mainAppViewShower.run();
+    }
+
+    public void showOnboardingView() {
+        onboardingViewShower.run();
+    }
+
+    public void activateClusterWorkspace(Path newRoot, boolean refreshRadar) {
+        if (newRoot == null) return;
+        this.rootDir = newRoot;
+        RuntimeLogger.configureRuntimeLogging(this.rootDir);
+        invalidateCloudCache();
+        runOnEdt(() -> {
+            ipAddressSetter.accept("");
+            updateTestLogControls();
+            refreshClusterSelectorItems();
+            hostSubtitleUpdater.run();
+            loadSettingsIntoFields();
+            resetMilestones();
+            showMainAppView();
+            updatePrimaryButtonState();
+        });
+        refreshCloudLockStatus(true);
+        if (refreshRadar) {
+            refreshLiveRadarAsync();
+        }
+    }
+
+    private static void runOnEdt(Runnable task) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
     }
 
     public void showClusterTokenDialog() {

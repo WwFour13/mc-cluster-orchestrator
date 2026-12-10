@@ -29,6 +29,7 @@ import java.nio.file.Paths;
 import javax.swing.BorderFactory;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 import javax.swing.border.EmptyBorder;
@@ -102,6 +103,9 @@ public class ClusterGUI extends JFrame {
         add(masterContainer);
 
         boolean configured = ctx.isConfigured();
+        if (!configured) {
+            onboardingPanel.prepareForDisplay();
+        }
         masterLayout.show(masterContainer, configured ? "VIEW_MAIN_APP" : "VIEW_ONBOARDING");
         statusPoller.startAllPollers(configured);
         Java25SetupDialog.checkJava25OnStartup(ctx);
@@ -130,6 +134,7 @@ public class ClusterGUI extends JFrame {
         ctx.launchServerHandler = sessionCoordinator::launchServerSession;
         ctx.terminateServerHandler = sessionCoordinator::terminateServerSession;
         ctx.mainAppViewShower = () -> masterLayout.show(masterContainer, "VIEW_MAIN_APP");
+        ctx.onboardingViewShower = this::openOnboardingView;
         ctx.tabSwitcher = this::switchTab;
         ctx.tokenDialogHandler = () -> ClusterTokenDialog.show(
                 ctx, () -> masterLayout.show(masterContainer, "VIEW_MAIN_APP"));
@@ -138,6 +143,23 @@ public class ClusterGUI extends JFrame {
         ctx.exportStarterPackHandler = () -> StarterPackDialogs.exportStarterPackAction(ctx);
         ctx.importClusterHandler = () -> StarterPackDialogs.showImportClusterDialog(ctx);
         ctx.postPushExportPrompter = newGen -> StarterPackDialogs.showPostPushExportPrompt(ctx, newGen);
+    }
+
+    private void openOnboardingView() {
+        if (ctx.isServerRunning) {
+            JOptionPane.showMessageDialog(this,
+                    "Cannot add or switch clusters while a server is currently running!\nPlease shut down the server first.",
+                    "Cluster Switcher Locked", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (ctx.coreUpdateInProgress.get()) {
+            JOptionPane.showMessageDialog(this,
+                    "A server core update is currently in progress. Please wait for it to finish first.",
+                    "Cluster Switcher Locked", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        onboardingPanel.prepareForDisplay();
+        masterLayout.show(masterContainer, "VIEW_ONBOARDING");
     }
 
     private void handleSettingsSaved() {

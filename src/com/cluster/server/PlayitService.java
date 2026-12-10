@@ -1,5 +1,6 @@
 package com.cluster.server;
 
+import com.cluster.cluster.ClusterRegistry;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.CommandResult;
 import com.cluster.util.ProcessRunner;
@@ -7,11 +8,15 @@ import com.cluster.util.RuntimeLogger;
 import com.cluster.util.ToolDownloader;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -24,13 +29,19 @@ public final class PlayitService {
             Pattern.compile("\\b[a-zA-Z0-9.-]+\\.(?:play\\.gg|playit\\.gg|ply\\.gg|duckdns\\.org)\\b",
                     Pattern.CASE_INSENSITIVE);
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[0-9;?]*[ -/]*[@-~]");
+    private static final Pattern PLAYIT_CLAIM_URL_PATTERN = Pattern.compile("https://playit\\.gg/claim/[a-zA-Z0-9_-]+");
 
     private PlayitService() {}
+
+    public static String stripAnsi(String rawLine) {
+        if (rawLine == null) return "";
+        return ANSI_ESCAPE_PATTERN.matcher(rawLine).replaceAll("").trim();
+    }
 
     /** Logs high-signal Playit output (tunnel addresses, state changes, conflicts, and errors) without noise. */
     public static void logPlayitOutputLine(Path rootDir, PlayitOutputFilter filter, String rawLine) {
         if (rawLine == null) return;
-        String cleaned = ANSI_ESCAPE_PATTERN.matcher(rawLine).replaceAll("").trim();
+        String cleaned = stripAnsi(rawLine);
         if (cleaned.isEmpty()) return;
         if (cleaned.codePoints().allMatch(c -> c == ' ' || (c >= 0x2500 && c <= 0x259F))) return;
 
@@ -147,22 +158,222 @@ public final class PlayitService {
         return null;
     }
 
-    public static String resolvePlayitAddressFromToml(Path rootDir) {
-        Path playitToml = rootDir.resolve("playit.toml");
-        if (!Files.exists(playitToml)) {
-            playitToml = rootDir.resolve("bin").resolve("playit.toml");
+    public static Path resolveExistingClusterSecretPath(Path rootDir) {
+        if (rootDir == null) return null;
+        Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+        Path rootSecret = normalizedRoot.resolve("playit.toml");
+        if (Files.isRegularFile(rootSecret)) return rootSecret;
+        Path binSecret = normalizedRoot.resolve("bin").resolve("playit.toml");
+        if (Files.isRegularFile(binSecret)) return binSecret;
+        return null;
+    }
+
+    public static Path findLegacyGlobalPlayitSecret(Path rootDir, String playitBin) {
+        Path standard = resolveStandardGlobalPlayitSecretPath();
+        if (isNonEmptyRegularFile(standard)) {
+            return standard;
         }
-        if (!Files.exists(playitToml)) {
+        if (playitBin != null && !playitBin.isBlank() && rootDir != null) {
             try {
-                Path jarDir = ClusterUtils.getRunningJarPath().getParent();
-                if (jarDir != null) {
-                    Path pj = jarDir.resolve("playit.toml");
-                    if (Files.exists(pj)) playitToml = pj;
+                CommandResult res = ProcessRunner.runCommand(2, rootDir, playitBin, "secret-path");
+                if (res.exitCode() == 0 && res.stdout() != null) {
+                    String line = res.stdout().lines()
+                            .map(String::trim)
+                            .filter(s -> !s.isEmpty())
+                            .findFirst()
+                            .orElse("");
+                    if (!line.isEmpty()) {
+                        Path reported = Paths.get(line).toAbsolutePath().normalize();
+                        if (isNonEmptyRegularFile(reported)) {
+                            return reported;
+                        }
+                    }
                 }
             } catch (Exception ignored) {}
         }
-        if (playitToml == null || !Files.exists(playitToml)) return null;
-        String playitBin = findPlayit(rootDir);
+        return null;
+    }
+
+    public static Path prepareClusterSecretPath(Path rootDir, String playitBin) {
+        Path jarDir = null;
+        try {
+            Path jarPath = ClusterUtils.getRunningJarPath();
+            if (jarPath != null) jarDir = jarPath.getParent();
+        } catch (Exception ignored) {}
+        return prepareClusterSecretPath(
+                rootDir,
+                playitBin,
+                jarDir,
+                ClusterRegistry.peekRegisteredClusterDirectories(),
+                findLegacyGlobalPlayitSecret(rootDir, playitBin)
+        );
+    }
+
+    /**
+     * Resolves a cluster's dedicated {@code playit.toml} path and non-destructively seeds it from
+     * a legacy OS-global secret only when upgrading a single-server installation cleanly without
+     * clobbering or leaking identities across separate clusters.
+     */
+    public static Path prepareClusterSecretPath(
+            Path rootDir,
+            String playitBin,
+            Path jarDirOverride,
+            List<Path> knownClusterDirs,
+            Path globalSecretOverride
+    ) {
+        if (rootDir == null) {
+            throw new IllegalArgumentException("rootDir must not be null");
+        }
+        Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+        Path existing = resolveExistingClusterSecretPath(normalizedRoot);
+        if (existing != null) {
+            return existing;
+        }
+
+        Path targetSecret = normalizedRoot.resolve("playit.toml");
+        if (isNonEmptyRegularFile(globalSecretOverride)
+                && shouldMigrateLegacyGlobalSecret(normalizedRoot, jarDirOverride, knownClusterDirs, globalSecretOverride)) {
+            try {
+                copyLegacySecretNonDestructively(globalSecretOverride, targetSecret);
+            } catch (IOException ignored) {
+                // Fall back cleanly to targetSecret so Playit prompts rather than leaking global state
+            }
+        }
+        return targetSecret;
+    }
+
+    public static List<String> buildPlayitStartCommand(Path rootDir, String playitBin) {
+        return buildPlayitStartCommand(playitBin, prepareClusterSecretPath(rootDir, playitBin));
+    }
+
+    public static List<String> buildPlayitStartCommand(String playitBin, Path secretPath) {
+        // -s forces line-buffered stdout logging so claim links and tunnel state stream over redirected pipes
+        return List.of(playitBin, "--secret_path", secretPath.toAbsolutePath().toString(), "-s", "start");
+    }
+
+    public static String extractPlayitClaimUrl(String rawLine) {
+        if (rawLine == null) return null;
+        Matcher m = PLAYIT_CLAIM_URL_PATTERN.matcher(stripAnsi(rawLine));
+        return m.find() ? m.group() : null;
+    }
+
+    public static boolean isPlayitClaimPromptLine(String line) {
+        return line != null && stripAnsi(line).toLowerCase(Locale.ROOT).contains("playit.gg/claim/");
+    }
+
+    private static Path resolveStandardGlobalPlayitSecretPath() {
+        String os = ToolDownloader.normalizeOs(null);
+        String userHome = System.getProperty("user.home", "");
+        if ("windows".equals(os)) {
+            String localAppData = System.getenv("LOCALAPPDATA");
+            Path base = (localAppData != null && !localAppData.isBlank())
+                    ? Paths.get(localAppData)
+                    : Paths.get(userHome, "AppData", "Local");
+            return base.resolve("playit_gg").resolve("playit.toml").toAbsolutePath().normalize();
+        }
+        if ("macos".equals(os)) {
+            return Paths.get(userHome, "Library", "Application Support", "playit_gg", "playit.toml")
+                    .toAbsolutePath().normalize();
+        }
+        String xdg = System.getenv("XDG_CONFIG_HOME");
+        Path base = (xdg != null && !xdg.isBlank()) ? Paths.get(xdg) : Paths.get(userHome, ".config");
+        return base.resolve("playit_gg").resolve("playit.toml").toAbsolutePath().normalize();
+    }
+
+    private static boolean shouldMigrateLegacyGlobalSecret(
+            Path normalizedRoot,
+            Path jarDirOverride,
+            List<Path> knownClusterDirs,
+            Path globalSecret
+    ) {
+        if (isGlobalSecretOwnedByOtherCluster(normalizedRoot, knownClusterDirs, globalSecret)) {
+            return false;
+        }
+        Path normalizedJarDir = jarDirOverride != null ? jarDirOverride.toAbsolutePath().normalize() : null;
+        boolean portableLegacyFolder = normalizedJarDir != null && normalizedJarDir.equals(normalizedRoot)
+                && (Files.isRegularFile(normalizedRoot.resolve("config.json"))
+                    || Files.isRegularFile(normalizedRoot.resolve("logs").resolve("latest.log"))
+                    || !ClusterUtils.isWorldEmpty(normalizedRoot));
+        if (portableLegacyFolder) {
+            return true;
+        }
+        // Only migrate installed non-portable workspaces if they ran Playit locally on this machine before
+        return Files.isRegularFile(normalizedRoot.resolve("logs").resolve("latest.log"))
+                && hasConfiguredAddressInConfig(normalizedRoot);
+    }
+
+    private static boolean isGlobalSecretOwnedByOtherCluster(
+            Path normalizedRoot,
+            List<Path> knownClusterDirs,
+            Path globalSecret
+    ) {
+        if (knownClusterDirs == null || knownClusterDirs.isEmpty()) return false;
+        String globalNormalized = readNormalizedSecret(globalSecret);
+        if (globalNormalized == null) return false;
+        for (Path dir : knownClusterDirs) {
+            if (dir == null) continue;
+            Path other = dir.toAbsolutePath().normalize();
+            if (other.equals(normalizedRoot)) continue;
+            Path otherSecret = resolveExistingClusterSecretPath(other);
+            if (otherSecret != null && globalNormalized.equals(readNormalizedSecret(otherSecret))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasConfiguredAddressInConfig(Path normalizedRoot) {
+        Path cfg = normalizedRoot.resolve("config.json");
+        if (!Files.isRegularFile(cfg)) return false;
+        try {
+            String json = Files.readString(cfg, StandardCharsets.UTF_8);
+            String serverAddr = ClusterUtils.extractJsonString(json, "server_address");
+            String playitAddr = ClusterUtils.extractJsonString(json, "playit_address");
+            return !serverAddr.isBlank() || !playitAddr.isBlank();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isNonEmptyRegularFile(Path p) {
+        try {
+            return p != null && Files.isRegularFile(p) && !Files.isSymbolicLink(p) && Files.size(p) > 0;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static String readNormalizedSecret(Path secretPath) {
+        try {
+            if (!isNonEmptyRegularFile(secretPath)) return null;
+            return Files.readString(secretPath, StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void copyLegacySecretNonDestructively(Path globalSecret, Path targetSecret) throws IOException {
+        if (Files.exists(targetSecret)) return;
+        Path parent = targetSecret.getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path temp = Files.createTempFile(parent, "playit-secret-", ".tmp");
+        try {
+            Files.copy(globalSecret, temp, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(temp, targetSecret, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, targetSecret);
+            }
+        } finally {
+            try { Files.deleteIfExists(temp); } catch (IOException ignored) {}
+        }
+    }
+
+    public static String resolvePlayitAddressFromToml(Path rootDir) {
+        Path playitToml = resolveExistingClusterSecretPath(rootDir);
+        if (playitToml == null) return null;
+        Path normalizedRoot = rootDir.toAbsolutePath().normalize();
+        String playitBin = findPlayit(normalizedRoot);
         if (playitBin == null) return null;
         try {
             CommandResult res = ProcessRunner.runCommand(5, rootDir, playitBin, "--secret_path", playitToml.toAbsolutePath().toString(), "tunnels", "list");

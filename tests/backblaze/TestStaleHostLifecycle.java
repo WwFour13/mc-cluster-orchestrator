@@ -403,6 +403,48 @@ public class TestStaleHostLifecycle {
                 failures++;
             }
 
+            // Case 14: Fresh cluster empty-world metadata pull (e.g. 0.0 MB manifest.json) is NOT blocked by egress guard
+            Path emptyClusterDir = Files.createTempDirectory("mc-empty-cluster-egress");
+            try {
+                String tinyMetaBlock = CloudSyncService.getBlockedEgressReason(emptyClusterDir, 0.0003);
+                String realEmptyWorldBlock = CloudSyncService.getBlockedEgressReason(emptyClusterDir, 75.0);
+                String largeDownloadBlock = CloudSyncService.getBlockedEgressReason(tempServerDir, 650.0);
+                if (tinyMetaBlock == null
+                        && realEmptyWorldBlock != null && realEmptyWorldBlock.contains("INITIAL WORLD DOWNLOAD BLOCKED")
+                        && largeDownloadBlock != null && largeDownloadBlock.contains("LARGE CLOUD DOWNLOAD BLOCKED")) {
+                    System.out.println("  ✓ PASS: Egress guard allows 0.0 MB fresh-cluster metadata while blocking >= 50 MB empty-world and > 600 MB pulls");
+                } else {
+                    System.err.println("  ✗ FAIL: Egress guard decision mismatch! tiny=" + tinyMetaBlock
+                            + ", emptyReal=" + realEmptyWorldBlock + ", large=" + largeDownloadBlock);
+                    failures++;
+                }
+            } finally {
+                try (var walk = Files.walk(emptyClusterDir)) {
+                    walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            }
+
+            // Case 15: releaseCloudLock() serializes with heartbeatExecutionLock and clears session cleanly
+            MockRcloneHarness.reset();
+            Files.deleteIfExists(tempServerDir.resolve(".lost_host_recovery.json"));
+            ServerKiller.prepareNewLaunchSession();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            boolean raceAcquireOk = CloudLockManager.acquireCloudLock(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, 60);
+            boolean raceReleaseOk = CloudLockManager.releaseCloudLock(tempServerDir, mockRclone, b2Target);
+            boolean lateTickAfterRelease = CloudLockManager.renewHostingLease(tempServerDir, mockRclone, b2Target, "HostAlpha");
+            if (raceAcquireOk && raceReleaseOk
+                    && CloudLockManager.getCurrentSession() == null
+                    && CloudLockManager.getActiveLockId() == null
+                    && !lateTickAfterRelease
+                    && !Files.exists(tempServerDir.resolve(".lost_host_recovery.json"))) {
+                System.out.println("  ✓ PASS: Intentional lock release clears session cleanly and prevents false post-abort FAIL-STOP");
+            } else {
+                System.err.println("  ✗ FAIL: Release-vs-heartbeat serialization left stale session or wrote false divergent marker!");
+                failures++;
+            }
+
         } finally {
             CloudLockManager.clearCurrentSession();
             MockRcloneHarness.teardown();

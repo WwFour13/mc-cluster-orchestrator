@@ -9,7 +9,7 @@ echo ========================================================
 if not exist "tests\bin" mkdir "tests\bin"
 
 dir /b /s "src\*.java" > "tests\bin\sources.txt"
-javac --release 21 -encoding UTF-8 -cp "minecraft-server\ServerLauncher.jar;src" -d "tests\bin" @"tests\bin\sources.txt" tests\backblaze\TestEmergencyOperations.java
+javac --release 21 -encoding UTF-8 -cp "src" -d "tests\bin" @"tests\bin\sources.txt" tests\backblaze\TestEmergencyOperations.java
 set "COMPILE_ERR=%ERRORLEVEL%"
 if exist "tests\bin\sources.txt" del "tests\bin\sources.txt"
 if %COMPILE_ERR% neq 0 (
@@ -22,9 +22,9 @@ echo [OK] Compiled successfully. Executing Cloud Probe...
 echo.
 
 if /i "%~1"=="--no-pause" (
-    java -cp "tests\bin;minecraft-server\ServerLauncher.jar" TestEmergencyOperations %2 %3 %4 %5
+    java -cp "tests\bin" TestEmergencyOperations %2 %3 %4 %5
 ) else (
-    java -cp "tests\bin;minecraft-server\ServerLauncher.jar" TestEmergencyOperations %*
+    java -cp "tests\bin" TestEmergencyOperations %*
 )
 
 if /i not "%~1"=="--no-pause" if /i not "%~2"=="--no-pause" pause

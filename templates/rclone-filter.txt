@@ -18,6 +18,8 @@
 - session.lock
 - **/session.lock
 - remote_stop.signal
+- MinecraftCluster.jar
+- MinecraftCluster.jar.update
 - ServerLauncher.jar
 - ServerLauncher.jar.update
 - *.jar

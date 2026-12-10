@@ -250,6 +250,8 @@ public class TestRcloneFlagIntegrity {
                 "Install_Minecraft_Cluster.command",
                 "setup.sh",
                 "helper.ps1",
+                "MinecraftCluster.jar",
+                "MinecraftCluster.jar.update",
                 "ServerLauncher.jar",
                 "ServerLauncher.jar.update",
                 "stray.jar",
@@ -499,6 +501,35 @@ public class TestRcloneFlagIntegrity {
                 failures++;
             }
 
+            // Pre-rename strict filter migration: v2.1.16 filter lacking MinecraftCluster.jar* excludes auto-upgrades cleanly
+            Path preRenameDir = Files.createDirectories(tempRoot.resolve("pre-rename-filter"));
+            String preRenameFilter = Files.readString(templateFilterPath, StandardCharsets.UTF_8)
+                    .replace("- MinecraftCluster.jar\r\n", "")
+                    .replace("- MinecraftCluster.jar\n", "")
+                    .replace("- MinecraftCluster.jar.update\r\n", "")
+                    .replace("- MinecraftCluster.jar.update\n", "");
+            Files.writeString(preRenameDir.resolve("rclone-filter.txt"), preRenameFilter, StandardCharsets.UTF_8);
+            boolean preRenameUpgraded = SyncFilterValidator.ensureFilterIntegrity(preRenameDir);
+            String upgradedContent = Files.readString(preRenameDir.resolve("rclone-filter.txt"), StandardCharsets.UTF_8);
+            if (preRenameUpgraded && upgradedContent.contains("- MinecraftCluster.jar")
+                    && upgradedContent.contains("- MinecraftCluster.jar.update")) {
+                System.out.println("  ✓ PASS: Pre-rename v2.1.16 strict filter auto-upgraded to exclude MinecraftCluster.jar*");
+            } else {
+                System.err.println("  ✗ FAIL: Pre-rename strict filter did not auto-upgrade cleanly");
+                failures++;
+            }
+
+            // Tampered pre-rename filter missing /config.json exclusion must still fail closed
+            Path tamperedPreRenameDir = Files.createDirectories(tempRoot.resolve("tampered-pre-rename-filter"));
+            Files.writeString(tamperedPreRenameDir.resolve("rclone-filter.txt"),
+                    preRenameFilter.replace("- /config.json", ""), StandardCharsets.UTF_8);
+            if (!SyncFilterValidator.ensureFilterIntegrity(tamperedPreRenameDir)) {
+                System.out.println("  ✓ PASS: Pre-rename filter missing /config.json exclusion failed closed");
+            } else {
+                System.err.println("  ✗ FAIL: Pre-rename filter missing /config.json exclusion was accepted");
+                failures++;
+            }
+
             Path writeFailureRoot = Files.createTempFile(tempRoot, "filter-write-failure-", ".tmp");
             boolean writeFailureRejected = !SyncFilterValidator.ensureFilterIntegrity(writeFailureRoot);
             MockRcloneHarness.reset();
@@ -531,9 +562,30 @@ public class TestRcloneFlagIntegrity {
 
     private static Path findLocalRcloneBinary() {
         boolean isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
-        Path local = Paths.get("minecraft-server", "bin", isWin ? "rclone.exe" : "rclone");
-        if (Files.isRegularFile(local)) {
-            return local.toAbsolutePath();
+        String binName = isWin ? "rclone.exe" : "rclone";
+        for (Path candidate : java.util.List.of(
+                Paths.get("dist", "bin", binName),
+                Paths.get("minecraft-server", "bin", binName))) {
+            if (Files.isRegularFile(candidate)) {
+                return candidate.toAbsolutePath();
+            }
+        }
+        String userHome = System.getProperty("user.home", "");
+        if (!userHome.isBlank()) {
+            Path registryFile = Paths.get(userHome, ".minecraft-cluster", "clusters.json");
+            if (Files.isRegularFile(registryFile)) {
+                try {
+                    String json = Files.readString(registryFile, StandardCharsets.UTF_8);
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"path\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+                    while (m.find()) {
+                        String raw = m.group(1).replace("\\\\", "\\");
+                        Path p = Paths.get(raw, "bin", binName);
+                        if (Files.isRegularFile(p)) {
+                            return p.toAbsolutePath();
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         return null;
     }
@@ -644,6 +696,7 @@ public class TestRcloneFlagIntegrity {
                 "plugins/playit-proxy.jar",
                 "world/level.dat",
                 "world_nether/DIM-1/level.dat",
+                "MinecraftCluster.jar",
                 "ServerLauncher.jar",
                 "MinecraftCluster.exe",
                 "START_SERVER.bat",

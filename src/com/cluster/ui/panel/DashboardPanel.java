@@ -10,7 +10,6 @@ import com.cluster.ui.component.ModernButton;
 import com.cluster.ui.component.ModernCard;
 import com.cluster.ui.component.VerticalDivider;
 import com.cluster.util.ClusterUtils;
-import com.cluster.util.RuntimeLogger;
 
 import javax.swing.BorderFactory;
 import javax.swing.Box;
@@ -123,10 +122,32 @@ public final class DashboardPanel {
         }
     }
 
+    public static final String UNASSIGNED_ADDRESS_PLACEHOLDER = "Not assigned yet";
+
+    public static boolean isConfiguredAddress(String address) {
+        if (address == null) return false;
+        String trimmed = address.trim();
+        return !trimmed.isEmpty()
+                && !"Connecting...".equals(trimmed)
+                && !"Resolving...".equals(trimmed)
+                && !UNASSIGNED_ADDRESS_PLACEHOLDER.equals(trimmed);
+    }
+
     public void setIpAddress(String address) {
-        if (ipAddressField != null && address != null && !address.isEmpty()) {
-            ipAddressField.setText(address);
+        if (ipAddressField == null) return;
+        boolean configured = isConfiguredAddress(address);
+        ipAddressField.setText(configured ? address.trim() : UNASSIGNED_ADDRESS_PLACEHOLDER);
+        if (copyIpBtn != null) {
+            copyIpBtn.setEnabled(configured);
         }
+    }
+
+    public String getIpAddressText() {
+        return ipAddressField != null ? ipAddressField.getText() : "";
+    }
+
+    public boolean isCopyIpEnabled() {
+        return copyIpBtn != null && copyIpBtn.isEnabled();
     }
 
     public void setJava25BannerVisible(boolean visible) {
@@ -317,9 +338,9 @@ public final class DashboardPanel {
         refreshClusterSelectorItems();
 
         ModernButton addClusterBtn = new ModernButton("+", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_PRIMARY, 14, 4);
-        addClusterBtn.setToolTipText("Import or Create New Cluster Profile");
+        addClusterBtn.setToolTipText("Create, Join, or Import a Cluster");
         addClusterBtn.setPreferredSize(new Dimension(36, 32));
-        addClusterBtn.addActionListener(e -> ctx.showImportClusterDialog());
+        addClusterBtn.addActionListener(e -> ctx.showOnboardingView());
 
         clusterRow.add(clusterSelector);
         clusterRow.add(addClusterBtn);
@@ -430,13 +451,16 @@ public final class DashboardPanel {
 
         JPanel copyIpRow = new JPanel(new BorderLayout(6, 0));
         copyIpRow.setOpaque(false);
-        ipAddressField = ClusterTheme.createDarkTextFieldWithText("Connecting...");
+        ipAddressField = ClusterTheme.createDarkTextFieldWithText("Resolving...");
         ipAddressField.setEditable(false);
         ipAddressField.setToolTipText("Click 'COPY IP' to copy server address to clipboard");
         copyIpBtn = new ModernButton("COPY IP", ClusterTheme.COLOR_BLUE, Color.WHITE, 11, 6);
         copyIpBtn.setPreferredSize(new Dimension(80, 28));
+        copyIpBtn.setEnabled(false);
         copyIpBtn.addActionListener(e -> {
-            ClusterTheme.copyToClipboard(ipAddressField.getText().trim());
+            String currentAddr = ipAddressField.getText().trim();
+            if (!isConfiguredAddress(currentAddr)) return;
+            ClusterTheme.copyToClipboard(currentAddr);
             copyIpBtn.setText("COPIED!");
             Timer t = new Timer(1500, ev -> copyIpBtn.setText("COPY IP"));
             t.setRepeats(false);
@@ -880,18 +904,9 @@ public final class DashboardPanel {
             if (!profile.path.equals(ctx.rootDir.toAbsolutePath().toString())) {
                 Path newPath = Paths.get(profile.path);
                 if (Files.exists(newPath)) {
-                    ctx.rootDir = newPath;
-                    RuntimeLogger.configureRuntimeLogging(ctx.rootDir);
-                    ctx.updateTestLogControls();
                     ctx.clusterRegistry.setActiveClusterId(profile.id);
-                    updateHostSubtitle();
+                    ctx.activateClusterWorkspace(newPath, true);
                     appendConsoleLog("[Cluster Switcher] Active cluster switched to: " + profile.name);
-                    ctx.loadSettingsIntoFields();
-                    ctx.invalidateCloudCache();
-                    ctx.refreshCloudLockStatus(true);
-                    ctx.refreshLiveRadarAsync();
-                    resetMilestones();
-                    updatePrimaryButtonState();
                 } else {
                     JOptionPane.showMessageDialog(ctx.frame,
                             "Directory for cluster '" + profile.name + "' not found at:\n" + profile.path,
@@ -902,7 +917,7 @@ public final class DashboardPanel {
     }
 
     public void refreshClusterSelectorItems() {
-        if (clusterSelector == null) return;
+        if (clusterSelector == null || ctx.clusterRegistry == null) return;
         clusterSelector.removeActionListener(clusterSelectorListener);
         clusterSelector.removeAllItems();
         List<ClusterRegistry.ClusterProfile> list = ctx.clusterRegistry.getClusters();

@@ -598,7 +598,10 @@ public final class CloudLockManager {
                                            String expectedLockId, boolean allowEmergencyRelease) {
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.release.begin",
                 "lockId=" + ClusterUtils.shortLockId(expectedLockId) + ", emergency=" + allowEmergencyRelease);
-        boolean released = releaseCloudLockInternal(rootDir, rclone, b2Target, expectedLockId, allowEmergencyRelease);
+        boolean released;
+        synchronized (heartbeatExecutionLock) {
+            released = releaseCloudLockInternal(rootDir, rclone, b2Target, expectedLockId, allowEmergencyRelease);
+        }
         RuntimeLogger.logRuntimeEvent(rootDir, released ? "INFO" : "ERROR",
                 released ? "lock.release.verified" : "lock.release.failed",
                 "lockId=" + ClusterUtils.shortLockId(expectedLockId) + ", emergency=" + allowEmergencyRelease);
@@ -669,6 +672,7 @@ public final class CloudLockManager {
                 if (lockToCheck != null && lockToCheck.equals(releasedLockId)
                         && "".equals(releasedHost) && validReleasedTimestamp) {
                     activeLockId = null;
+                    clearCurrentSession();
                     return true;
                 }
                 System.err.println("[SAFETY GUARD] Remote tombstone is malformed or its identity does not match the requested release.");
@@ -818,40 +822,44 @@ public final class CloudLockManager {
                     verifyRes);
         }
         activeLockId = null;
+        clearCurrentSession();
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.release.readback.verified",
                 "lockId=" + ClusterUtils.shortLockId(tombstoneId) + ", released=true");
         return true;
     }
 
     public static boolean forceReleaseCloudLock(Path rootDir, String rclone, String b2Target) {
-        RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.begin", "action=write_tombstone");
-        String tombstone = "{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}";
-        CommandResult res = ProcessRunner.runCommandWithInput(15, tombstone, rootDir, rclone, "rcat", b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
-        if (res.exitCode() != 0) {
-            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
-                    "tombstone_write", "cloud_write_error", res);
-        }
-        CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
-        if (verifyRes.exitCode() != 0 || verifyRes.stdout() == null || verifyRes.stdout().trim().isEmpty()) {
-            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
-                    "readback", "verification_read_failed", verifyRes);
-        }
-        try {
-            MiniJson.JsonObject verified = MiniJson.parseObjectStrict(verifyRes.stdout());
-            if (!verified.has("released") || !verified.has("host") || !verified.has("lock_id")
-                    || !verified.getStrictBoolean("released")
-                    || !"".equals(verified.getString("host"))
-                    || !"".equals(verified.getString("lock_id"))) {
+        synchronized (heartbeatExecutionLock) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.begin", "action=write_tombstone");
+            String tombstone = "{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}";
+            CommandResult res = ProcessRunner.runCommandWithInput(15, tombstone, rootDir, rclone, "rcat", b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
+            if (res.exitCode() != 0) {
                 return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
-                        "readback", "tombstone_verification_mismatch", verifyRes);
+                        "tombstone_write", "cloud_write_error", res);
             }
-        } catch (Exception e) {
-            return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
-                    "readback", "malformed_json:" + e.getClass().getSimpleName(), verifyRes);
+            CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
+            if (verifyRes.exitCode() != 0 || verifyRes.stdout() == null || verifyRes.stdout().trim().isEmpty()) {
+                return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                        "readback", "verification_read_failed", verifyRes);
+            }
+            try {
+                MiniJson.JsonObject verified = MiniJson.parseObjectStrict(verifyRes.stdout());
+                if (!verified.has("released") || !verified.has("host") || !verified.has("lock_id")
+                        || !verified.getStrictBoolean("released")
+                        || !"".equals(verified.getString("host"))
+                        || !"".equals(verified.getString("lock_id"))) {
+                    return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                            "readback", "tombstone_verification_mismatch", verifyRes);
+                }
+            } catch (Exception e) {
+                return reportLockPhaseFailure(rootDir, "ERROR", "lock.force_unlock.failed",
+                        "readback", "malformed_json:" + e.getClass().getSimpleName(), verifyRes);
+            }
+            activeLockId = null;
+            clearCurrentSession();
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.verified", "released=true");
+            return true;
         }
-        activeLockId = null;
-        RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.verified", "released=true");
-        return true;
     }
 
     public static CommandResult writeCloudHeartbeat(Path rootDir, String rclone, String b2Target, String host) {

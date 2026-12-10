@@ -21,6 +21,7 @@ import com.cluster.util.RuntimeLogger;
 import com.cluster.util.ToolDownloader;
 
 import java.awt.GraphicsEnvironment;
+import javax.swing.JOptionPane;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -91,7 +92,7 @@ public class LauncherApp {
 
     public static void main(String[] args) {
         Path runningJar = ClusterUtils.getRunningJarPath();
-        Path pendingUpdate = runningJar.resolveSibling("ServerLauncher.jar.update");
+        Path pendingUpdate = runningJar.resolveSibling(runningJar.getFileName().toString() + ".update");
         if (Files.exists(pendingUpdate)) {
             if (!ClusterUtils.isSameContent(runningJar, pendingUpdate)) {
                 System.out.println("[Startup] Detected pending orchestrator update payload. Applying and relaunching...");
@@ -159,7 +160,15 @@ public class LauncherApp {
         }
 
         if (!SyncFilterValidator.ensureFilterIntegrity(activeRoot)) {
+            String filterErr = "Strict sync filter could not be verified in:\n" + activeRoot
+                    + "\n\nStartup aborted before cloud access. Replace rclone-filter.txt with the latest template.";
+            RuntimeLogger.logRuntimeEvent(activeRoot, "ERROR", "filter.integrity.failed",
+                    "root=" + activeRoot);
             System.err.println("[ERROR] Strict sync filter could not be established. Startup aborted before cloud access.");
+            if (!forceCli && !isSubcommand && !GraphicsEnvironment.isHeadless()) {
+                JOptionPane.showMessageDialog(null, filterErr, "Minecraft Cluster Startup Error", JOptionPane.ERROR_MESSAGE);
+            }
+            System.exit(1);
             return;
         }
 
@@ -428,7 +437,7 @@ public class LauncherApp {
 
             case "import-starterpack":
                 if (args.length < 2) {
-                    System.err.println("[ERROR] Usage: java -jar ServerLauncher.jar import-starterpack <path-to-zip> [target-folder]");
+                    System.err.println("[ERROR] Usage: java -jar MinecraftCluster.jar import-starterpack <path-to-zip> [target-folder]");
                     return;
                 }
                 Path inZip = Paths.get(args[1]);

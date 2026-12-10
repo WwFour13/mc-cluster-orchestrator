@@ -120,6 +120,7 @@ public class TestStarterPackLifecycle {
             Files.createDirectories(tempSrc.resolve("tools"));
             Files.writeString(tempSrc.resolve("tools").resolve("setup_shortcut.ps1"), "# shortcut\n", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("MinecraftCluster.exe"), "MOCK_EXE", StandardCharsets.UTF_8);
+            Files.writeString(tempSrc.resolve("MinecraftCluster.jar"), "MOCK_NEW_JAR", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("ServerLauncher.jar"), "MOCK_JAR", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("LAUNCH_ORCHESTRATOR.bat"), "@echo off\n", StandardCharsets.UTF_8);
             Files.writeString(tempSrc.resolve("START_SERVER.bat"), "@echo off\n", StandardCharsets.UTF_8);
@@ -184,6 +185,7 @@ public class TestStarterPackLifecycle {
             assertFalse(zipEntries.contains("bin/playit.exe"), "bin/playit.exe must be omitted from lean co-host pack");
             assertFalse(zipEntries.contains("bin/icon.ico"), "bin/icon.ico must be omitted from lean co-host pack");
             assertFalse(zipEntries.contains("MinecraftCluster.exe"), "MinecraftCluster.exe must be omitted from lean co-host pack");
+            assertFalse(zipEntries.contains("MinecraftCluster.jar"), "MinecraftCluster.jar must be omitted from lean co-host pack");
             assertFalse(zipEntries.contains("ServerLauncher.jar"), "ServerLauncher.jar must be omitted from lean co-host pack");
             assertFalse(zipEntries.contains("LAUNCH_ORCHESTRATOR.bat"), "LAUNCH_ORCHESTRATOR.bat must be omitted from lean co-host pack");
             assertFalse(zipEntries.contains("START_SERVER.bat"), "START_SERVER.bat must be omitted from lean co-host pack");
@@ -253,6 +255,7 @@ public class TestStarterPackLifecycle {
             assertFalse(Files.exists(tempDest.resolve("bin/rclone.exe")), "App binary bin/rclone.exe must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("bin/playit.exe")), "App binary bin/playit.exe must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("MinecraftCluster.exe")), "App binary MinecraftCluster.exe must not be copied into cluster workspace");
+            assertFalse(Files.exists(tempDest.resolve("MinecraftCluster.jar")), "App binary MinecraftCluster.jar must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("ServerLauncher.jar")), "App binary ServerLauncher.jar must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("LAUNCH_ORCHESTRATOR.bat")), "Legacy LAUNCH_ORCHESTRATOR.bat must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("START_SERVER.bat")), "Legacy START_SERVER.bat must not be copied into cluster workspace");
@@ -272,7 +275,8 @@ public class TestStarterPackLifecycle {
 
             // In-place update assertion: running Windows launcher executables must never be overwritten
             Files.writeString(tempDest.resolve("MinecraftCluster.exe"), "RUNNING_EXE", StandardCharsets.UTF_8);
-            Files.writeString(tempDest.resolve("ServerLauncher.jar"), "RUNNING_JAR", StandardCharsets.UTF_8);
+            Files.writeString(tempDest.resolve("MinecraftCluster.jar"), "RUNNING_JAR", StandardCharsets.UTF_8);
+            Files.writeString(tempDest.resolve("ServerLauncher.jar"), "RUNNING_LEGACY_JAR", StandardCharsets.UTF_8);
             updateZip = Files.createTempFile("test-starterpack-inplace", ".zip");
             try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(updateZip,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING))) {
@@ -281,9 +285,14 @@ public class TestStarterPackLifecycle {
                 zos.write("PACKAGED_EXE".getBytes(StandardCharsets.UTF_8));
                 zos.closeEntry();
 
-                ZipEntry jarEntry = new ZipEntry("ServerLauncher.jar");
+                ZipEntry jarEntry = new ZipEntry("MinecraftCluster.jar");
                 zos.putNextEntry(jarEntry);
                 zos.write("PACKAGED_JAR".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+
+                ZipEntry legacyJarEntry = new ZipEntry("ServerLauncher.jar");
+                zos.putNextEntry(legacyJarEntry);
+                zos.write("PACKAGED_LEGACY_JAR".getBytes(StandardCharsets.UTF_8));
                 zos.closeEntry();
 
                 ZipEntry manifestEntry = new ZipEntry("manifest.json");
@@ -296,12 +305,18 @@ public class TestStarterPackLifecycle {
             assertEquals(updatedGen, 29, "In-place update must apply the sync pack generation");
             assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.exe"), StandardCharsets.UTF_8),
                     "RUNNING_EXE", "Running MinecraftCluster.exe must not be overwritten in-place");
+            assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.jar"), StandardCharsets.UTF_8),
+                    "RUNNING_JAR", "Running MinecraftCluster.jar must not be overwritten in-place");
             assertEquals(Files.readString(tempDest.resolve("ServerLauncher.jar"), StandardCharsets.UTF_8),
-                    "RUNNING_JAR", "Running ServerLauncher.jar must not be overwritten in-place");
+                    "RUNNING_LEGACY_JAR", "Legacy ServerLauncher.jar must not be overwritten in-place");
+            assertTrue(Files.exists(tempDest.resolve("MinecraftCluster.jar.update")),
+                    "MinecraftCluster.jar update must be staged for next restart");
+            assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.jar.update"), StandardCharsets.UTF_8),
+                    "PACKAGED_JAR", "Staged JAR must contain the packaged MinecraftCluster launcher");
             assertTrue(Files.exists(tempDest.resolve("ServerLauncher.jar.update")),
-                    "Launcher JAR update must be staged for next restart");
+                    "Legacy ServerLauncher.jar update must remain supported during transition");
             assertEquals(Files.readString(tempDest.resolve("ServerLauncher.jar.update"), StandardCharsets.UTF_8),
-                    "PACKAGED_JAR", "Staged JAR must contain the packaged launcher");
+                    "PACKAGED_LEGACY_JAR", "Staged legacy JAR must contain packaged bytes");
             Files.deleteIfExists(updateZip);
 
             // Nested package-root regression: arbitrary wrapper folders must be flattened.

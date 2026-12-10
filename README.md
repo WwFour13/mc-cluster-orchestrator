@@ -40,7 +40,7 @@ To solve these constraints without external cloud databases or third-party Java 
 flowchart TB
     subgraph Node["Peer Host Node (Windows / macOS / Linux)"]
         UI["ClusterGUI (Swing HUD)<br/>Live Radar, Cloud Cache, Control Deck"]
-        Engine["ServerLauncher.jar<br/>State Machine, Lease Loop, SLP Telemetry, MiniJson"]
+        Engine["MinecraftCluster.jar<br/>State Machine, Lease Loop, SLP Telemetry, MiniJson"]
         Guard["ClusterGuard.jar (Paper Plugin)<br/>Safe-Launch Gate & Restart Interception"]
         MC["PaperMC Engine (Java 25 LTS)<br/>server.properties + /world chunks"]
         Sidecar["Playit.gg Sidecar Daemon<br/>L4 Anycast Tunnel + Noise Filter"]
@@ -228,7 +228,7 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 * **Strict Default-Deny Cloud Filtering**: `rclone-filter.txt` enforces a verified allow-list ending in `- *` (`+ /manifest.json`, `+ /world*/**`, `+ /plugins/**`, `+ /config/**`, server configs, and filter definitions) with credential, lock, `.toml`, script, archive, cache, and legacy Playit exclusions evaluated first. Sensitive files (`config.json`, `[template]config.json`, `*.template.json`, `playit.toml`, `*.toml`, `.cluster_session`, `.emergency_host.json`, `.lost_host_recovery.json`, `.server_active.lock`, archives, `cohost-files*`, `*-cohost-files*`, `/backups/**`) are also passed as hardcoded `--exclude` CLI arguments across `pullFromB2`, `pushToB2`, and `estimateEgressMb`. `ensureFilterIntegrity()` auto-migrates legacy permissive (`+ /**`) or retired `+ /START_SERVER.*` rules to the canonical strict allow-list and blocks startup/transfers if the filter contains unapproved includes or cannot be written and verified.
 * **Strict Zero-Dependency JSON Validation (`MiniJson`)**: Control-plane reads (`cluster.lock`, `manifest.json`, `.emergency_host.json`) use `parseObjectStrict()`, rejecting trailing commas, invalid escapes, non-lowercase literals, leading zeros, fractional ints (`26.5`), or string-encoded booleans (`"false"`).
 * **Zip-Slip, Symlink & Windows NTFS Junction Defense**: Co-Host Sync Packs (`YYYY-MM-DD-cohost-files-gen-#.zip`) scrub `config.json` on export and derive local generation solely from unpacked `manifest.json` on import. `ensureZipDestinationWithinRoot()` verifies lexical bounds *and* traverses every ancestor path component up to `targetRoot`, asserting `!Files.isSymbolicLink()` and real-path prefix containment via `.toRealPath()`.
-* **Staged Windows Self-Updating**: To bypass Windows file locks on running binaries, updates write `ServerLauncher.jar.update`, spawn an external handoff helper on relaunch to swap the JAR atomically, and preserve running `MinecraftCluster.exe` / `ServerLauncher.jar` safely during in-place sync-pack updates.
+* **Staged Windows Self-Updating**: To bypass Windows file locks on running binaries, updates write `MinecraftCluster.jar.update` (plus legacy `ServerLauncher.jar.update` handling during transition), spawn an external handoff helper on relaunch to swap the JAR atomically, and preserve running `MinecraftCluster.exe` / `MinecraftCluster.jar` safely during in-place sync-pack updates.
 
 ---
 
@@ -254,7 +254,7 @@ Every commit is validated offline using an in-memory command & fault-injection t
 ### Build, Test & Packaging Commands
 
 ```cmd
-:: Compile ServerLauncher.jar, ClusterGuard.jar, and deploy templates into minecraft-server\
+:: Compile MinecraftCluster.jar, ClusterGuard.jar, and deploy templates into dist\
 windows\build.bat
 
 :: Execute all 22 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)

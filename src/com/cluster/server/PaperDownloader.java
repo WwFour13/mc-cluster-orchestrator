@@ -406,10 +406,10 @@ public class PaperDownloader {
             throw new IOException("No server jar found in the selected folder. Expected paper.jar, spigot.jar, or server.jar.");
         }
 
-        // 2. Import config files
+        // 2. Import config & tunnel identity files
         String[] configFiles = {
                 "server.properties", "eula.txt", "bukkit.yml", "spigot.yml", "paper-global.yml",
-                "ops.json", "whitelist.json", "banned-players.json", "banned-ips.json"
+                "ops.json", "whitelist.json", "banned-players.json", "banned-ips.json", "playit.toml"
         };
         for (String cfg : configFiles) {
             Path srcFile = existingServerDir.resolve(cfg);

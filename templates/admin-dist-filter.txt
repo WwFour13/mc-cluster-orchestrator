@@ -29,7 +29,10 @@
 - *.tmp
 - *.log
 - *.update
+- /MinecraftCluster.jar
+- /MinecraftCluster.jar.update
 - /ServerLauncher.jar
+- /ServerLauncher.jar.update
 - /plugins/*playit*
 - /plugins/playit-gg/**
 - /tools/**

@@ -6,7 +6,7 @@ cd /d "%~dp0.."
 set "ORCH_DIR=%cd%"
 
 echo ========================================================
-echo [MC Cluster Orchestrator] Building ServerLauncher...
+echo [MC Cluster Orchestrator] Building MinecraftCluster...
 echo ========================================================
 
 :: 1. Detect javac
@@ -25,9 +25,9 @@ if %ERRORLEVEL% neq 0 (
 )
 
 :: 2. Resolve destination directory
-set "TARGET_DIR=%ORCH_DIR%\minecraft-server"
+set "TARGET_DIR=%ORCH_DIR%\dist"
 if not exist "!TARGET_DIR!" (
-    echo [INFO] 'minecraft-server' directory not found. Creating it at '!TARGET_DIR!'...
+    echo [INFO] 'dist' directory not found. Creating it at '!TARGET_DIR!'...
     mkdir "!TARGET_DIR!"
 )
 
@@ -47,21 +47,21 @@ if !COMPILE_STATUS! neq 0 (
     exit /b !COMPILE_STATUS!
 )
 
-:: 4. Write Manifest & Package ServerLauncher.jar
-echo [2/3] Packaging ServerLauncher.jar...
+:: 4. Write Manifest & Package MinecraftCluster.jar
+echo [2/3] Packaging MinecraftCluster.jar...
 (
     echo Manifest-Version: 1.0
     echo Main-Class: com.cluster.app.LauncherApp
     echo.
 ) > "%ORCH_DIR%\build_out\META-INF\MANIFEST.MF"
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ORCH_DIR%\windows\package_jar.ps1" -SourceDir "%ORCH_DIR%\build_out" -DestJar "!TARGET_DIR!\ServerLauncher.jar"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ORCH_DIR%\windows\package_jar.ps1" -SourceDir "%ORCH_DIR%\build_out" -DestJar "!TARGET_DIR!\MinecraftCluster.jar"
 rd /s /q "%ORCH_DIR%\build_out"
 
-if exist "!TARGET_DIR!\ServerLauncher.jar" (
-    echo Successfully built and deployed ServerLauncher.jar to !TARGET_DIR!\
+if exist "!TARGET_DIR!\MinecraftCluster.jar" (
+    echo Successfully built and deployed MinecraftCluster.jar to !TARGET_DIR!\
 ) else (
-    echo [ERROR] Failed to package ServerLauncher.jar.
+    echo [ERROR] Failed to package MinecraftCluster.jar.
     exit /b 1
 )
 
@@ -113,12 +113,6 @@ if exist "%ORCH_DIR%\templates" (
         copy /y "%ORCH_DIR%\templates\admin-dist-filter.txt" "!TARGET_DIR!\admin-dist-filter.txt" >nul
         echo   [OK] Deployed admin-dist-filter.txt
     )
-    if not exist "!TARGET_DIR!\config.json" (
-        if exist "%ORCH_DIR%\templates\config.example.json" (
-            copy /y "%ORCH_DIR%\templates\config.example.json" "!TARGET_DIR!\config.json" >nul
-            echo   [OK] Initialized config.json (Please configure with your Backblaze B2 keys)
-        )
-    )
     if not exist "!TARGET_DIR!\[template]config.json" (
         if exist "%ORCH_DIR%\templates\config.example.json" (
             copy /y "%ORCH_DIR%\templates\config.example.json" "!TARGET_DIR!\[template]config.json" >nul
@@ -130,7 +124,7 @@ if exist "%ORCH_DIR%\templates" (
 echo.
 echo ========================================================
 echo [SUCCESS] Full cluster build completed!
-echo   [OK] ServerLauncher.jar : !TARGET_DIR!\ServerLauncher.jar
+echo   [OK] MinecraftCluster.jar : !TARGET_DIR!\MinecraftCluster.jar
 if exist "!TARGET_DIR!\plugins\ClusterGuard.jar" (
     echo   [OK] ClusterGuard.jar   : !TARGET_DIR!\plugins\ClusterGuard.jar
 )

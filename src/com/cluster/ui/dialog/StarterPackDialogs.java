@@ -5,7 +5,6 @@ import com.cluster.cluster.StarterPackArchive;
 import com.cluster.ui.GuiContext;
 import com.cluster.ui.component.ClusterTheme;
 import com.cluster.ui.component.ProgressModal;
-import com.cluster.util.RuntimeLogger;
 
 import javax.swing.JFileChooser;
 import javax.swing.JOptionPane;
@@ -122,6 +121,7 @@ public final class StarterPackDialogs {
                                 ctx.invalidateCloudCache();
                                 ctx.refreshCloudLockStatus(true);
                                 ctx.resetMilestones();
+                                ctx.showMainAppView();
                                 JOptionPane.showMessageDialog(ctx.frame,
                                         "Active cluster successfully updated!\n\n" +
                                         (newGen > 0 ? "Local World Generation updated to: #" + newGen + "\n\n" : "") +
@@ -188,17 +188,7 @@ public final class StarterPackDialogs {
                     modal.close();
 
                     SwingUtilities.invokeLater(() -> {
-                        ctx.rootDir = targetDir;
-                        RuntimeLogger.configureRuntimeLogging(ctx.rootDir);
-                        ctx.updateTestLogControls();
-                        ctx.refreshClusterSelectorItems();
-                        ctx.hostSubtitleUpdater.run();
-                        ctx.loadSettingsIntoFields();
-                        ctx.invalidateCloudCache();
-                        ctx.refreshCloudLockStatus(true);
-                        ctx.resetMilestones();
-                        ctx.showMainAppView();
-                        ctx.updatePrimaryButtonState();
+                        ctx.activateClusterWorkspace(targetDir, false);
 
                         if (!ctx.isConfigured()) {
                             ctx.showClusterTokenDialog();

@@ -8,7 +8,7 @@ echo ========================================================
 echo [MC Cluster Orchestrator] Building and Publishing Update
 echo ========================================================
 
-:: 1. Trigger compiler first so ServerLauncher.jar is always current
+:: 1. Trigger compiler first so MinecraftCluster.jar is always current
 if exist "%ORCH_DIR%\windows\build.bat" (
     echo [1/2] Compiling latest orchestrator binary...
     call "%ORCH_DIR%\windows\build.bat"
@@ -19,9 +19,9 @@ if exist "%ORCH_DIR%\windows\build.bat" (
     )
 )
 
-:: 2. Publish to Backblaze B2
-cd /d "%ORCH_DIR%\minecraft-server"
+:: 2. Publish to Backblaze B2 (LauncherApp resolves active cluster from ~/.minecraft-cluster/clusters.json)
+cd /d "%ORCH_DIR%"
 echo.
 echo [2/2] Publishing administrative update to Backblaze B2...
-java -jar ServerLauncher.jar publish-update
+java -jar "%ORCH_DIR%\dist\MinecraftCluster.jar" publish-update
 pause

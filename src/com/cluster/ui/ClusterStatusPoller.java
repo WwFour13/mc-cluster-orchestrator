@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,6 +46,7 @@ public final class ClusterStatusPoller {
     private Timer refreshCooldownTimer = null;
     private Timer emergencyReachabilityTimer;
     private int refreshCooldownRemaining = 0;
+    private final AtomicBoolean pendingCloudRefresh = new AtomicBoolean(false);
 
     public ClusterStatusPoller(GuiContext ctx, DashboardPanel dashboard, ClusterAdminPanel adminPanel) {
         this.ctx = ctx;
@@ -70,6 +72,10 @@ public final class ClusterStatusPoller {
 
     public void invalidateCloudCache() {
         ctx.lastCloudCheckTimestamp = 0L;
+        ctx.lastCloudGenerationResult = null;
+        ctx.lastStatusBadgeText = null;
+        ctx.lastStatusBadgeColor = null;
+        ctx.lastStatusBadgeTooltip = null;
     }
 
     public void handleManualRefresh() {
@@ -138,6 +144,9 @@ public final class ClusterStatusPoller {
         }
 
         if (!ctx.isPollingCloud.compareAndSet(false, true)) {
+            if (force) {
+                pendingCloudRefresh.set(true);
+            }
             return;
         }
 
@@ -159,13 +168,47 @@ public final class ClusterStatusPoller {
 
                 CommandResult catRes = CloudLockManager.readCloudLock(workspace, rclone, b2Target);
                 CloudGenerationResult genCheck = ClusterManifest.checkCloudGeneration(workspace, rclone, b2Target);
-                ctx.lastCloudGenerationResult = genCheck;
-                ctx.lastCloudCheckTimestamp = System.currentTimeMillis();
-                String minCloudVer = genCheck.minOrchestratorVersion();
+                String resolvedAddr = resolveDynamicServerAddress(workspace);
+                boolean hasResolvedAddr = DashboardPanel.isConfiguredAddress(resolvedAddr);
 
+                String activeHost = null;
+                boolean remoteLocked = false;
+                if (catRes.exitCode() == 0 && !catRes.stdout().isBlank()) {
+                    activeHost = ClusterUtils.extractJsonString(catRes.stdout(), "host");
+                    boolean released = ClusterUtils.extractJsonBoolean(catRes.stdout(), "released", false);
+                    String timestampStr = ClusterUtils.extractJsonString(catRes.stdout(), "timestamp");
+                    boolean isStale = false;
+                    if (timestampStr != null && !timestampStr.isEmpty()) {
+                        try {
+                            Instant lastBeat = Instant.parse(timestampStr);
+                            long elapsedMinutes = Duration.between(lastBeat, Instant.now()).toMinutes();
+                            if (elapsedMinutes >= 12) isStale = true;
+                        } catch (Exception ignored) {}
+                    }
+                    remoteLocked = !released && activeHost != null && !activeHost.isEmpty() && !isStale;
+                }
+
+                boolean shouldPingTunnel = !ctx.isServerRunning
+                        && !EmergencyModeFileState.isMarkerActive(workspace)
+                        && (genCheck.status() == CloudGenerationResult.Status.OK || genCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET)
+                        && !remoteLocked
+                        && hasResolvedAddr;
+                PingResult tunnelPing = shouldPingTunnel
+                        ? MinecraftServerPinger.pingMinecraftServer(resolvedAddr)
+                        : PingResult.offline();
+
+                final String finalActiveHost = activeHost;
+                final boolean finalRemoteLocked = remoteLocked;
                 SwingUtilities.invokeLater(() -> {
+                    if (!workspace.equals(ctx.rootDir)) return;
+                    ctx.lastCloudGenerationResult = genCheck;
+                    ctx.lastCloudCheckTimestamp = System.currentTimeMillis();
+                    String minCloudVer = genCheck.minOrchestratorVersion();
                     if (minCloudVer != null && ClusterUtils.compareVersions(ClusterUtils.APP_VERSION, minCloudVer) < 0) {
                         dashboard.showUpdateNoticeBanner("Notice: Cloud World Requires Orchestrator v" + minCloudVer + " (Local is v" + ClusterUtils.APP_VERSION + "). Please update!");
+                    }
+                    if (!ctx.isServerRunning || hasResolvedAddr) {
+                        dashboard.setIpAddress(hasResolvedAddr ? resolvedAddr : "");
                     }
                     if (ctx.isServerRunning) {
                         if (EmergencyModeFileState.isMarkerActive(workspace)) {
@@ -179,29 +222,10 @@ public final class ClusterStatusPoller {
                                         + " The reservation remains until the hoster pushes their save.");
                     } else if (genCheck.status() != CloudGenerationResult.Status.OK && genCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
                         dashboard.setStatusBadge("● Cloud Error (" + genCheck.status() + ")", ClusterTheme.COLOR_ROSE, genCheck.detailMessage());
-                    } else if (catRes.exitCode() == 0 && !catRes.stdout().isBlank()) {
-                        String activeHost = ClusterUtils.extractJsonString(catRes.stdout(), "host");
-                        boolean released = ClusterUtils.extractJsonBoolean(catRes.stdout(), "released", false);
-                        String timestampStr = ClusterUtils.extractJsonString(catRes.stdout(), "timestamp");
-                        boolean isStale = false;
-                        if (timestampStr != null && !timestampStr.isEmpty()) {
-                            try {
-                                Instant lastBeat = Instant.parse(timestampStr);
-                                long elapsedMinutes = Duration.between(lastBeat, Instant.now()).toMinutes();
-                                if (elapsedMinutes >= 12) isStale = true;
-                            } catch (Exception ignored) {}
-                        }
-                        if (!released && activeHost != null && !activeHost.isEmpty() && !isStale) {
-                            dashboard.setStatusBadge("● Active on " + activeHost, ClusterTheme.COLOR_AMBER, null);
-                            String sAddr = resolveDynamicServerAddress();
-                            if (sAddr != null && !sAddr.isEmpty() && !sAddr.equals("Connecting...")) {
-                                dashboard.setIpAddress(sAddr);
-                            }
-                        } else {
-                            updateIdleOrTunnelStatus();
-                        }
+                    } else if (finalRemoteLocked) {
+                        dashboard.setStatusBadge("● Active on " + finalActiveHost, ClusterTheme.COLOR_AMBER, null);
                     } else {
-                        updateIdleOrTunnelStatus();
+                        updateIdleOrTunnelStatus(tunnelPing);
                     }
                     ctx.lastStatusBadgeText = dashboard.getStatusBadgeText();
                     ctx.lastStatusBadgeColor = dashboard.getStatusBadgeColor();
@@ -211,22 +235,23 @@ public final class ClusterStatusPoller {
                     refreshLiveRadarAsync();
                 });
             } catch (Exception e) {
-                SwingUtilities.invokeLater(() ->
-                        dashboard.setStatusBadge("● Status Check Failed", ClusterTheme.COLOR_TEXT_MUTED, null));
+                SwingUtilities.invokeLater(() -> {
+                    if (workspace.equals(ctx.rootDir)) {
+                        dashboard.setStatusBadge("● Status Check Failed", ClusterTheme.COLOR_TEXT_MUTED, null);
+                    }
+                });
             } finally {
                 ctx.isPollingCloud.set(false);
+                if (pendingCloudRefresh.compareAndSet(true, false)) {
+                    SwingUtilities.invokeLater(() -> refreshCloudLockStatus(true));
+                }
             }
         });
     }
 
-    private void updateIdleOrTunnelStatus() {
-        String sAddr = resolveDynamicServerAddress();
-        if (sAddr != null && !sAddr.isEmpty() && !sAddr.equals("Connecting...")) {
-            dashboard.setIpAddress(sAddr);
-        }
-        PingResult pr = MinecraftServerPinger.pingMinecraftServer(sAddr);
-        if (pr.isOnline) {
-            dashboard.setStatusBadge(String.format("● Live on Tunnel (%d Online)", pr.onlinePlayers), ClusterTheme.COLOR_AMBER, null);
+    private void updateIdleOrTunnelStatus(PingResult tunnelPing) {
+        if (tunnelPing != null && tunnelPing.isOnline) {
+            dashboard.setStatusBadge(String.format("● Live on Tunnel (%d Online)", tunnelPing.onlinePlayers), ClusterTheme.COLOR_AMBER, null);
         } else {
             dashboard.setStatusBadge("● Cluster Available", ClusterTheme.COLOR_EMERALD, null);
         }
@@ -339,7 +364,7 @@ public final class ClusterStatusPoller {
                                 ctx.workerPool.submit(() -> {
                                     try {
                                         Path runningJar = ClusterUtils.getRunningJarPath();
-                                        Path updateFile = runningJar.resolveSibling("ServerLauncher.jar.update");
+                                        Path updateFile = runningJar.resolveSibling(runningJar.getFileName().toString() + ".update");
                                         GitHubUpdateChecker.downloadUpdate(info.downloadUrl(), updateFile, pct ->
                                                 SwingUtilities.invokeLater(() -> btn.setText("Downloading " + pct + "%"))
                                         );
@@ -374,24 +399,39 @@ public final class ClusterStatusPoller {
     }
 
     public void refreshLiveRadarAsync() {
+        Path workspace = ctx.rootDir;
+        if (workspace == null) return;
         ctx.workerPool.submit(() -> {
+            if (!workspace.equals(ctx.rootDir)) return;
             if (ctx.isServerStopping) {
                 showServerStoppingRadarStatus();
                 return;
             }
             try {
-                String targetAddr = ctx.isServerRunning ? "127.0.0.1:25565" : resolveDynamicServerAddress();
+                String configuredAddr = resolveDynamicServerAddress(workspace);
+                boolean hasConfiguredAddr = DashboardPanel.isConfiguredAddress(configuredAddr);
+                String targetAddr = ctx.isServerRunning ? "127.0.0.1:25565" : configuredAddr;
 
-                if (targetAddr == null || targetAddr.isBlank() || targetAddr.equals("Connecting...")) {
-                    SwingUtilities.invokeLater(() -> dashboard.showRadarOffline("No server endpoint configured"));
+                if (!workspace.equals(ctx.rootDir)) return;
+
+                if (!ctx.isServerRunning && !hasConfiguredAddr) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (!workspace.equals(ctx.rootDir)) return;
+                        dashboard.setIpAddress("");
+                        dashboard.showRadarOffline("No server endpoint configured");
+                    });
                     return;
                 }
 
                 PingResult pr = MinecraftServerPinger.pingMinecraftServer(targetAddr);
                 SwingUtilities.invokeLater(() -> {
+                    if (!workspace.equals(ctx.rootDir)) return;
                     if (ctx.isServerStopping) {
                         showServerStoppingRadarStatus();
                         return;
+                    }
+                    if (!ctx.isServerRunning || hasConfiguredAddr) {
+                        dashboard.setIpAddress(hasConfiguredAddr ? configuredAddr : "");
                     }
                     if (pr.isOnline) {
                         dashboard.showRadarOnline(pr, targetAddr);
@@ -406,8 +446,13 @@ public final class ClusterStatusPoller {
     }
 
     public String resolveDynamicServerAddress() {
+        return resolveDynamicServerAddress(ctx.rootDir);
+    }
+
+    public static String resolveDynamicServerAddress(Path workspace) {
+        if (workspace == null) return "Connecting...";
         try {
-            Path cfg = ctx.rootDir.resolve("config.json");
+            Path cfg = workspace.resolve("config.json");
             if (Files.exists(cfg)) {
                 String json = Files.readString(cfg);
                 String addr = ClusterUtils.extractJsonString(json, "server_address");
@@ -424,26 +469,21 @@ public final class ClusterStatusPoller {
         } catch (Exception ignored) {}
 
         try {
-            String playitAddr = PlayitService.resolvePlayitAddressFromToml(ctx.rootDir);
+            String playitAddr = PlayitService.resolvePlayitAddressFromToml(workspace);
             if (playitAddr != null && !playitAddr.isEmpty()) {
-                saveServerAddressToConfig(playitAddr);
+                ClusterUtils.saveServerAddressToConfig(workspace, playitAddr);
                 return playitAddr;
             }
         } catch (Exception ignored) {}
 
         try {
-            Path logFile = ctx.rootDir.resolve("logs").resolve("latest.log");
+            Path logFile = workspace.resolve("logs").resolve("latest.log");
             if (Files.exists(logFile)) {
                 List<String> lines = Files.readAllLines(logFile, StandardCharsets.UTF_8);
-                Pattern p = Pattern.compile(
-                        "(?:found minecraft java tunnel:\\s*|playit\\.gg:\\s*)([a-zA-Z0-9.-]+\\.(?:ply\\.gg|duckdns\\.org|tun\\.ply\\.gg))",
-                        Pattern.CASE_INSENSITIVE
-                );
                 for (int i = lines.size() - 1; i >= 0; i--) {
-                    Matcher m = p.matcher(lines.get(i));
-                    if (m.find()) {
-                        String detected = m.group(1).trim();
-                        saveServerAddressToConfig(detected);
+                    String detected = extractDetectedServerAddress(lines.get(i));
+                    if (detected != null) {
+                        ClusterUtils.saveServerAddressToConfig(workspace, detected);
                         return detected;
                     }
                 }
@@ -451,7 +491,7 @@ public final class ClusterStatusPoller {
         } catch (Exception ignored) {}
 
         try {
-            Path cfg = ctx.rootDir.resolve("config.json");
+            Path cfg = workspace.resolve("config.json");
             if (Files.exists(cfg)) {
                 String json = Files.readString(cfg);
                 String domain = ClusterUtils.extractJsonString(json, "domain");
@@ -464,19 +504,39 @@ public final class ClusterStatusPoller {
         return "Connecting...";
     }
 
+    private static final Pattern TUNNEL_LOG_ADDRESS_PATTERN = Pattern.compile(
+            "(?:found minecraft java tunnel:\\s*|playit\\.gg:\\s*|tunnel:\\s*|address:\\s*|=>\\s*)([a-zA-Z0-9.-]+\\.(?:ply\\.gg|playit\\.gg|play\\.gg|joinmc\\.link|duckdns\\.org)(?::\\d+)?)",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    public static String extractDetectedServerAddress(String line) {
+        if (line == null) return null;
+        String cleaned = PlayitService.stripAnsi(line);
+        if (cleaned.isEmpty() || PlayitService.isPlayitClaimPromptLine(cleaned)) return null;
+        String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("http://") || lower.contains("https://")) {
+            return null;
+        }
+        if (!lower.contains("ply.gg") && !lower.contains("playit.gg") && !lower.contains("play.gg")
+                && !lower.contains("joinmc.link") && !lower.contains("duckdns.org") && !lower.contains("tunnel")) {
+            return null;
+        }
+        Matcher m = TUNNEL_LOG_ADDRESS_PATTERN.matcher(cleaned);
+        if (m.find()) {
+            return m.group(1).trim();
+        }
+        Matcher bareMatcher = PlayitService.PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(cleaned);
+        if (bareMatcher.find()) {
+            return bareMatcher.group().trim();
+        }
+        return null;
+    }
+
     public void checkLineForServerAddress(String line) {
-        if (line == null) return;
-        if (line.contains("ply.gg") || line.contains("duckdns.org") || line.contains("tunnel")) {
-            Pattern p = Pattern.compile(
-                    "(?:found minecraft java tunnel:\\s*|playit\\.gg:\\s*|tunnel:\\s*|address:\\s*)([a-zA-Z0-9.-]+\\.(?:ply\\.gg|duckdns\\.org|tun\\.ply\\.gg))",
-                    Pattern.CASE_INSENSITIVE
-            );
-            Matcher m = p.matcher(line);
-            if (m.find()) {
-                String detected = m.group(1).trim();
-                SwingUtilities.invokeLater(() -> dashboard.setIpAddress(detected));
-                saveServerAddressToConfig(detected);
-            }
+        String detected = extractDetectedServerAddress(line);
+        if (detected != null) {
+            SwingUtilities.invokeLater(() -> dashboard.setIpAddress(detected));
+            saveServerAddressToConfig(detected);
         }
     }
 

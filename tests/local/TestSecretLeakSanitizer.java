@@ -11,7 +11,8 @@ import java.util.regex.*;
  *
  * Dynamically audits the Git-tracked codebase for credential leaks:
  * 1. Dynamically discovers active local secrets from untracked developer files
- *    (minecraft-server/config.json, scratch/playit.toml, playit.toml, env vars)
+ *    (registered clusters in ~/.minecraft-cluster/clusters.json, MinecraftClusters/*,
+ *     config.json, playit.toml, scratch/playit.toml, env vars)
  *    WITHOUT storing any hardcoded keys in this test file.
  * 2. Queries 'git ls-files' to obtain the exact list of tracked files in the repo.
  * 3. Enforces that no forbidden credential files (config.json, playit.toml, session locks)
@@ -157,13 +158,13 @@ public class TestSecretLeakSanitizer {
 
     private static Set<String> discoverLocalSecrets(Path rootDir) {
         Set<String> secrets = new HashSet<>();
+        List<Path> workspaceDirs = collectDeveloperWorkspaceDirs(rootDir);
 
         // Candidate JSON configuration paths
-        List<Path> candidateConfigs = List.of(
-                rootDir.resolve("config.json"),
-                rootDir.resolve("minecraft-server").resolve("config.json"),
-                rootDir.resolve("target").resolve("config.json")
-        );
+        List<Path> candidateConfigs = new ArrayList<>();
+        for (Path dir : workspaceDirs) {
+            candidateConfigs.add(dir.resolve("config.json"));
+        }
 
         for (Path p : candidateConfigs) {
             if (Files.isRegularFile(p)) {
@@ -177,12 +178,12 @@ public class TestSecretLeakSanitizer {
         }
 
         // Candidate TOML configuration paths
-        List<Path> candidateTomls = List.of(
-                rootDir.resolve("playit.toml"),
-                rootDir.resolve("minecraft-server").resolve("playit.toml"),
-                rootDir.resolve("scratch").resolve("playit.toml"),
-                rootDir.resolve("bin").resolve("playit.toml")
-        );
+        List<Path> candidateTomls = new ArrayList<>();
+        for (Path dir : workspaceDirs) {
+            candidateTomls.add(dir.resolve("playit.toml"));
+        }
+        candidateTomls.add(rootDir.resolve("scratch").resolve("playit.toml"));
+        candidateTomls.add(rootDir.resolve("bin").resolve("playit.toml"));
 
         Pattern tomlSecret = Pattern.compile("secret_key\\s*=\\s*\"([^\"]+)\"");
         for (Path p : candidateTomls) {
@@ -204,6 +205,50 @@ public class TestSecretLeakSanitizer {
         }
 
         return secrets;
+    }
+
+    private static List<Path> collectDeveloperWorkspaceDirs(Path rootDir) {
+        LinkedHashSet<Path> dirs = new LinkedHashSet<>();
+        dirs.add(rootDir);
+        dirs.add(rootDir.resolve("dist"));
+        dirs.add(rootDir.resolve("minecraft-server"));
+        dirs.add(rootDir.resolve("target"));
+
+        String userHome = System.getProperty("user.home", "");
+        if (!userHome.isBlank()) {
+            addChildClusterDirs(dirs, Paths.get(userHome, "MinecraftClusters"));
+            Path registryFile = Paths.get(userHome, ".minecraft-cluster", "clusters.json");
+            if (Files.isRegularFile(registryFile)) {
+                try {
+                    String regJson = Files.readString(registryFile, StandardCharsets.UTF_8);
+                    String storageRoot = ClusterUtils.extractJsonString(regJson, "storage_root");
+                    if (storageRoot != null && !storageRoot.isBlank()) {
+                        addChildClusterDirs(dirs, Paths.get(storageRoot));
+                    }
+                    Matcher clusterMatcher = Pattern.compile("\\{[^{}]*\"path\"\\s*:\\s*\"[^\"]+\"[^{}]*\\}", Pattern.DOTALL)
+                            .matcher(regJson);
+                    while (clusterMatcher.find()) {
+                        String rawPath = ClusterUtils.extractJsonString(clusterMatcher.group(0), "path");
+                        if (rawPath != null && !rawPath.isBlank()) {
+                            dirs.add(Paths.get(rawPath));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        Path parentDir = rootDir.getParent();
+        if (parentDir != null) {
+            addChildClusterDirs(dirs, parentDir.resolve("MinecraftClusters"));
+        }
+        addChildClusterDirs(dirs, rootDir.resolve("MinecraftClusters"));
+        return new ArrayList<>(dirs);
+    }
+
+    private static void addChildClusterDirs(Set<Path> dirs, Path parent) {
+        if (parent == null || !Files.isDirectory(parent)) return;
+        try (var stream = Files.list(parent)) {
+            stream.filter(Files::isDirectory).forEach(dirs::add);
+        } catch (Exception ignored) {}
     }
 
     private static void addIfValidSecret(Set<String> set, String secret) {

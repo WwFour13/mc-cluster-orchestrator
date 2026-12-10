@@ -208,7 +208,7 @@ public final class ServerStarter {
                     RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "heartbeat.scheduler.exception",
                             e.getClass().getSimpleName() + ": " + e.getMessage());
                 }
-            }, 0, heartbeatSec, TimeUnit.SECONDS);
+            }, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
         }
 
         // 4. Pre-Boot State Convergence
@@ -286,7 +286,7 @@ public final class ServerStarter {
                     RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "heartbeat.scheduler.exception",
                             e.getClass().getSimpleName() + ": " + e.getMessage());
                 }
-            }, 0, heartbeatSec, TimeUnit.SECONDS);
+            }, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
         }
 
         // In-Flight Signaling: check every 60 seconds (1 minute cadence, suppressed in emergency mode)
@@ -311,7 +311,8 @@ public final class ServerStarter {
         if (playitBin != null) {
             System.out.println("[Playit Sidecar] Starting standalone Playit tunnel agent (" + playitBin + ")...");
             try {
-                ProcessBuilder playitPb = new ProcessBuilder(playitBin, "start");
+                Path clusterSecret = PlayitService.prepareClusterSecretPath(rootDir, playitBin);
+                ProcessBuilder playitPb = new ProcessBuilder(PlayitService.buildPlayitStartCommand(playitBin, clusterSecret));
                 playitPb.directory(rootDir.toFile());
                 playitPb.redirectErrorStream(true);
                 Process startedPlayitProcess = playitPb.start();
@@ -320,13 +321,22 @@ public final class ServerStarter {
                         "pid=" + startedPlayitProcess.pid());
                 Thread playitOutputReader = new Thread(() -> {
                     PlayitOutputFilter outputFilter = new PlayitOutputFilter();
+                    boolean claimNoticePrinted = false;
                     try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                             startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
                         while ((line = reader.readLine()) != null) {
+                            String cleanLine = PlayitService.stripAnsi(line);
                             PlayitService.logPlayitOutputLine(rootDir, outputFilter, line);
-                            if (outputFilter.shouldLog(line)) {
-                                System.out.println("[PlayIt] " + line);
+                            if (!cleanLine.isEmpty() && outputFilter.shouldLog(cleanLine)) {
+                                System.out.println("[PlayIt] " + cleanLine);
+                            }
+                            String claimUrl = PlayitService.extractPlayitClaimUrl(cleanLine);
+                            if (!claimNoticePrinted && (claimUrl != null || PlayitService.isPlayitClaimPromptLine(cleanLine))) {
+                                claimNoticePrinted = true;
+                                System.out.println("[Playit Sidecar] Open "
+                                        + (claimUrl != null ? claimUrl : "the claim link above")
+                                        + " to bind a unique tunnel for this cluster (" + clusterSecret + ").");
                             }
                         }
                     } catch (IOException e) {

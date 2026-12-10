@@ -238,12 +238,41 @@ public class ClusterRegistry {
         }
     }
 
+    public static synchronized List<Path> peekRegisteredClusterDirectories() {
+        List<Path> paths = new ArrayList<>();
+        if (instance != null) {
+            for (ClusterProfile cp : instance.clusters) {
+                if (cp.path != null && !cp.path.isBlank()) {
+                    paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                }
+            }
+            return paths;
+        }
+        try {
+            String userHome = System.getProperty("user.home", "");
+            Path regFile = Paths.get(userHome, ".minecraft-cluster", "clusters.json");
+            if (Files.isRegularFile(regFile)) {
+                String content = Files.readString(regFile);
+                for (ClusterProfile cp : parseClusterProfiles(content)) {
+                    if (cp.path != null && !cp.path.isBlank()) {
+                        paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return paths;
+    }
+
     private void parseJson(String json) {
         clusters.clear();
         this.activeClusterId = ClusterUtils.extractJsonString(json, "active_cluster");
         this.storageRoot = ClusterUtils.extractJsonString(json, "storage_root");
+        clusters.addAll(parseClusterProfiles(json));
+    }
 
-        // Parse clusters array
+    private static List<ClusterProfile> parseClusterProfiles(String json) {
+        List<ClusterProfile> parsed = new ArrayList<>();
+        if (json == null || json.isBlank()) return parsed;
         Pattern clusterObjPattern = Pattern.compile("\\{[^{}]*\"id\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", Pattern.DOTALL);
         Matcher matcher = clusterObjPattern.matcher(json);
         while (matcher.find()) {
@@ -256,9 +285,10 @@ public class ClusterRegistry {
             cp.serverAddress = ClusterUtils.extractJsonString(obj, "server_address");
             cp.lastActive = ClusterUtils.extractJsonLong(obj, "last_active", System.currentTimeMillis());
             if (!cp.id.isEmpty()) {
-                clusters.add(cp);
+                parsed.add(cp);
             }
         }
+        return parsed;
     }
 
     private static String escapeJson(String raw) {

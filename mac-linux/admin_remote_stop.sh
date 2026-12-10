@@ -12,12 +12,18 @@ read -r -p "Enter shutdown reason (default: Admin maintenance): " REASON
 REASON=${REASON:-Admin maintenance}
 
 echo ""
-if [ -f "minecraft-server/ServerLauncher.jar" ]; then
+if [ -f "dist/MinecraftCluster.jar" ]; then
+    java -jar "dist/MinecraftCluster.jar" remote-stop "$REASON"
+elif [ -f "$HOME/minecraft-cluster/MinecraftCluster.jar" ]; then
+    java -jar "$HOME/minecraft-cluster/MinecraftCluster.jar" remote-stop "$REASON"
+elif [ -f "MinecraftCluster.jar" ]; then
+    java -jar "MinecraftCluster.jar" remote-stop "$REASON"
+elif [ -f "minecraft-server/MinecraftCluster.jar" ]; then
+    java -jar "minecraft-server/MinecraftCluster.jar" remote-stop "$REASON"
+elif [ -f "minecraft-server/ServerLauncher.jar" ]; then
     java -jar "minecraft-server/ServerLauncher.jar" remote-stop "$REASON"
-elif [ -f "ServerLauncher.jar" ]; then
-    java -jar "ServerLauncher.jar" remote-stop "$REASON"
 else
-    echo "[ERROR] ServerLauncher.jar not found! Run mac-linux/build.sh first."
+    echo "[ERROR] MinecraftCluster.jar not found! Run mac-linux/build.sh first."
     exit 1
 fi
 

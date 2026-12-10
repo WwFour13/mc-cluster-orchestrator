@@ -14,7 +14,7 @@ Write-Host "========================================================" -Foregroun
 Write-Host " [GitHub Release Packager] Assembling Windows Release Assets" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
-# 1. Run main build to ensure ServerLauncher.jar is current
+# 1. Run main build to ensure MinecraftCluster.jar is current
 Write-Host "`n[1/5] Compiling Java runtime sources..." -ForegroundColor Yellow
 $buildBat = Join-Path $RootDir "windows\build.bat"
 & cmd.exe /c "$buildBat < nul"
@@ -22,7 +22,8 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Build failed." -ForegroundColor Red
     exit 1
 }
-$clusterGuardJar = Join-Path $RootDir "minecraft-server\plugins\ClusterGuard.jar"
+$distDir = Join-Path $RootDir "dist"
+$clusterGuardJar = Join-Path $distDir "plugins\ClusterGuard.jar"
 if (!(Test-Path -LiteralPath $clusterGuardJar -PathType Leaf)) {
     Write-Host "[ERROR] Required ClusterGuard fail-safe plugin was not built." -ForegroundColor Red
     exit 1
@@ -39,20 +40,20 @@ $csInstaller = Join-Path $RootDir "windows\installer\Installer.cs"
 $csLauncher = Join-Path $RootDir "windows\launcher\Launcher.cs"
 $iconPath = Join-Path $RootDir "templates\icon.ico"
 $outInstaller = Join-Path $ReleaseOutDir "MinecraftClusterSetup.exe"
-$outLauncher = Join-Path $RootDir "minecraft-server\MinecraftCluster.exe"
+$outLauncher = Join-Path $distDir "MinecraftCluster.exe"
 
 # 2a. Compile Installer (MinecraftClusterSetup.exe)
 & $csc /nologo /target:winexe /win32icon:"$iconPath" /out:"$outInstaller" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "$csInstaller"
 if ($LASTEXITCODE -eq 0 -and (Test-Path $outInstaller)) {
     $exeSize = [math]::Round((Get-Item $outInstaller).Length / 1KB, 1)
     Write-Host "  [OK] MinecraftClusterSetup.exe compiled successfully ($exeSize KB)" -ForegroundColor Green
-    Copy-Item -Path $outInstaller -Destination (Join-Path $RootDir "minecraft-server\MinecraftClusterSetup.exe") -Force
+    Copy-Item -Path $outInstaller -Destination (Join-Path $distDir "MinecraftClusterSetup.exe") -Force
 } else {
     Write-Host "[ERROR] Failed to compile MinecraftClusterSetup.exe" -ForegroundColor Red
     exit 1
 }
 
-# 2b. Compile Internal Native Launcher (minecraft-server\MinecraftCluster.exe)
+# 2b. Compile Internal Native Launcher (dist\MinecraftCluster.exe)
 $tempLauncher = Join-Path $env:TEMP "MinecraftCluster_build.exe"
 & $csc /nologo /target:winexe /win32icon:"$iconPath" /out:"$tempLauncher" /r:System.Windows.Forms.dll /r:System.Drawing.dll "$csLauncher"
 if ($LASTEXITCODE -eq 0 -and (Test-Path $tempLauncher)) {
@@ -76,10 +77,10 @@ $targetWin = Join-Path $stagingWin "minecraft-server"
 New-Item -ItemType Directory -Path $targetWin | Out-Null
 
 try {
-    # Copy Native Launcher & ServerLauncher.jar
+    # Copy Native Launcher & MinecraftCluster.jar
     $launcherToCopy = if (Test-Path $tempLauncher) { $tempLauncher } else { $outLauncher }
     Copy-Item -Path $launcherToCopy -Destination (Join-Path $targetWin "MinecraftCluster.exe") -Force
-    Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination $targetWin -Force
+    Copy-Item -Path "$distDir\MinecraftCluster.jar" -Destination $targetWin -Force
     Copy-Item -Path "$RootDir\templates\rclone-filter.txt" -Destination $targetWin -Force
     Copy-Item -Path "$RootDir\templates\admin-dist-filter.txt" -Destination $targetWin -Force
     if (Test-Path "$RootDir\templates\eula.txt") {
@@ -88,11 +89,11 @@ try {
     if (Test-Path "$RootDir\templates\config.example.json") {
         Copy-Item -Path "$RootDir\templates\config.example.json" -Destination (Join-Path $targetWin "[template]config.json") -Force
     }
-    if (Test-Path "$RootDir\minecraft-server\spigot.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\spigot.yml" -Destination $targetWin -Force
+    if (Test-Path "$distDir\spigot.yml") {
+        Copy-Item -Path "$distDir\spigot.yml" -Destination $targetWin -Force
     }
-    if (Test-Path "$RootDir\minecraft-server\bukkit.yml") {
-        Copy-Item -Path "$RootDir\minecraft-server\bukkit.yml" -Destination $targetWin -Force
+    if (Test-Path "$distDir\bukkit.yml") {
+        Copy-Item -Path "$distDir\bukkit.yml" -Destination $targetWin -Force
     }
     if (Test-Path "$RootDir\LICENSE") {
         Copy-Item -Path "$RootDir\LICENSE" -Destination $targetWin -Force
@@ -102,10 +103,10 @@ try {
     }
 
     # Plugins (Pre-package ClusterGuard fail-safe; exclude legacy PlayIt jar)
-    if (Test-Path "$RootDir\minecraft-server\plugins") {
+    if (Test-Path "$distDir\plugins") {
         $pluginsWin = Join-Path $targetWin "plugins"
         New-Item -ItemType Directory -Path $pluginsWin | Out-Null
-        Get-ChildItem -Path "$RootDir\minecraft-server\plugins\*.jar" | ForEach-Object {
+        Get-ChildItem -Path "$distDir\plugins\*.jar" | ForEach-Object {
             if ($_.Name -notlike "*playit*") {
                 Copy-Item -Path $_.FullName -Destination $pluginsWin -Force
             }
@@ -115,8 +116,8 @@ try {
     # Application assets directory (icon only; third-party rclone/playit and Paper core.dat are fetched with SHA-256 verification on install/first launch)
     $binDir = Join-Path $targetWin "bin"
     New-Item -ItemType Directory -Path $binDir | Out-Null
-    if (Test-Path "$RootDir\minecraft-server\bin\icon.ico") {
-        Copy-Item -Path "$RootDir\minecraft-server\bin\icon.ico" -Destination $binDir -Force
+    if (Test-Path "$distDir\bin\icon.ico") {
+        Copy-Item -Path "$distDir\bin\icon.ico" -Destination $binDir -Force
     } elseif (Test-Path "$RootDir\templates\icon.ico") {
         Copy-Item -Path "$RootDir\templates\icon.ico" -Destination (Join-Path $binDir "icon.ico") -Force
     }
@@ -135,12 +136,15 @@ try {
 # Stage common release assets. Unix ZIPs are built on their native runners
 # by mac-linux/package_release_assets.sh so executable mode bits survive.
 Copy-Item -Path "$RootDir\install.sh" -Destination (Join-Path $ReleaseOutDir "install.sh") -Force
-Copy-Item -Path "$RootDir\minecraft-server\ServerLauncher.jar" -Destination (Join-Path $ReleaseOutDir "ServerLauncher.jar") -Force
+Copy-Item -Path "$distDir\MinecraftCluster.jar" -Destination (Join-Path $ReleaseOutDir "MinecraftCluster.jar") -Force
+# Transition release compatibility: ship legacy ServerLauncher.jar asset alongside MinecraftCluster.jar so older clients self-update cleanly.
+Copy-Item -Path "$distDir\MinecraftCluster.jar" -Destination (Join-Path $ReleaseOutDir "ServerLauncher.jar") -Force
 Copy-Item -LiteralPath $clusterGuardJar -Destination (Join-Path $ReleaseOutDir "ClusterGuard.jar") -Force
 Write-Host "  [OK] ClusterGuard.jar staged" -ForegroundColor Green
 
 Write-Host "  [OK] install.sh staged" -ForegroundColor Green
-Write-Host "  [OK] ServerLauncher.jar staged" -ForegroundColor Green
+Write-Host "  [OK] MinecraftCluster.jar staged" -ForegroundColor Green
+Write-Host "  [OK] ServerLauncher.jar staged (transition asset)" -ForegroundColor Green
 
 # Print Manifest
 Write-Host "`n========================================================" -ForegroundColor Green

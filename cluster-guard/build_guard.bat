@@ -25,13 +25,10 @@ if %ERRORLEVEL% neq 0 (
     )
 )
 
-:: 2. Resolve Classpath: core binary, libraries, or bundled paper-api
+:: 2. Resolve Classpath: lib\paper-api-1.20.4.jar or optional core binary
 set "CP="
-if exist "%GUARD_DIR%\..\..\minecraft-server\bin\core.dat" (
-    for %%A in ("%GUARD_DIR%\..\..\minecraft-server\bin\core.dat") do if %%~zA gtr 1000 set "CP=%GUARD_DIR%\..\..\minecraft-server\bin\core.dat"
-)
-if exist "%GUARD_DIR%\..\minecraft-server\bin\core.dat" (
-    for %%A in ("%GUARD_DIR%\..\minecraft-server\bin\core.dat") do if %%~zA gtr 1000 set "CP=%GUARD_DIR%\..\minecraft-server\bin\core.dat"
+if exist "%GUARD_DIR%\..\dist\bin\core.dat" (
+    for %%A in ("%GUARD_DIR%\..\dist\bin\core.dat") do if %%~zA gtr 1000 set "CP=%GUARD_DIR%\..\dist\bin\core.dat"
 )
 if exist "%GUARD_DIR%\lib\paper-api-1.20.4.jar" (
     if "!CP!"=="" (set "CP=%GUARD_DIR%\lib\paper-api-1.20.4.jar") else (set "CP=!CP!;%GUARD_DIR%\lib\paper-api-1.20.4.jar")
@@ -43,7 +40,7 @@ if "!CP!"=="" (
     where mvn >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Paper API was not found and Maven is unavailable.
-        echo Install Maven or provide minecraft-server\bin\core.dat or lib\paper-api-1.20.4.jar.
+        echo Install Maven or provide lib\paper-api-1.20.4.jar.
         exit /b 1
     )
 
@@ -54,7 +51,7 @@ if "!CP!"=="" (
         exit /b 1
     )
 
-    set "PLUGINS_DEST=%GUARD_DIR%\..\minecraft-server\plugins"
+    set "PLUGINS_DEST=%GUARD_DIR%\..\dist\plugins"
     if not exist "!PLUGINS_DEST!" mkdir "!PLUGINS_DEST!"
     if not exist "%GUARD_DIR%\target\ClusterGuard.jar" (
         echo [ERROR] Maven did not produce ClusterGuard.jar.
@@ -84,20 +81,8 @@ if %ERRORLEVEL% neq 0 (
 copy /y "%GUARD_DIR%\src\main\resources\plugin.yml" "%GUARD_DIR%\target-build\plugin.yml" >nul
 
 :: 4. Resolve destination
-set "PLUGINS_DEST="
-if exist "%GUARD_DIR%\..\..\minecraft-server\plugins" set "PLUGINS_DEST=%GUARD_DIR%\..\..\minecraft-server\plugins"
-if exist "%GUARD_DIR%\..\minecraft-server\plugins" set "PLUGINS_DEST=%GUARD_DIR%\..\minecraft-server\plugins"
-if "!PLUGINS_DEST!"=="" (
-    if exist "%GUARD_DIR%\..\..\minecraft-server" (
-        mkdir "%GUARD_DIR%\..\..\minecraft-server\plugins"
-        set "PLUGINS_DEST=%GUARD_DIR%\..\..\minecraft-server\plugins"
-    ) else if exist "%GUARD_DIR%\..\minecraft-server" (
-        mkdir "%GUARD_DIR%\..\minecraft-server\plugins"
-        set "PLUGINS_DEST=%GUARD_DIR%\..\minecraft-server\plugins"
-    ) else (
-        set "PLUGINS_DEST=%GUARD_DIR%"
-    )
-)
+set "PLUGINS_DEST=%GUARD_DIR%\..\dist\plugins"
+if not exist "!PLUGINS_DEST!" mkdir "!PLUGINS_DEST!"
 
 echo [3/3] Packaging and deploying ClusterGuard.jar...
 set "PKG_PS1=%GUARD_DIR%\..\windows\package_jar.ps1"

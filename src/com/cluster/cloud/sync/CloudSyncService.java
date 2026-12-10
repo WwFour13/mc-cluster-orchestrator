@@ -96,6 +96,33 @@ public final class CloudSyncService {
         return pullFromB2(rootDir, rclone, b2Target, staleMin, force, -1, -1.0);
     }
 
+    public static final double EMPTY_WORLD_EGRESS_BLOCK_THRESHOLD_MB = 50.0;
+    public static final double HARD_EGRESS_BLOCK_THRESHOLD_MB = 600.0;
+
+    /**
+     * Evaluates whether an inbound cloud download should be blocked to preserve Backblaze B2 daily egress.
+     * Sub-50 MB metadata/fresh-cluster pulls (including 0.0 MB manifest/config syncs before world creation)
+     * are allowed so newly created clusters can bootstrap cleanly.
+     */
+    public static String getBlockedEgressReason(Path rootDir, double estMb) {
+        if (estMb > HARD_EGRESS_BLOCK_THRESHOLD_MB) {
+            return String.format(
+                    "LARGE CLOUD DOWNLOAD BLOCKED (%.1f MB)\n\n"
+                            + "This download would consume over 60%% of the cluster's daily free bandwidth.\n"
+                            + "To prevent locking out the cluster, automatic cloud download is restricted.\n\n"
+                            + "Workaround: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with zero cloud egress.",
+                    estMb);
+        }
+        if (estMb >= EMPTY_WORLD_EGRESS_BLOCK_THRESHOLD_MB && ClusterUtils.isWorldEmpty(rootDir)) {
+            return String.format(
+                    "INITIAL WORLD DOWNLOAD BLOCKED (%.1f MB)\n\n"
+                            + "Your local world folder is empty and downloading the full cloud world would consume significant daily bandwidth.\n"
+                            + "Workaround: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to initialize with zero cloud egress.",
+                    estMb);
+        }
+        return null;
+    }
+
     public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force, int knownCloudGen, double knownEstMb) {
         return HostMotd.withTransferLock(() -> {
             long startedNanos = System.nanoTime();
@@ -154,25 +181,16 @@ public final class CloudSyncService {
         if (knownEstMb < 0) {
             System.out.printf("[B2 Sync] Cloud sync volume: %.1f MB estimated.%n", estMb);
         }
-        if (estMb > 0 && ClusterUtils.isWorldEmpty(rootDir)) {
+        String egressBlockReason = getBlockedEgressReason(rootDir, estMb);
+        if (egressBlockReason != null) {
             System.err.println("\n========================================================");
-            System.err.printf("[EGRESS GUARD] Initial cloud download of %.1f MB blocked to preserve cluster daily quota.%n", estMb);
-            System.err.println("  Downloading full world from scratch risks locking out the entire cluster for 24 hours.");
-            System.err.println("  Tip: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to onboard with zero cloud egress.");
+            System.err.println("[EGRESS GUARD] " + egressBlockReason.replace("\n\n", "\n  ").replace("\n", "\n  "));
             System.err.println("========================================================\n");
             return false;
         }
-
-        if (estMb > 800.0) {
-            System.err.println("\n========================================================");
-            System.err.printf("[EGRESS GUARD] Cloud download of %.1f MB blocked to preserve cluster daily quota.%n", estMb);
-            System.err.println("  Downloading this volume risks locking out the entire cluster for 24 hours.");
-            System.err.println("  Tip: Ask the active host for a 'YYYY-MM-DD-cohost-files-gen-#.zip' to sync with zero cloud egress.");
-            System.err.println("========================================================\n");
-            return false;
-        } else if (estMb >= 350.0) {
+        if (estMb >= 350.0) {
             System.out.printf("[B2 Sync Advisory] Notice: Inbound sync will download %.1f MB (~%.0f%% of daily quota).%n", estMb, (estMb / 1000.0) * 100);
-            if (!GraphicsEnvironment.isHeadless()) {
+            if (knownEstMb < 0 && !GraphicsEnvironment.isHeadless()) {
                 final boolean[] userApproved = new boolean[]{true};
                 try {
                     SwingUtilities.invokeAndWait(() -> {

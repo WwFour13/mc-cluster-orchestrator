@@ -120,13 +120,46 @@ def ping_client(host, port):
     s.close()
     return json.loads(raw_json.decode('utf-8'))
 
+def resolve_cluster_dirs():
+    dirs = []
+    registry_path = os.path.join(os.path.expanduser("~"), ".minecraft-cluster", "clusters.json")
+    if os.path.isfile(registry_path):
+        try:
+            with open(registry_path, "r", encoding="utf-8") as f:
+                reg = json.load(f)
+            active_id = reg.get("active_cluster", "")
+            for entry in reg.get("clusters", []):
+                p = entry.get("path", "")
+                if p and entry.get("id", "") == active_id:
+                    dirs.insert(0, p)
+                elif p:
+                    dirs.append(p)
+        except Exception:
+            pass
+    for base in (
+        os.path.abspath(os.path.join(os.getcwd(), "..", "MinecraftClusters")),
+        os.path.join(os.path.expanduser("~"), "MinecraftClusters"),
+    ):
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                full = os.path.join(base, name)
+                if os.path.isdir(full) and full not in dirs:
+                    dirs.append(full)
+    dirs.extend(["minecraft-server", "."])
+    return dirs
+
 if __name__ == "__main__":
     t_srv = threading.Thread(target=mock_minecraft_server, daemon=True)
     t_srv.start()
     time.sleep(1)
 
-    playit_bin = os.path.abspath("minecraft-server/bin/playit.exe")
-    secret_path = os.path.abspath("minecraft-server/playit.toml")
+    cluster_dirs = resolve_cluster_dirs()
+    playit_bin = next((os.path.abspath(p) for p in (
+        [os.path.join(d, "bin", "playit.exe") for d in cluster_dirs]
+        + [os.path.join("dist", "bin", "playit.exe"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "MinecraftCluster", "bin", "playit.exe")]
+    ) if os.path.isfile(p)), os.path.abspath("playit.exe"))
+    secret_path = next((os.path.abspath(p) for p in [os.path.join(d, "playit.toml") for d in cluster_dirs] if os.path.isfile(p)),
+                       os.path.abspath("playit.toml"))
 
     print("[Harness] Spawning playit.exe start...")
     playit_proc = subprocess.Popen(

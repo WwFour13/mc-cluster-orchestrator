@@ -246,7 +246,7 @@ namespace MinecraftClusterInstaller
                 }
                 else
                 {
-                    string jarPath = Path.Combine(targetDirectory, "ServerLauncher.jar");
+                    string jarPath = Path.Combine(targetDirectory, "MinecraftCluster.jar");
                     if (File.Exists(jarPath))
                     {
                         ProcessStartInfo psi = new ProcessStartInfo
@@ -333,10 +333,15 @@ namespace MinecraftClusterInstaller
 
         private string EnsureThirdPartyTools(string javaExe)
         {
-            string jarPath = Path.Combine(targetDirectory, "ServerLauncher.jar");
+            string jarPath = Path.Combine(targetDirectory, "MinecraftCluster.jar");
             if (!File.Exists(jarPath))
             {
-                throw new FileNotFoundException("ServerLauncher.jar was not found after extracting the release package.", jarPath);
+                throw new FileNotFoundException("MinecraftCluster.jar was not found after extracting the release package.", jarPath);
+            }
+            string legacyJarPath = Path.Combine(targetDirectory, "ServerLauncher.jar");
+            if (File.Exists(legacyJarPath))
+            {
+                try { File.Delete(legacyJarPath); } catch { }
             }
             string javaCommand = string.IsNullOrEmpty(javaExe) ? "java" : javaExe;
             ProcessStartInfo psi = new ProcessStartInfo
@@ -453,14 +458,23 @@ namespace MinecraftClusterInstaller
         private void DeployApplicationBundle()
         {
             string currentDir = AppDomain.CurrentDomain.BaseDirectory;
-            string localJar = Path.Combine(currentDir, "ServerLauncher.jar");
+            string localJar = Path.Combine(currentDir, "MinecraftCluster.jar");
             string localExe = Path.Combine(currentDir, "MinecraftCluster.exe");
+            string localZip = Path.Combine(currentDir, "Minecraft-Cluster-Windows-Portable.zip");
 
-            // Local Mode: If installer is adjacent to ServerLauncher.jar and MinecraftCluster.exe, copy local files directly
+            // Local Mode 1: If installer is adjacent to MinecraftCluster.jar and MinecraftCluster.exe, copy local files directly
             if (File.Exists(localJar) && File.Exists(localExe))
             {
                 UpdateStatus("[3/4] Copying files from local package...", 60);
                 CopyDirectoryRecursive(currentDir, targetDirectory);
+                return;
+            }
+
+            // Local Mode 2: If installer is adjacent to a locally built portable release ZIP (e.g. out\release\), extract it cleanly
+            if (File.Exists(localZip))
+            {
+                UpdateStatus("[3/4] Extracting local release package...", 70);
+                ExtractZipWithOverwrite(localZip, targetDirectory);
                 return;
             }
 
@@ -483,14 +497,32 @@ namespace MinecraftClusterInstaller
                 }
 
                 UpdateStatus("[3/4] Extracting platform assets...", 80);
-                ZipFile.ExtractToDirectory(tempZip, targetDirectory);
-                FlattenNestedFolder(targetDirectory);
+                ExtractZipWithOverwrite(tempZip, targetDirectory);
             }
             finally
             {
                 if (File.Exists(tempZip))
                 {
                     try { File.Delete(tempZip); } catch { }
+                }
+            }
+        }
+
+        private void ExtractZipWithOverwrite(string zipPath, string destinationDir)
+        {
+            string extractTemp = Path.Combine(Path.GetTempPath(), "mc-extract-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(extractTemp);
+            try
+            {
+                ZipFile.ExtractToDirectory(zipPath, extractTemp);
+                FlattenNestedFolder(extractTemp);
+                CopyDirectoryRecursive(extractTemp, destinationDir);
+            }
+            finally
+            {
+                if (Directory.Exists(extractTemp))
+                {
+                    try { Directory.Delete(extractTemp, true); } catch { }
                 }
             }
         }
@@ -527,7 +559,7 @@ namespace MinecraftClusterInstaller
             string startMenuDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string targetExe = Path.Combine(targetDirectory, "MinecraftCluster.exe");
             string iconPath = Path.Combine(targetDirectory, "bin\\icon.ico");
-            string finalTarget = File.Exists(targetExe) ? targetExe : Path.Combine(targetDirectory, "ServerLauncher.jar");
+            string finalTarget = File.Exists(targetExe) ? targetExe : Path.Combine(targetDirectory, "MinecraftCluster.jar");
             bool isExe = File.Exists(targetExe);
 
             string script = string.Format(@"

@@ -30,6 +30,8 @@ public final class SyncFilterValidator {
 - session.lock
 - **/session.lock
 - remote_stop.signal
+- MinecraftCluster.jar
+- MinecraftCluster.jar.update
 - ServerLauncher.jar
 - ServerLauncher.jar.update
 - *.jar
@@ -137,6 +139,8 @@ public final class SyncFilterValidator {
             "- session.lock",
             "- **/session.lock",
             "- remote_stop.signal",
+            "- MinecraftCluster.jar",
+            "- MinecraftCluster.jar.update",
             "- ServerLauncher.jar",
             "- ServerLauncher.jar.update",
             "- *.jar",
@@ -160,6 +164,10 @@ public final class SyncFilterValidator {
             "+ /START_SERVER.bat",
             "+ /START_SERVER.command");
 
+    private static final Set<String> OPTIONAL_PRE_RENAME_EXCLUDES = Set.of(
+            "- MinecraftCluster.jar",
+            "- MinecraftCluster.jar.update");
+
     private SyncFilterValidator() {}
 
     public static boolean ensureFilterIntegrity(Path rootDir) {
@@ -178,6 +186,8 @@ public final class SyncFilterValidator {
                     writeStrictFilter(filterPath, "Migrated legacy permissive filter to strict default-deny allow-list.");
                 } else if (hasOnlyRetiredScriptIncludes(content)) {
                     writeStrictFilter(filterPath, "Migrated retired wrapper rules from strict sync allow-list.");
+                } else if (isValidPreRenameStrictFilter(content)) {
+                    writeStrictFilter(filterPath, "Upgraded pre-rename strict allow-list to exclude MinecraftCluster.jar.");
                 } else if (!isStrictSyncFilter(content)) {
                     System.err.println("[Filter Guard] Existing rclone-filter.txt is not a verified strict allow-list. Cloud sync is blocked; replace it with the current template.");
                     return false;
@@ -202,7 +212,12 @@ public final class SyncFilterValidator {
         String stripped = String.join("\n", content.lines()
                 .filter(line -> !RETIRED_FILTER_INCLUDES.contains(line.trim()))
                 .toList());
-        return isStrictSyncFilter(stripped);
+        return isStrictSyncFilter(stripped, OPTIONAL_PRE_RENAME_EXCLUDES);
+    }
+
+    private static boolean isValidPreRenameStrictFilter(String content) {
+        return !isStrictSyncFilter(content, Set.of())
+                && isStrictSyncFilter(content, OPTIONAL_PRE_RENAME_EXCLUDES);
     }
 
     private static void writeStrictFilter(Path filterPath, String successMessage) throws IOException {
@@ -211,6 +226,10 @@ public final class SyncFilterValidator {
     }
 
     private static boolean isStrictSyncFilter(String content) {
+        return isStrictSyncFilter(content, Set.of());
+    }
+
+    private static boolean isStrictSyncFilter(String content, Set<String> optionalExcludes) {
         List<String> rules = content.lines()
                 .map(String::trim)
                 .filter(line -> !line.isEmpty() && !line.startsWith("#") && !line.startsWith(";"))
@@ -230,6 +249,9 @@ public final class SyncFilterValidator {
         if (firstInclude == rules.size()) return false;
 
         for (String requiredExclude : REQUIRED_FILTER_EXCLUDES) {
+            if (optionalExcludes != null && optionalExcludes.contains(requiredExclude)) {
+                continue;
+            }
             int excludeIndex = rules.indexOf(requiredExclude);
             if (excludeIndex < 0 || excludeIndex >= firstInclude) return false;
         }

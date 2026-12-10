@@ -270,6 +270,11 @@ public final class ServerKiller {
         System.out.println("\n[6/6] Runtime terminated. Stopping background services...");
         if (heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
             heartbeatScheduler.shutdownNow();
+            try {
+                heartbeatScheduler.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         if (activePlayitProcess != null && activePlayitProcess.isAlive()) {

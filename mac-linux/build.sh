@@ -3,13 +3,13 @@ set -e
 ORCH_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "========================================================"
-echo "[MC Cluster Orchestrator] Building ServerLauncher..."
+echo "[MC Cluster Orchestrator] Building MinecraftCluster..."
 echo "========================================================"
 
 # 1. Resolve destination directory
-TARGET_DIR="$ORCH_DIR/minecraft-server"
+TARGET_DIR="$ORCH_DIR/dist"
 if [ ! -d "$TARGET_DIR" ]; then
-    echo "[INFO] 'minecraft-server' directory not found. Creating it at '$TARGET_DIR'..."
+    echo "[INFO] 'dist' directory not found. Creating it at '$TARGET_DIR'..."
     mkdir -p "$TARGET_DIR"
 fi
 
@@ -22,21 +22,21 @@ find "$ORCH_DIR/src" -name '*.java' > "$ORCH_DIR/sources.txt"
 javac --release 21 -encoding UTF-8 -d "$ORCH_DIR/build_out" @"$ORCH_DIR/sources.txt"
 rm -f "$ORCH_DIR/sources.txt"
 
-# 3. Write Manifest & Package ServerLauncher.jar
-echo "[2/3] Packaging ServerLauncher.jar..."
+# 3. Write Manifest & Package MinecraftCluster.jar
+echo "[2/3] Packaging MinecraftCluster.jar..."
 cat << 'EOF' > "$ORCH_DIR/build_out/META-INF/MANIFEST.MF"
 Manifest-Version: 1.0
 Main-Class: com.cluster.app.LauncherApp
 
 EOF
 
-jar cfm "$TARGET_DIR/ServerLauncher.jar" "$ORCH_DIR/build_out/META-INF/MANIFEST.MF" -C "$ORCH_DIR/build_out" .
+jar cfm "$TARGET_DIR/MinecraftCluster.jar" "$ORCH_DIR/build_out/META-INF/MANIFEST.MF" -C "$ORCH_DIR/build_out" .
 rm -rf "$ORCH_DIR/build_out"
 
-if [ -f "$TARGET_DIR/ServerLauncher.jar" ]; then
-    echo "Successfully built and deployed ServerLauncher.jar to $TARGET_DIR/"
+if [ -f "$TARGET_DIR/MinecraftCluster.jar" ]; then
+    echo "Successfully built and deployed MinecraftCluster.jar to $TARGET_DIR/"
 else
-    echo "[ERROR] Failed to package ServerLauncher.jar."
+    echo "[ERROR] Failed to package MinecraftCluster.jar."
     exit 1
 fi
 
@@ -81,10 +81,6 @@ if [ -d "$ORCH_DIR/templates" ]; then
         cp -f "$ORCH_DIR/templates/admin-dist-filter.txt" "$TARGET_DIR/admin-dist-filter.txt"
         echo "  [OK] Deployed admin-dist-filter.txt"
     fi
-    if [ ! -f "$TARGET_DIR/config.json" ] && [ -f "$ORCH_DIR/templates/config.example.json" ]; then
-        cp "$ORCH_DIR/templates/config.example.json" "$TARGET_DIR/config.json"
-        echo "  [OK] Initialized config.json (Please configure with your Backblaze B2 keys)"
-    fi
     if [ ! -f "$TARGET_DIR/[template]config.json" ] && [ -f "$ORCH_DIR/templates/config.example.json" ]; then
         cp "$ORCH_DIR/templates/config.example.json" "$TARGET_DIR/[template]config.json"
         echo "  [OK] Deployed [template]config.json for co-hosts"
@@ -94,7 +90,7 @@ fi
 echo ""
 echo "========================================================"
 echo "[SUCCESS] Full cluster build completed!"
-echo "  [OK] ServerLauncher.jar : $TARGET_DIR/ServerLauncher.jar"
+echo "  [OK] MinecraftCluster.jar : $TARGET_DIR/MinecraftCluster.jar"
 if [ -f "$TARGET_DIR/plugins/ClusterGuard.jar" ]; then
     echo "  [OK] ClusterGuard.jar   : $TARGET_DIR/plugins/ClusterGuard.jar"
 fi

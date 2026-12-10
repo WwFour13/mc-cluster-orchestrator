@@ -278,13 +278,28 @@ public final class SettingsPanel {
         return panel;
     }
 
+    private void clearSettingsFields() {
+        if (settingsBucketField != null) settingsBucketField.setText("");
+        if (settingsKeyIdField != null) settingsKeyIdField.setText("");
+        if (settingsAppKeyField != null) settingsAppKeyField.setText("");
+        if (settingsBwLimitField != null) settingsBwLimitField.setText("");
+        if (settingsTokenField != null && !settingsTokenField.hasFocus()) settingsTokenField.setText("");
+        if (settingsTokenFeedbackLbl != null) {
+            settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
+            settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        }
+    }
+
     public void loadSettingsIntoFields() {
         try {
             if (settingsStorageField != null && ctx.rootDir != null) {
                 settingsStorageField.setText(ctx.rootDir.toString());
             }
             Path cfg = ctx.rootDir.resolve("config.json");
-            if (!Files.exists(cfg)) return;
+            if (!Files.exists(cfg)) {
+                clearSettingsFields();
+                return;
+            }
             String json = Files.readString(cfg);
             String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
             String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
@@ -311,6 +326,14 @@ public final class SettingsPanel {
                 if (settingsTokenFeedbackLbl != null && !settingsTokenField.hasFocus()) {
                     settingsTokenFeedbackLbl.setText("✔ Active cluster token generated from configuration");
                     settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
+                }
+            } else {
+                if (settingsTokenField != null && !settingsTokenField.hasFocus()) {
+                    settingsTokenField.setText("");
+                }
+                if (settingsTokenFeedbackLbl != null) {
+                    settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
+                    settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
                 }
             }
         } catch (Exception ignored) {}

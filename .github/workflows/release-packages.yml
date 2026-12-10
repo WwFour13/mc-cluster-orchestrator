@@ -55,9 +55,9 @@ jobs:
       - name: Prepare shared Java artifacts
         shell: bash
         run: |
-          mkdir -p minecraft-server/plugins
-          cp out/release/ServerLauncher.jar minecraft-server/ServerLauncher.jar
-          cp out/release/ClusterGuard.jar minecraft-server/plugins/ClusterGuard.jar
+          mkdir -p dist/plugins
+          cp out/release/MinecraftCluster.jar dist/MinecraftCluster.jar
+          cp out/release/ClusterGuard.jar dist/plugins/ClusterGuard.jar
       - name: Build and verify macOS ZIP
         run: bash mac-linux/package_release_assets.sh macos out/release
       - uses: actions/upload-artifact@v4
@@ -78,9 +78,9 @@ jobs:
       - name: Prepare shared Java artifacts
         shell: bash
         run: |
-          mkdir -p minecraft-server/plugins
-          cp out/release/ServerLauncher.jar minecraft-server/ServerLauncher.jar
-          cp out/release/ClusterGuard.jar minecraft-server/plugins/ClusterGuard.jar
+          mkdir -p dist/plugins
+          cp out/release/MinecraftCluster.jar dist/MinecraftCluster.jar
+          cp out/release/ClusterGuard.jar dist/plugins/ClusterGuard.jar
       - name: Build and verify Linux ZIP
         run: bash mac-linux/package_release_assets.sh linux out/release
       - uses: actions/upload-artifact@v4
@@ -124,6 +124,7 @@ jobs:
             Minecraft-Cluster-Windows-Portable.zip \
             Minecraft-Cluster-macOS.zip \
             Minecraft-Cluster-Linux.zip \
+            MinecraftCluster.jar \
             ServerLauncher.jar \
             ClusterGuard.jar \
             install.sh; do

@@ -11,7 +11,6 @@ import com.cluster.ui.component.ModernButton;
 import com.cluster.ui.component.ModernCard;
 import com.cluster.ui.component.PlaceholderTextField;
 import com.cluster.util.ClusterUtils;
-import com.cluster.util.RuntimeLogger;
 
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -19,6 +18,7 @@ import javax.swing.ButtonGroup;
 import javax.swing.DefaultComboBoxModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.JComponent;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -26,9 +26,12 @@ import javax.swing.JPanel;
 import javax.swing.JRadioButton;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.KeyStroke;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.border.EmptyBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
@@ -44,33 +47,154 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * First-run onboarding deck providing Admin cluster creation, Cohost invite-key join,
- * and offline Co-host sync-pack import flows.
+ * First-run and "+" Add Cluster onboarding deck providing Admin cluster creation,
+ * Cohost invite-key join, and offline Co-host sync-pack import flows without mutating
+ * the currently active cluster until creation or join succeeds.
  */
 public final class OnboardingPanel {
 
     private final GuiContext ctx;
+    private final CardLayout wizardCards = new CardLayout();
+    private final JPanel wizardContainer = new JPanel(wizardCards);
+    private final AtomicBoolean initInFlight = new AtomicBoolean(false);
     private final JPanel rootPanel;
+
+    private JPanel topNavBar;
+    private ModernButton backToDashboardBtn;
+
+    // Admin creation form controls (reset via prepareForDisplay)
+    private JRadioButton freshRadio;
+    private JTextField adoptPathField;
+    private JTextField adminWorkspaceField;
+    private JTextField adminBucketField;
+    private JTextField adminKeyIdField;
+    private JTextField adminAppKeyField;
+    private JTextField adminHostField;
+    private JLabel adminNoteLabel;
+    private ModernButton adminBackBtn;
+    private ModernButton adminInitBtn;
+    private boolean adminWorkspaceCustomized = false;
+    private boolean updatingWorkspaceFieldProgrammatically = false;
+
+    // Cohost join form controls (reset via prepareForDisplay)
+    private JTextField cohostWorkspaceField;
+    private PlaceholderTextField cohostTokenField;
+    private JLabel cohostFeedbackLabel;
+    private JTextField cohostBucketField;
+    private JTextField cohostKeyIdField;
+    private JTextField cohostAppKeyField;
+    private JTextField cohostHostField;
+    private JPanel cohostAdvancedPanel;
+    private JButton cohostToggleAdvancedBtn;
+    private ModernButton cohostConnectBtn;
+    private boolean cohostWorkspaceCustomized = false;
 
     public OnboardingPanel(GuiContext ctx) {
         this.ctx = ctx;
         this.rootPanel = buildOnboardingDeck();
+        prepareForDisplay();
     }
 
     public JPanel getPanel() {
         return rootPanel;
     }
 
-    private JPanel buildOnboardingDeck() {
-        JPanel deck = new JPanel(new BorderLayout());
-        deck.setBackground(ClusterTheme.COLOR_BG_DARK);
-        deck.setBorder(new EmptyBorder(30, 40, 30, 40));
+    /**
+     * Resets wizard inputs, refreshes non-clobbering default folder suggestions,
+     * and reveals the return-to-dashboard control when an existing cluster is present.
+     */
+    public void prepareForDisplay() {
+        wizardCards.show(wizardContainer, "WIZARD_CHOICE");
 
-        CardLayout wizardCards = new CardLayout();
-        JPanel wizardContainer = new JPanel(wizardCards);
+        boolean canReturn = canReturnToDashboard();
+        if (topNavBar != null) {
+            topNavBar.setVisible(canReturn);
+        }
+
+        adminWorkspaceCustomized = false;
+        cohostWorkspaceCustomized = false;
+
+        if (freshRadio != null) freshRadio.setSelected(true);
+        if (adoptPathField != null) adoptPathField.setText("");
+        if (adminBucketField != null) adminBucketField.setText("");
+        if (adminKeyIdField != null) adminKeyIdField.setText("");
+        if (adminAppKeyField != null) adminAppKeyField.setText("");
+        if (adminHostField != null) adminHostField.setText("Admin-" + ClusterUtils.getHostName());
+        if (adminNoteLabel != null) adminNoteLabel.setText("Ready to configure.");
+        if (adminWorkspaceField != null) {
+            setTextProgrammatically(adminWorkspaceField, suggestNewWorkspacePath("new-cluster").toString());
+        }
+        setCreationControlsEnabled(true);
+
+        if (cohostTokenField != null) cohostTokenField.setText("");
+        if (cohostBucketField != null) cohostBucketField.setText("");
+        if (cohostKeyIdField != null) cohostKeyIdField.setText("");
+        if (cohostAppKeyField != null) cohostAppKeyField.setText("");
+        if (cohostHostField != null) cohostHostField.setText(ClusterUtils.getHostName());
+        if (cohostWorkspaceField != null) {
+            setTextProgrammatically(cohostWorkspaceField, suggestNewWorkspacePath("joined-cluster").toString());
+        }
+        if (cohostFeedbackLabel != null) {
+            cohostFeedbackLabel.setText("Paste your mc-cluster:// invite token provided by the admin (Paper server core auto-syncs on launch)");
+            cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        }
+        if (cohostConnectBtn != null) {
+            cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_BLUE);
+            cohostConnectBtn.setText("Connect & Save");
+            cohostConnectBtn.setEnabled(true);
+        }
+        if (cohostAdvancedPanel != null && cohostToggleAdvancedBtn != null) {
+            cohostAdvancedPanel.setVisible(false);
+            cohostToggleAdvancedBtn.setText("▶  Advanced Configuration (Manual B2 Credentials)");
+        }
+    }
+
+    private boolean canReturnToDashboard() {
+        return !ctx.clusterRegistry.getClusters().isEmpty() || ctx.isConfigured();
+    }
+
+    private void cancelToDashboardIfSafe() {
+        if (!canReturnToDashboard() || initInFlight.get()) {
+            return;
+        }
+        prepareForDisplay();
+        ctx.showMainAppView();
+    }
+
+    private void setCreationControlsEnabled(boolean enabled) {
+        if (adminInitBtn != null) adminInitBtn.setEnabled(enabled);
+        if (adminBackBtn != null) adminBackBtn.setEnabled(enabled);
+        if (backToDashboardBtn != null) backToDashboardBtn.setEnabled(enabled);
+    }
+
+    private void setTextProgrammatically(JTextField field, String value) {
+        updatingWorkspaceFieldProgrammatically = true;
+        try {
+            field.setText(value);
+        } finally {
+            updatingWorkspaceFieldProgrammatically = false;
+        }
+    }
+
+    private JPanel buildOnboardingDeck() {
+        JPanel deck = new JPanel(new BorderLayout(0, 12));
+        deck.setBackground(ClusterTheme.COLOR_BG_DARK);
+        deck.setBorder(new EmptyBorder(24, 40, 28, 40));
+
+        topNavBar = new JPanel(new BorderLayout());
+        topNavBar.setOpaque(false);
+        backToDashboardBtn = new ModernButton("← Back to Dashboard", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_PRIMARY, 12, 8);
+        backToDashboardBtn.setPreferredSize(new Dimension(175, 34));
+        backToDashboardBtn.setToolTipText("Return to your active cluster without creating a new one (Esc)");
+        backToDashboardBtn.addActionListener(e -> cancelToDashboardIfSafe());
+        topNavBar.add(backToDashboardBtn, BorderLayout.WEST);
+        topNavBar.setVisible(canReturnToDashboard());
+
         wizardContainer.setOpaque(false);
 
         // Screen 1: Welcome Choice
@@ -175,26 +299,34 @@ public final class OnboardingPanel {
         choiceScreen.add(header, BorderLayout.NORTH);
         choiceScreen.add(choiceRow, BorderLayout.CENTER);
 
-        JPanel adminScreen = buildAdminCreationWizard(wizardCards, wizardContainer);
-        JPanel cohostScreen = buildCohostJoinWizard(wizardCards, wizardContainer);
+        JPanel adminScreen = buildAdminCreationWizard();
+        JPanel cohostScreen = buildCohostJoinWizard();
 
         wizardContainer.add(choiceScreen, "WIZARD_CHOICE");
         wizardContainer.add(adminScreen, "WIZARD_CREATE");
         wizardContainer.add(cohostScreen, "WIZARD_JOIN");
 
+        deck.add(topNavBar, BorderLayout.NORTH);
         deck.add(wizardContainer, BorderLayout.CENTER);
+
+        deck.registerKeyboardAction(
+                e -> cancelToDashboardIfSafe(),
+                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
+                JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT
+        );
+
         return deck;
     }
 
-    private JPanel buildAdminCreationWizard(CardLayout wizardCards, JPanel wizardContainer) {
-        JPanel p = new JPanel(new BorderLayout(0, 16));
+    private JPanel buildAdminCreationWizard() {
+        JPanel p = new JPanel(new BorderLayout(0, 12));
         p.setOpaque(false);
 
         JLabel title = new JLabel("INITIALIZE YOUR CLUSTER (ADMINISTRATOR)");
         title.setFont(new Font("Segoe UI", Font.BOLD, 17));
         title.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
 
-        JPanel content = new JPanel(new GridLayout(2, 1, 0, 12));
+        JPanel content = new JPanel(new BorderLayout(0, 12));
         content.setOpaque(false);
 
         ModernCard srcCard = new ModernCard();
@@ -205,7 +337,7 @@ public final class OnboardingPanel {
         srcTitle.setFont(new Font("Segoe UI", Font.BOLD, 13));
         srcTitle.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
 
-        JRadioButton freshRadio = new JRadioButton("CREATE A FRESH SERVER FROM SCRATCH (Auto-Download Official Paper)", true);
+        freshRadio = new JRadioButton("CREATE A FRESH SERVER FROM SCRATCH (Auto-Download Official Paper)", true);
         freshRadio.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
         freshRadio.setOpaque(false);
 
@@ -235,13 +367,14 @@ public final class OnboardingPanel {
 
         JPanel adoptRow = new JPanel(new BorderLayout(8, 0));
         adoptRow.setOpaque(false);
-        JTextField adoptPathField = ClusterTheme.createDarkTextField("Select existing server folder...");
+        adoptPathField = ClusterTheme.createDarkTextField("Select existing server folder...");
         ModernButton adoptBrowse = new ModernButton("Browse...", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_PRIMARY, 11, 6);
         adoptBrowse.addActionListener(e -> {
             JFileChooser chooser = new JFileChooser();
             chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
             if (chooser.showOpenDialog(ctx.frame) == JFileChooser.APPROVE_OPTION) {
                 adoptPathField.setText(chooser.getSelectedFile().getAbsolutePath());
+                adoptRadio.setSelected(true);
             }
         });
         adoptRow.add(adoptPathField, BorderLayout.CENTER);
@@ -258,100 +391,176 @@ public final class OnboardingPanel {
         srcCard.add(stack, BorderLayout.CENTER);
 
         ModernCard b2Card = new ModernCard();
-        b2Card.setLayout(new GridLayout(5, 1, 0, 8));
+        b2Card.setLayout(new GridLayout(6, 1, 0, 8));
         b2Card.setBorder(new EmptyBorder(12, 16, 12, 16));
 
-        JLabel b2Title = new JLabel("Cloud Storage Credentials (Backblaze B2)");
+        JLabel b2Title = new JLabel("Cluster Storage & Backblaze B2 Credentials");
         b2Title.setFont(new Font("Segoe UI", Font.BOLD, 13));
         b2Title.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
 
-        JTextField bucketField = ClusterTheme.createDarkTextField("Backblaze B2 Bucket Name (e.g. my-minecraft-cluster)");
-        JTextField keyIdField = ClusterTheme.createDarkTextField("B2 Application Key ID");
-        JTextField appKeyField = ClusterTheme.createDarkTextField("B2 Application Key Secret");
-        JTextField hostField = ClusterTheme.createDarkTextFieldWithText("Admin-" + ClusterUtils.getHostName());
+        JPanel workspaceRow = new JPanel(new BorderLayout(8, 0));
+        workspaceRow.setOpaque(false);
+        adminWorkspaceField = ClusterTheme.createDarkTextField("Cluster Workspace Folder");
+        adminWorkspaceField.getDocument().addDocumentListener(new DocumentListener() {
+            private void markEdited() {
+                if (!updatingWorkspaceFieldProgrammatically) {
+                    adminWorkspaceCustomized = true;
+                }
+            }
+            @Override public void insertUpdate(DocumentEvent e) { markEdited(); }
+            @Override public void removeUpdate(DocumentEvent e) { markEdited(); }
+            @Override public void changedUpdate(DocumentEvent e) { markEdited(); }
+        });
+        ModernButton workspaceBrowseBtn = new ModernButton("Folder...", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_PRIMARY, 11, 6);
+        workspaceBrowseBtn.setPreferredSize(new Dimension(90, 32));
+        workspaceBrowseBtn.addActionListener(e -> {
+            Path initialDir = resolveStorageRootBase();
+            JFileChooser chooser = new JFileChooser(Files.exists(initialDir) ? initialDir.toFile() : null);
+            chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+            chooser.setDialogTitle("Select Folder for New Cluster");
+            if (chooser.showOpenDialog(ctx.frame) == JFileChooser.APPROVE_OPTION) {
+                adminWorkspaceCustomized = true;
+                setTextProgrammatically(adminWorkspaceField, chooser.getSelectedFile().getAbsolutePath());
+            }
+        });
+        JLabel workspaceLbl = new JLabel("Workspace Folder: ");
+        workspaceLbl.setPreferredSize(new Dimension(135, 32));
+        workspaceLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        workspaceRow.add(workspaceLbl, BorderLayout.WEST);
+        workspaceRow.add(adminWorkspaceField, BorderLayout.CENTER);
+        workspaceRow.add(workspaceBrowseBtn, BorderLayout.EAST);
+
+        adminBucketField = ClusterTheme.createDarkTextField("Backblaze B2 Bucket Name (e.g. my-minecraft-cluster)");
+        adminBucketField.getDocument().addDocumentListener(new DocumentListener() {
+            private void syncFolderSuggestion() {
+                if (!adminWorkspaceCustomized) {
+                    String typed = adminBucketField.getText().trim();
+                    String baseName = typed.isEmpty() ? "new-cluster" : typed;
+                    setTextProgrammatically(adminWorkspaceField, suggestNewWorkspacePath(baseName).toString());
+                }
+            }
+            @Override public void insertUpdate(DocumentEvent e) { syncFolderSuggestion(); }
+            @Override public void removeUpdate(DocumentEvent e) { syncFolderSuggestion(); }
+            @Override public void changedUpdate(DocumentEvent e) { syncFolderSuggestion(); }
+        });
+        adminKeyIdField = ClusterTheme.createDarkTextField("B2 Application Key ID");
+        adminAppKeyField = ClusterTheme.createDarkTextField("B2 Application Key Secret");
+        adminHostField = ClusterTheme.createDarkTextFieldWithText("Admin-" + ClusterUtils.getHostName());
 
         b2Card.add(b2Title);
-        b2Card.add(bucketField);
-        b2Card.add(keyIdField);
-        b2Card.add(appKeyField);
-        b2Card.add(hostField);
+        b2Card.add(workspaceRow);
+        b2Card.add(adminBucketField);
+        b2Card.add(adminKeyIdField);
+        b2Card.add(adminAppKeyField);
+        b2Card.add(adminHostField);
 
-        content.add(srcCard);
-        content.add(b2Card);
+        content.add(srcCard, BorderLayout.NORTH);
+        content.add(b2Card, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new BorderLayout());
         footer.setOpaque(false);
-        JLabel note = new JLabel("Ready to configure.");
-        note.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        adminNoteLabel = new JLabel("Ready to configure.");
+        adminNoteLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
 
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
         btns.setOpaque(false);
 
-        ModernButton backBtn = new ModernButton("Back", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_MUTED, 12, 6);
-        backBtn.addActionListener(e -> wizardCards.show(wizardContainer, "WIZARD_CHOICE"));
+        adminBackBtn = new ModernButton("Back", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_MUTED, 12, 6);
+        adminBackBtn.addActionListener(e -> wizardCards.show(wizardContainer, "WIZARD_CHOICE"));
 
-        ModernButton initBtn = new ModernButton("Initialize Cluster", ClusterTheme.COLOR_EMERALD, Color.WHITE, 13, 8);
-        initBtn.setPreferredSize(new Dimension(170, 40));
-        initBtn.addActionListener(e -> {
-            String bucket = bucketField.getText().trim();
-            String keyId = keyIdField.getText().trim();
-            String appKey = appKeyField.getText().trim();
-            String host = hostField.getText().trim();
+        adminInitBtn = new ModernButton("Initialize Cluster", ClusterTheme.COLOR_EMERALD, Color.WHITE, 13, 8);
+        adminInitBtn.setPreferredSize(new Dimension(170, 40));
+        adminInitBtn.addActionListener(e -> {
+            String bucket = adminBucketField.getText().trim();
+            String keyId = adminKeyIdField.getText().trim();
+            String appKey = adminAppKeyField.getText().trim();
+            String host = adminHostField.getText().trim();
+            String workspaceText = adminWorkspaceField.getText().trim();
 
-            if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty()) {
-                JOptionPane.showMessageDialog(ctx.frame, "Please enter your Backblaze B2 credentials.", "Required Fields", JOptionPane.WARNING_MESSAGE);
+            if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty() || workspaceText.isEmpty()) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Please enter a workspace folder and your Backblaze B2 credentials.",
+                        "Required Fields", JOptionPane.WARNING_MESSAGE);
                 return;
             }
 
-            initBtn.setEnabled(false);
-            note.setText("Initializing cluster runtime...");
-            Path activeRoot = ctx.rootDir;
+            Path targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            if (!confirmTargetDirectorySafe(targetRoot)) {
+                return;
+            }
+
+            boolean isFresh = freshRadio.isSelected();
+            String ver = (String) versionCombo.getSelectedItem();
+            Path existingSource = null;
+            if (!isFresh) {
+                String existingRaw = adoptPathField.getText().trim();
+                if (existingRaw.isEmpty()) {
+                    JOptionPane.showMessageDialog(ctx.frame,
+                            "Please select the existing server folder to adopt.",
+                            "Required Fields", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                existingSource = Paths.get(existingRaw).toAbsolutePath().normalize();
+                if (!Files.isDirectory(existingSource)) {
+                    JOptionPane.showMessageDialog(ctx.frame,
+                            "Selected existing server folder does not exist:\n" + existingSource,
+                            "Folder Not Found", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+            }
+            final Path finalExistingSource = existingSource;
+
+            initInFlight.set(true);
+            setCreationControlsEnabled(false);
+            adminNoteLabel.setText("Initializing cluster runtime...");
 
             ctx.workerPool.submit(() -> {
                 try {
-                    if (freshRadio.isSelected()) {
-                        String ver = (String) versionCombo.getSelectedItem();
-                        PaperDownloader.setupFreshServer(activeRoot, ver, msg -> SwingUtilities.invokeLater(() -> note.setText(msg)));
+                    Files.createDirectories(targetRoot);
+                    if (isFresh) {
+                        PaperDownloader.setupFreshServer(targetRoot, ver,
+                                msg -> SwingUtilities.invokeLater(() -> adminNoteLabel.setText(msg)));
                     } else {
-                        Path existing = Paths.get(adoptPathField.getText().trim());
-                        PaperDownloader.adoptExistingServer(activeRoot, existing, msg -> SwingUtilities.invokeLater(() -> note.setText(msg)));
+                        PaperDownloader.adoptExistingServer(targetRoot, finalExistingSource,
+                                msg -> SwingUtilities.invokeLater(() -> adminNoteLabel.setText(msg)));
                     }
 
-                    saveInitialConfig(bucket, keyId, appKey, host, "8G");
-                    SwingUtilities.invokeLater(() -> note.setText("Pinning cluster core version in cloud manifest..."));
-                    String rclone = ctx.ensureAndFindRclone(activeRoot);
+                    SwingUtilities.invokeLater(() -> adminNoteLabel.setText("Pinning cluster core version in cloud manifest..."));
+                    String rclone = ctx.ensureAndFindRclone(targetRoot);
                     String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, null);
-                    if (!ClusterManifest.publishInitialManifestIfFresh(activeRoot, rclone, b2Target, host)) {
+                    if (!ClusterManifest.publishInitialManifestIfFresh(targetRoot, rclone, b2Target, host)) {
                         throw new IOException("Could not verify that the initial cloud manifest and server-core pin were published. "
-                                + "The local configuration was saved, but no co-host invite was issued. Check B2 connectivity and retry.");
+                                + "Your existing active cluster was not modified, and no new cluster profile was saved. Check B2 connectivity/bucket state and retry.");
                     }
+
+                    saveInitialConfig(targetRoot, bucket, keyId, appKey, "8G");
 
                     ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(bucket, keyId, appKey, 10, "10M", null, null);
                     String token = ClusterToken.encode(tokenCfg);
 
                     SwingUtilities.invokeLater(() -> {
-                        initBtn.setEnabled(true);
+                        initInFlight.set(false);
+                        setCreationControlsEnabled(true);
+                        ctx.activateClusterWorkspace(targetRoot, true);
                         ClusterTheme.copyToClipboard(token);
                         JOptionPane.showMessageDialog(ctx.frame,
-                                "Cluster successfully initialized!\n\nHere is your Cluster Invite Token for co-hosts:\n" + token + "\n\n(Copied to your clipboard).",
+                                "Cluster successfully initialized!\n\nWorkspace: " + targetRoot + "\n\nHere is your Cluster Invite Token for co-hosts:\n" + token + "\n\n(Copied to your clipboard).",
                                 "Cluster Initialized", JOptionPane.INFORMATION_MESSAGE);
-                        ctx.showMainAppView();
-                        ctx.invalidateCloudCache();
-                        ctx.refreshCloudLockStatus(true);
                     });
                 } catch (Exception ex) {
                     SwingUtilities.invokeLater(() -> {
-                        initBtn.setEnabled(true);
-                        note.setText("Initialization error: " + ex.getMessage());
+                        initInFlight.set(false);
+                        setCreationControlsEnabled(true);
+                        adminNoteLabel.setText("Initialization error: " + ex.getMessage());
                         JOptionPane.showMessageDialog(ctx.frame, "Failed to initialize: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
                     });
                 }
             });
         });
 
-        btns.add(backBtn);
-        btns.add(initBtn);
-        footer.add(note, BorderLayout.WEST);
+        btns.add(adminBackBtn);
+        btns.add(adminInitBtn);
+        footer.add(adminNoteLabel, BorderLayout.WEST);
         footer.add(btns, BorderLayout.EAST);
 
         p.add(title, BorderLayout.NORTH);
@@ -360,7 +569,7 @@ public final class OnboardingPanel {
         return p;
     }
 
-    private JPanel buildCohostJoinWizard(CardLayout wizardCards, JPanel wizardContainer) {
+    private JPanel buildCohostJoinWizard() {
         JPanel p = new JPanel(new BorderLayout(0, 16));
         p.setOpaque(false);
 
@@ -377,112 +586,127 @@ public final class OnboardingPanel {
         pathRow.setPreferredSize(new Dimension(0, 36));
         pathRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36));
 
-        JTextField pathField = ClusterTheme.createDarkTextFieldWithText(ctx.rootDir.toString());
+        cohostWorkspaceField = ClusterTheme.createDarkTextField("Cluster Storage Directory");
+        cohostWorkspaceField.getDocument().addDocumentListener(new DocumentListener() {
+            private void markEdited() {
+                if (!updatingWorkspaceFieldProgrammatically) {
+                    cohostWorkspaceCustomized = true;
+                }
+            }
+            @Override public void insertUpdate(DocumentEvent e) { markEdited(); }
+            @Override public void removeUpdate(DocumentEvent e) { markEdited(); }
+            @Override public void changedUpdate(DocumentEvent e) { markEdited(); }
+        });
         ModernButton browseBtn = new ModernButton("Browse...", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_PRIMARY, 11, 6);
         browseBtn.setPreferredSize(new Dimension(90, 36));
         browseBtn.addActionListener(e -> {
-            JFileChooser chooser = new JFileChooser(ctx.rootDir.toFile());
+            Path initialDir = resolveStorageRootBase();
+            JFileChooser chooser = new JFileChooser(Files.exists(initialDir) ? initialDir.toFile() : null);
             chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
             if (chooser.showOpenDialog(ctx.frame) == JFileChooser.APPROVE_OPTION) {
-                pathField.setText(chooser.getSelectedFile().getAbsolutePath());
+                cohostWorkspaceCustomized = true;
+                setTextProgrammatically(cohostWorkspaceField, chooser.getSelectedFile().getAbsolutePath());
             }
         });
         JLabel pathLbl = new JLabel("Storage Directory: ");
         pathLbl.setPreferredSize(new Dimension(160, 36));
         pathLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
         pathRow.add(pathLbl, BorderLayout.WEST);
-        pathRow.add(pathField, BorderLayout.CENTER);
+        pathRow.add(cohostWorkspaceField, BorderLayout.CENTER);
         pathRow.add(browseBtn, BorderLayout.EAST);
 
-        PlaceholderTextField tokenField = new PlaceholderTextField("", "Paste your mc-cluster:// invite token here...");
-        tokenField.setFont(new Font("Consolas", Font.PLAIN, 12));
-        tokenField.setPreferredSize(new Dimension(0, 36));
+        cohostTokenField = new PlaceholderTextField("", "Paste your mc-cluster:// invite token here...");
+        cohostTokenField.setFont(new Font("Consolas", Font.PLAIN, 12));
+        cohostTokenField.setPreferredSize(new Dimension(0, 36));
 
-        JLabel joinFeedbackLbl = new JLabel("Paste your mc-cluster:// invite token provided by the admin (Paper server core auto-syncs on launch)");
-        joinFeedbackLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
-        joinFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        cohostFeedbackLabel = new JLabel("Paste your mc-cluster:// invite token provided by the admin (Paper server core auto-syncs on launch)");
+        cohostFeedbackLabel.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
 
-        JTextField bucketField = ClusterTheme.createDarkTextField("B2 Bucket Name");
-        JTextField keyIdField = ClusterTheme.createDarkTextField("B2 Application Key ID");
-        JTextField appKeyField = ClusterTheme.createDarkTextField("B2 Application Key Secret");
-        JTextField hostField = ClusterTheme.createDarkTextFieldWithText(ClusterUtils.getHostName());
+        cohostBucketField = ClusterTheme.createDarkTextField("B2 Bucket Name");
+        cohostKeyIdField = ClusterTheme.createDarkTextField("B2 Application Key ID");
+        cohostAppKeyField = ClusterTheme.createDarkTextField("B2 Application Key Secret");
+        cohostHostField = ClusterTheme.createDarkTextFieldWithText(ClusterUtils.getHostName());
 
-        JPanel advancedPanel = new JPanel();
-        advancedPanel.setLayout(new BoxLayout(advancedPanel, BoxLayout.Y_AXIS));
-        advancedPanel.setOpaque(false);
-        advancedPanel.setVisible(false);
+        cohostAdvancedPanel = new JPanel();
+        cohostAdvancedPanel.setLayout(new BoxLayout(cohostAdvancedPanel, BoxLayout.Y_AXIS));
+        cohostAdvancedPanel.setOpaque(false);
+        cohostAdvancedPanel.setVisible(false);
 
-        advancedPanel.add(Box.createVerticalStrut(10));
-        advancedPanel.add(ClusterTheme.createLabeledRow("B2 Bucket Name:", bucketField));
-        advancedPanel.add(Box.createVerticalStrut(10));
-        advancedPanel.add(ClusterTheme.createLabeledRow("Key ID:", keyIdField));
-        advancedPanel.add(Box.createVerticalStrut(10));
-        advancedPanel.add(ClusterTheme.createLabeledRow("Application Secret:", appKeyField));
-        advancedPanel.add(Box.createVerticalStrut(10));
-        advancedPanel.add(ClusterTheme.createLabeledRow("My Host Nickname:", hostField));
+        cohostAdvancedPanel.add(Box.createVerticalStrut(10));
+        cohostAdvancedPanel.add(ClusterTheme.createLabeledRow("B2 Bucket Name:", cohostBucketField));
+        cohostAdvancedPanel.add(Box.createVerticalStrut(10));
+        cohostAdvancedPanel.add(ClusterTheme.createLabeledRow("Key ID:", cohostKeyIdField));
+        cohostAdvancedPanel.add(Box.createVerticalStrut(10));
+        cohostAdvancedPanel.add(ClusterTheme.createLabeledRow("Application Secret:", cohostAppKeyField));
+        cohostAdvancedPanel.add(Box.createVerticalStrut(10));
+        cohostAdvancedPanel.add(ClusterTheme.createLabeledRow("My Host Nickname:", cohostHostField));
 
-        JButton toggleAdvancedBtn = new JButton("▶  Advanced Configuration (Manual B2 Credentials)");
-        toggleAdvancedBtn.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        toggleAdvancedBtn.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
-        toggleAdvancedBtn.setContentAreaFilled(false);
-        toggleAdvancedBtn.setBorderPainted(false);
-        toggleAdvancedBtn.setFocusPainted(false);
-        toggleAdvancedBtn.setCursor(new Cursor(Cursor.HAND_CURSOR));
-        toggleAdvancedBtn.setHorizontalAlignment(SwingConstants.LEFT);
-        toggleAdvancedBtn.addActionListener(e -> {
-            boolean vis = !advancedPanel.isVisible();
-            advancedPanel.setVisible(vis);
-            toggleAdvancedBtn.setText(vis ? "▼  Advanced Configuration (Manual B2 Credentials)" : "▶  Advanced Configuration (Manual B2 Credentials)");
+        cohostToggleAdvancedBtn = new JButton("▶  Advanced Configuration (Manual B2 Credentials)");
+        cohostToggleAdvancedBtn.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        cohostToggleAdvancedBtn.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        cohostToggleAdvancedBtn.setContentAreaFilled(false);
+        cohostToggleAdvancedBtn.setBorderPainted(false);
+        cohostToggleAdvancedBtn.setFocusPainted(false);
+        cohostToggleAdvancedBtn.setCursor(new Cursor(Cursor.HAND_CURSOR));
+        cohostToggleAdvancedBtn.setHorizontalAlignment(SwingConstants.LEFT);
+        cohostToggleAdvancedBtn.addActionListener(e -> {
+            boolean vis = !cohostAdvancedPanel.isVisible();
+            cohostAdvancedPanel.setVisible(vis);
+            cohostToggleAdvancedBtn.setText(vis ? "▼  Advanced Configuration (Manual B2 Credentials)" : "▶  Advanced Configuration (Manual B2 Credentials)");
             formCard.revalidate();
             formCard.repaint();
         });
 
-        ModernButton connectBtn = new ModernButton("Connect & Save", ClusterTheme.COLOR_BLUE, Color.WHITE, 13, 8);
-        connectBtn.setPreferredSize(new Dimension(180, 40));
+        cohostConnectBtn = new ModernButton("Connect & Save", ClusterTheme.COLOR_BLUE, Color.WHITE, 13, 8);
+        cohostConnectBtn.setPreferredSize(new Dimension(180, 40));
 
-        tokenField.addKeyListener(new KeyAdapter() {
+        cohostTokenField.addKeyListener(new KeyAdapter() {
             @Override
             public void keyReleased(KeyEvent e) {
-                String raw = tokenField.getText().trim();
+                String raw = cohostTokenField.getText().trim();
                 if (raw.startsWith(ClusterToken.PREFIX)) {
                     ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
                     if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
-                        bucketField.setText(cfg.bucket());
-                        keyIdField.setText(cfg.keyId());
-                        appKeyField.setText(cfg.appKey());
-                        tokenField.setForeground(ClusterTheme.COLOR_EMERALD);
-                        joinFeedbackLbl.setText("✔ Valid token decoded! Connected to bucket: " + cfg.bucket());
-                        joinFeedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
-                        connectBtn.setEnabled(true);
-                        connectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
-                        connectBtn.setText("Connect & Join Cluster");
+                        cohostBucketField.setText(cfg.bucket());
+                        cohostKeyIdField.setText(cfg.keyId());
+                        cohostAppKeyField.setText(cfg.appKey());
+                        if (!cohostWorkspaceCustomized) {
+                            setTextProgrammatically(cohostWorkspaceField, suggestNewWorkspacePath(cfg.bucket()).toString());
+                        }
+                        cohostTokenField.setForeground(ClusterTheme.COLOR_EMERALD);
+                        cohostFeedbackLabel.setText("✔ Valid token decoded! Connected to bucket: " + cfg.bucket());
+                        cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_EMERALD);
+                        cohostConnectBtn.setEnabled(true);
+                        cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
+                        cohostConnectBtn.setText("Connect & Join Cluster");
                         return;
                     }
                 }
                 if (raw.isEmpty()) {
-                    joinFeedbackLbl.setText("Paste your mc-cluster:// invite token provided by the admin");
-                    joinFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+                    cohostFeedbackLabel.setText("Paste your mc-cluster:// invite token provided by the admin");
+                    cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
                 } else {
-                    joinFeedbackLbl.setText("✖ Invalid mc-cluster:// token format");
-                    joinFeedbackLbl.setForeground(ClusterTheme.COLOR_ROSE);
+                    cohostFeedbackLabel.setText("✖ Invalid mc-cluster:// token format");
+                    cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_ROSE);
                 }
             }
         });
 
         formCard.add(pathRow);
         formCard.add(Box.createVerticalStrut(14));
-        formCard.add(ClusterTheme.createLabeledRow("Cluster Invite Key:", tokenField));
+        formCard.add(ClusterTheme.createLabeledRow("Cluster Invite Key:", cohostTokenField));
         formCard.add(Box.createVerticalStrut(4));
 
         JPanel feedbackRow = new JPanel(new BorderLayout(10, 0));
         feedbackRow.setOpaque(false);
         feedbackRow.add(Box.createHorizontalStrut(190), BorderLayout.WEST);
-        feedbackRow.add(joinFeedbackLbl, BorderLayout.CENTER);
+        feedbackRow.add(cohostFeedbackLabel, BorderLayout.CENTER);
         formCard.add(feedbackRow);
 
         formCard.add(Box.createVerticalStrut(16));
-        formCard.add(toggleAdvancedBtn);
-        formCard.add(advancedPanel);
+        formCard.add(cohostToggleAdvancedBtn);
+        formCard.add(cohostAdvancedPanel);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
         footer.setOpaque(false);
@@ -490,33 +714,37 @@ public final class OnboardingPanel {
         ModernButton backBtn = new ModernButton("Back", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_MUTED, 12, 6);
         backBtn.addActionListener(e -> wizardCards.show(wizardContainer, "WIZARD_CHOICE"));
 
-        connectBtn.addActionListener(e -> {
-            String bucket = bucketField.getText().trim();
-            String keyId = keyIdField.getText().trim();
-            String appKey = appKeyField.getText().trim();
-            String host = hostField.getText().trim();
+        cohostConnectBtn.addActionListener(e -> {
+            String bucket = cohostBucketField.getText().trim();
+            String keyId = cohostKeyIdField.getText().trim();
+            String appKey = cohostAppKeyField.getText().trim();
+            String workspaceText = cohostWorkspaceField.getText().trim();
 
-            if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty()) {
-                JOptionPane.showMessageDialog(ctx.frame, "Please enter your cluster details or paste a valid invite key.", "Incomplete", JOptionPane.WARNING_MESSAGE);
+            if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty() || workspaceText.isEmpty()) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Please select a storage directory and enter your cluster details or paste a valid invite key.",
+                        "Incomplete", JOptionPane.WARNING_MESSAGE);
                 return;
             }
 
-            Path chosenPath = Paths.get(pathField.getText().trim());
-            if (!chosenPath.equals(ctx.rootDir)) {
-                ctx.rootDir = chosenPath;
-                RuntimeLogger.configureRuntimeLogging(ctx.rootDir);
-                ctx.updateTestLogControls();
+            Path targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            if (!confirmTargetDirectorySafe(targetRoot)) {
+                return;
             }
 
-            saveInitialConfig(bucket, keyId, appKey, host, "6G");
-            ctx.showMainAppView();
-            ctx.updatePrimaryButtonState();
-            ctx.invalidateCloudCache();
-            ctx.refreshCloudLockStatus(true);
+            try {
+                Files.createDirectories(targetRoot);
+                saveInitialConfig(targetRoot, bucket, keyId, appKey, "6G");
+                ctx.activateClusterWorkspace(targetRoot, true);
+            } catch (IOException ex) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Failed to save cluster configuration:\n" + ex.getMessage(),
+                        "Save Error", JOptionPane.ERROR_MESSAGE);
+            }
         });
 
         footer.add(backBtn);
-        footer.add(connectBtn);
+        footer.add(cohostConnectBtn);
 
         p.add(title, BorderLayout.NORTH);
         p.add(formCard, BorderLayout.CENTER);
@@ -524,8 +752,75 @@ public final class OnboardingPanel {
         return p;
     }
 
-    private void saveInitialConfig(String bucket, String keyId, String appKey, String host, String javaMem) {
-        Path cfg = ctx.rootDir.resolve("config.json");
+    private Path resolveStorageRootBase() {
+        String storageRoot = ctx.clusterRegistry.getStorageRoot();
+        if (storageRoot != null && !storageRoot.isBlank()) {
+            return Paths.get(storageRoot).toAbsolutePath().normalize();
+        }
+        if (ctx.rootDir != null && isAppBinaryDirectory(ctx.rootDir) && ctx.rootDir.getParent() != null) {
+            return ctx.rootDir.getParent().resolve("MinecraftClusters").toAbsolutePath().normalize();
+        }
+        return Paths.get(System.getProperty("user.home", "."), "MinecraftClusters").toAbsolutePath().normalize();
+    }
+
+    private Path suggestNewWorkspacePath(String preferredName) {
+        Path base = resolveStorageRootBase();
+        String slug = (preferredName == null ? "" : preferredName)
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9_-]+", "-")
+                .replaceAll("^-+|-+$", "");
+        if (slug.isEmpty()) {
+            slug = "new-cluster";
+        }
+        Path candidate = base.resolve(slug);
+        int suffix = 2;
+        while (isWorkspaceOccupied(candidate)) {
+            candidate = base.resolve(slug + "-" + suffix);
+            suffix++;
+        }
+        return candidate;
+    }
+
+    private boolean isWorkspaceOccupied(Path dir) {
+        if (dir == null) return false;
+        Path normalized = dir.toAbsolutePath().normalize();
+        for (ClusterRegistry.ClusterProfile cp : ctx.clusterRegistry.getClusters()) {
+            if (cp.path != null && !cp.path.isBlank()
+                    && Paths.get(cp.path).toAbsolutePath().normalize().equals(normalized)) {
+                return true;
+            }
+        }
+        return Files.exists(normalized.resolve("config.json")) || !ClusterUtils.isWorldEmpty(normalized);
+    }
+
+    private static boolean isAppBinaryDirectory(Path dir) {
+        if (dir == null) return false;
+        return Files.exists(dir.resolve("MinecraftCluster.jar"))
+                || Files.exists(dir.resolve("ServerLauncher.jar"))
+                || Files.exists(dir.resolve("MinecraftCluster.exe"));
+    }
+
+    private boolean confirmTargetDirectorySafe(Path targetRoot) {
+        if (isAppBinaryDirectory(targetRoot)) {
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "Cannot store cluster world files inside the application binary directory:\n" + targetRoot
+                            + "\n\nPlease choose a dedicated cluster folder (for example inside " + resolveStorageRootBase() + ").",
+                    "Unsafe Cluster Directory", JOptionPane.WARNING_MESSAGE);
+            return false;
+        }
+        if (isWorkspaceOccupied(targetRoot)) {
+            int choice = JOptionPane.showConfirmDialog(ctx.frame,
+                    "An existing cluster or world directory already exists at:\n" + targetRoot
+                            + "\n\nContinuing here may overwrite its configuration or server files. Continue anyway?",
+                    "Existing Cluster Detected", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            return choice == JOptionPane.YES_OPTION;
+        }
+        return true;
+    }
+
+    private void saveInitialConfig(Path targetRoot, String bucket, String keyId, String appKey, String javaMem) throws IOException {
+        Path normalizedRoot = targetRoot.toAbsolutePath().normalize();
+        Path cfg = normalizedRoot.resolve("config.json");
         StringBuilder sb = new StringBuilder("{\n");
         sb.append("  \"b2_bucket\": \"").append(bucket).append("\",\n");
         sb.append("  \"b2_key_id\": \"").append(keyId).append("\",\n");
@@ -536,14 +831,22 @@ public final class OnboardingPanel {
         sb.append("  \"heartbeat_seconds\": 300,\n");
         sb.append("  \"save_interval_minutes\": 60\n");
         sb.append("}\n");
-        try {
-            Files.writeString(cfg, sb.toString());
-            ClusterRegistry.ClusterProfile profile = new ClusterRegistry.ClusterProfile(
-                    UUID.randomUUID().toString(), bucket, ctx.rootDir.toAbsolutePath().toString(), bucket, ""
-            );
-            ctx.clusterRegistry.registerCluster(profile);
-            ctx.clusterRegistry.setActiveClusterId(profile.id);
-            ctx.clusterRegistry.save();
-        } catch (IOException ignored) {}
+        Files.writeString(cfg, sb.toString());
+
+        String existingId = null;
+        for (ClusterRegistry.ClusterProfile cp : ctx.clusterRegistry.getClusters()) {
+            if (cp.path != null && !cp.path.isBlank()
+                    && Paths.get(cp.path).toAbsolutePath().normalize().equals(normalizedRoot)) {
+                existingId = cp.id;
+                break;
+            }
+        }
+        String clusterId = existingId != null ? existingId : UUID.randomUUID().toString();
+        ClusterRegistry.ClusterProfile profile = new ClusterRegistry.ClusterProfile(
+                clusterId, bucket, normalizedRoot.toString(), bucket, ""
+        );
+        ctx.clusterRegistry.registerCluster(profile);
+        ctx.clusterRegistry.setActiveClusterId(profile.id);
+        ctx.clusterRegistry.save();
     }
 }
