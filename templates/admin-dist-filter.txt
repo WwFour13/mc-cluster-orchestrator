@@ -33,6 +33,8 @@
 - /MinecraftCluster.jar.update
 - /ServerLauncher.jar
 - /ServerLauncher.jar.update
+- /plugins/ClusterGuard.jar
+- /plugins/ClusterGuard-*.jar
 - /plugins/*playit*
 - /plugins/playit-gg/**
 - /tools/**

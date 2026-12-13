@@ -242,6 +242,54 @@ public class TestPlayitTunnelParsing {
                     "sample-cluster.tun.ply.gg:59293",
                     "Detected Playit tunnel endpoint must strip ANSI and extract cleanly");
 
+            // 7f. Suppress noisy Playit v0.15.26 -s ReqPingGet rate-limit/UDP chatter and deduplicate epoch tunnel status
+            PlayitOutputFilter sFlagFilter = new PlayitOutputFilter();
+            String reqPingLine = "2026-12-09T23:54:47.123456Z ERROR playit_agent::ping: ReqPingGet TooManyRequests";
+            String pingMonLine = "2026-12-09T23:54:48.000111Z WARN playit_agent: error running ping monitor";
+            String[] benignLines = {
+                    reqPingLine,
+                    pingMonLine,
+                    "2026-12-09T23:54:48.500Z INFO playit_cli::playit_secret: loading secret file_path=C:\\test\\playit.toml",
+                    "2026-12-09T23:54:49Z INFO playit: resend udp session",
+                    "2026-12-09T23:54:49Z INFO playit: udp session confirmed",
+                    "2026-12-09T23:54:49Z INFO playit: udp channel requires auth",
+                    "2026-12-09T23:54:49Z INFO playit: udp session details received",
+                    "2026-12-09T23:54:49Z INFO playit: updating udp details",
+                    "2026-12-09T23:54:49Z INFO playit: udp session updated",
+                    "2026-12-09T23:54:49Z INFO playit: send keepalive"
+            };
+            for (String noisyLine : benignLines) {
+                String cleanNoisy = PlayitService.stripAnsi(noisyLine);
+                assertTrue(PlayitOutputFilter.isBenignTelemetry(cleanNoisy.toLowerCase(Locale.ROOT)),
+                        "Benign telemetry classifier must match: " + cleanNoisy);
+                assertTrue(!sFlagFilter.shouldLog(cleanNoisy),
+                        "Benign Playit line must be suppressed from console output: " + cleanNoisy);
+            }
+            String ansiTunnelRunning1 = PlayitService.stripAnsi("\u001B[32m2026-12-09T23:54:50Z INFO playit_cli: tunnel running, 1 tunnels registered 1796860490\u001B[0m");
+            String ansiTunnelRunning2 = PlayitService.stripAnsi("\u001B[32m2026-12-09T23:54:53Z INFO playit_cli: tunnel running, 1 tunnels registered 1796860493\u001B[0m");
+            assertTrue(sFlagFilter.shouldLog(ansiTunnelRunning1),
+                    "First timestamped tunnel running line must be logged");
+            assertTrue(!sFlagFilter.shouldLog(ansiTunnelRunning2),
+                    "Repeated tunnel running status with newer epoch must be deduplicated");
+            assertTrue(sFlagFilter.shouldLog("2026-12-09T23:55:00Z WARN control session expired, retrying"),
+                    "Actionable control/tunnel warnings must continue to be logged");
+
+            Path playitLogCluster = Files.createDirectories(tempDir.resolve("playit-log-cluster"));
+            for (String noisyLine : benignLines) {
+                PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter, noisyLine);
+            }
+            Path orchLog = playitLogCluster.resolve("logs").resolve("cluster-orchestrator.log");
+            assertTrue(!Files.exists(orchLog),
+                    "Benign Playit telemetry must not pollute cluster-orchestrator.log");
+            PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter, "WARN agent token: super-secret-playit-token");
+            PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter, "WARN control session expired, retrying");
+            String orchContent = Files.exists(orchLog) ? Files.readString(orchLog) : "";
+            assertTrue(!orchContent.contains("super-secret-playit-token")
+                            && orchContent.contains("[redacted sensitive Playit output]"),
+                    "Sensitive Playit warnings must be redacted in cluster-orchestrator.log");
+            assertTrue(orchContent.contains("control session expired, retrying"),
+                    "Real Playit warnings must still be recorded in cluster-orchestrator.log");
+
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 
         } catch (Throwable t) {

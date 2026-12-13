@@ -1,6 +1,7 @@
 package com.cluster.ui;
 
 import com.cluster.cluster.ClusterRegistry;
+import com.cluster.server.ClusterGuardUpdater;
 import com.cluster.server.PlayitService;
 import com.cluster.ui.component.ClusterTheme;
 import com.cluster.ui.component.ModernButton;
@@ -171,8 +172,15 @@ public class ClusterGUI extends JFrame {
     }
 
     private void ensureToolsOnStartupAsync() {
-        ctx.workerPool.submit(() -> ToolDownloader.ensureToolsInstalled(
-                ctx.rootDir, msg -> SwingUtilities.invokeLater(() -> ctx.appendConsoleLog(msg))));
+        ctx.workerPool.submit(() -> {
+            ToolDownloader.ensureToolsInstalled(
+                    ctx.rootDir, msg -> SwingUtilities.invokeLater(() -> ctx.appendConsoleLog(msg)));
+            ClusterGuardUpdater.syncStaleRegisteredClustersOnStartup(
+                    ClusterUtils.APP_VERSION,
+                    ctx.rootDir,
+                    ClusterRegistry.peekRegisteredClusterDirectories(),
+                    msg -> SwingUtilities.invokeLater(() -> ctx.appendConsoleLog(msg)));
+        });
     }
 
     private JPanel buildMainAppDeck() {

@@ -47,6 +47,7 @@ call :run_test TestZipDestinationSafety "ZIP Destination Containment and Symlink
 call :run_test TestCleanupReporting "Local-Only and Cloud Cleanup Reporting"
 call :run_test TestRuntimeLogging "Runtime Logging Format, Section Breaks, and Titled Test Logs"
 call :run_test TestPaperCoreLifecycle "Paper Core Selection, Manifest Pinning, and Forced Co-Host Sync"
+call :run_test TestClusterGuardUpdater "Release-Based ClusterGuard Provisioning, Upgrades, and Local Fallback"
 call :run_test TestToolDownloader "Verified Third-Party Tool Bootstrapping and Zip-Slip Guards"
 
 echo.
@@ -71,13 +72,13 @@ echo.
 echo ================================================================================
 echo                            TEST SCOREBOARD
 echo ================================================================================
-echo Total Test Suites Executed : 22
+echo Total Test Suites Executed : 23
 echo Passed                     : !PASSED_COUNT!
 echo Failed                     : !FAILED_COUNT!
 echo.
 
 if !FAILED_COUNT! equ 0 (
-    echo [STATUS] ALL 22 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
+    echo [STATUS] ALL 23 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
     echo ================================================================================
     if "%DO_PAUSE%"=="1" pause
     exit /b 0

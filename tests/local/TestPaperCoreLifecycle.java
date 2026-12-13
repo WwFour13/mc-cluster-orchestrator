@@ -150,6 +150,29 @@ public class TestPaperCoreLifecycle {
             Path adminRoot = Files.createDirectories(tempRoot.resolve("admin"));
             MockRcloneHarness.setRule("manifestMissing", "true");
             PaperDownloader.setupFreshServer(adminRoot, "26.3", msg -> {});
+            Properties freshProps = new Properties();
+            try (var reader = Files.newBufferedReader(adminRoot.resolve("server.properties"), StandardCharsets.UTF_8)) {
+                freshProps.load(reader);
+            }
+            assertEquals("false", freshProps.getProperty("white-list"),
+                    "Fresh Paper setup must default white-list=false so invited friends can join");
+            assertEquals("false", freshProps.getProperty("enforce-whitelist"),
+                    "Fresh Paper setup must default enforce-whitelist=false");
+
+            // Existing admin server.properties must never be clobbered by setupFreshServer
+            Path existingWhitelistRoot = Files.createDirectories(tempRoot.resolve("existing-whitelist-admin"));
+            Files.writeString(existingWhitelistRoot.resolve("server.properties"),
+                    "white-list=true\nenforce-whitelist=true\nmotd=Custom Admin MOTD\n",
+                    StandardCharsets.UTF_8);
+            PaperDownloader.setupFreshServer(existingWhitelistRoot, "26.3", msg -> {});
+            Properties preservedProps = new Properties();
+            try (var reader = Files.newBufferedReader(existingWhitelistRoot.resolve("server.properties"), StandardCharsets.UTF_8)) {
+                preservedProps.load(reader);
+            }
+            assertEquals("true", preservedProps.getProperty("white-list"),
+                    "Existing server.properties white-list=true must be preserved");
+            assertEquals("Custom Admin MOTD", preservedProps.getProperty("motd"),
+                    "Existing custom MOTD must be preserved");
             Path adminCore = adminRoot.resolve("bin").resolve("core.dat");
             assertTrue(Arrays.equals(Files.readAllBytes(adminCore), servePaper270Bytes),
                     "Admin setupFreshServer must pick highest STABLE build #270 over ALPHA #271");

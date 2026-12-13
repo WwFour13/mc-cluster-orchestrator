@@ -168,8 +168,7 @@ public final class StarterPackArchive {
                     String fileName = path.getFileName().toString().toLowerCase(Locale.ROOT);
                     if (entryName.endsWith(".tmp") || entryName.endsWith(".log") || entryName.contains(".rclone-tmp")
                             || "session.lock".equals(fileName)
-                            || ("plugins".equals(baseEntryName) && (lowerEntry.startsWith("plugins/playit-gg/")
-                                    || (!rel.contains("/") && fileName.contains("playit"))))) {
+                            || ("plugins".equals(baseEntryName) && isExcludedManagedPlugin(lowerEntry))) {
                         return;
                     }
 
@@ -179,6 +178,18 @@ public final class StarterPackArchive {
                 }
             });
         }
+    }
+
+    private static boolean isExcludedManagedPlugin(String entryPath) {
+        if (entryPath == null) return false;
+        String lower = entryPath.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("plugins/playit-gg/")) return true;
+        if (!lower.startsWith("plugins/")) return false;
+        String rel = lower.substring("plugins/".length());
+        if (rel.contains("/")) return false;
+        return rel.contains("playit")
+                || "clusterguard.jar".equals(rel)
+                || (rel.startsWith("clusterguard-") && rel.endsWith(".jar"));
     }
 
     private static String normalizeZipEntryName(String entryName) throws IOException {
@@ -436,7 +447,7 @@ public final class StarterPackArchive {
                     continue;
                 }
                 entryName = removeSyncPackRoot(entryName, packageRoot);
-                if (entryName.isEmpty()) {
+                if (entryName.isEmpty() || isExcludedManagedPlugin(entryName)) {
                     zis.closeEntry();
                     continue;
                 }
@@ -545,7 +556,7 @@ public final class StarterPackArchive {
                     continue;
                 }
                 name = removeSyncPackRoot(name, packageRoot);
-                if (name.isEmpty()) {
+                if (name.isEmpty() || isExcludedManagedPlugin(name)) {
                     zis.closeEntry();
                     continue;
                 }

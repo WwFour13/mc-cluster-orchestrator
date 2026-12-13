@@ -98,8 +98,9 @@ Backblaze B2 provides 10 GB of free cloud storage and 1 GB of daily free downloa
 1. Launch **Minecraft Cluster Server** on your computer.
 2. Click **👑 Create a Cluster (Admin)**.
 3. Choose your installation method:
-   * **Fresh Paper Server (Recommended)**: Let the orchestrator download, configure, and optimize the latest verified PaperMC Minecraft engine. Select your Minecraft version (e.g. 1.20.4).
+   * **Fresh Paper Server (Recommended)**: Let the orchestrator download, configure, and optimize the latest verified PaperMC Minecraft engine. Select your Minecraft version (e.g. 1.20.4). New setups write `white-list=false` and `enforce-whitelist=false` in `server.properties` by default so players can join immediately unless you choose to enable whitelisting.
    * **Adopt Existing Server**: Select an existing local Minecraft server folder on your PC. The orchestrator will verify `core.dat` and preserve your existing world, plugins, and configs.
+   * *Note*: Each cluster keeps its own isolated `playit.toml` inside that cluster folder, and the orchestrator automatically provisions `plugins/ClusterGuard.jar` from GitHub Releases (or its local install fallback when offline) before launch.
 4. Enter your **Bucket Name**, **Application Key ID**, and **Application Key**.
 5. Click **Initialize Cluster**.
 
@@ -127,7 +128,7 @@ Whenever you install new plugins (e.g. Dynmap, Essentials, DiscordSRV), tweak `s
 3. Confirm the prompt.
 4. **What Happens Behind the Scenes**:
    * Pushes the latest `MinecraftCluster.jar` engine to the cloud update channel.
-   * Uploads all `plugins/`, server configs, and binary definitions to `/dist`.
+   * Uploads all third-party `plugins/`, server configs, and binary definitions to `/dist` (orchestrator-managed `ClusterGuard.jar` is excluded from `/dist` and provisioned directly from GitHub Releases on launch and app updates).
    * Enforces `min_orchestrator_version` in the cloud manifest.
    * All co-hosts will automatically synchronize these files and software updates prior to their next boot!
 
@@ -170,8 +171,8 @@ To onboard a new co-host with a large world without consuming Backblaze download
 
 1. In **[ 🛡️ Cluster Admin ]**, look at the **COHOST STARTER PACK** card.
 2. Click **`📦 EXPORT STARTER PACK (.zip)`** (Green Button).
-3. The orchestrator packages your local world save, Paper engine, plugins, configurations, and launchers into `cohost-starterpack.zip`.
-4. Share this zip file with your new co-host via local network, USB, or Google Drive. They can import it via **Method B** above with zero cloud egress.
+3. The orchestrator packages your local world save, third-party plugins, configurations, and per-cluster `playit.toml` (if present) into `YYYY-MM-DD-cohost-files-gen-#.zip` — omitting `config.json` secrets and release-managed `ClusterGuard.jar`.
+4. Share this zip file with your new co-host via local network, USB, or Google Drive. They can import it via **Method B** above with zero cloud egress; `ClusterGuard.jar` is fetched automatically from GitHub Releases (or local app fallback) on first start.
 
 ---
 

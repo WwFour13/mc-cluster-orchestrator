@@ -323,6 +323,8 @@ public class PaperDownloader {
             String defaultProps = """
                     server-port=25565
                     online-mode=true
+                    white-list=false
+                    enforce-whitelist=false
                     enable-rcon=false
                     motd=\\u00a7aMinecraft Cluster Server\\u00a7r - Shared Distributed Cloud
                     difficulty=normal

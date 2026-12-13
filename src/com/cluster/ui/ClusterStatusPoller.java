@@ -7,6 +7,8 @@ import com.cluster.cloud.lock.EmergencyModeFileState;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.ClusterRegistry;
+import com.cluster.server.ClusterGuardUpdater;
 import com.cluster.server.MinecraftServerPinger;
 import com.cluster.server.PingResult;
 import com.cluster.server.PlayitService;
@@ -367,6 +369,12 @@ public final class ClusterStatusPoller {
                                         Path updateFile = runningJar.resolveSibling(runningJar.getFileName().toString() + ".update");
                                         GitHubUpdateChecker.downloadUpdate(info.downloadUrl(), updateFile, pct ->
                                                 SwingUtilities.invokeLater(() -> btn.setText("Downloading " + pct + "%"))
+                                        );
+                                        ClusterGuardUpdater.syncClusterGuardOnAppUpdate(
+                                                info.latestVersion(),
+                                                ctx.rootDir,
+                                                ClusterRegistry.peekRegisteredClusterDirectories(),
+                                                msg -> SwingUtilities.invokeLater(() -> ctx.appendConsoleLog(msg))
                                         );
                                         SwingUtilities.invokeLater(() -> {
                                             JOptionPane.showMessageDialog(ctx.frame, "Update downloaded successfully!\nRelaunching...",

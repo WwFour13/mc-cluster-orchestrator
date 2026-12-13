@@ -672,7 +672,6 @@ public class TestRcloneFlagIntegrity {
             }
             tempRoot = Files.createTempDirectory("mc-admin-dist-filter-");
             java.util.List<String> mustInclude = java.util.List.of(
-                "plugins/ClusterGuard.jar",
                 "plugins/Essentials/config.yml",
                 "server.properties",
                 "bukkit.yml",
@@ -691,6 +690,8 @@ public class TestRcloneFlagIntegrity {
                 "[template]config.json",
                 "custom.template.json",
                 "playit.toml",
+                "plugins/ClusterGuard.jar",
+                "plugins/ClusterGuard-2.1.16.jar",
                 "plugins/SomePlugin/settings.toml",
                 "plugins/playit-gg/config.yml",
                 "plugins/playit-proxy.jar",

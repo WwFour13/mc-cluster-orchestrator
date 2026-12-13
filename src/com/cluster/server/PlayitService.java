@@ -46,6 +46,9 @@ public final class PlayitService {
         if (cleaned.codePoints().allMatch(c -> c == ' ' || (c >= 0x2500 && c <= 0x259F))) return;
 
         String normalized = cleaned.toLowerCase(Locale.ROOT);
+        if (PlayitOutputFilter.isBenignTelemetry(normalized)) {
+            return;
+        }
         boolean sensitiveOutput = normalized.contains("secret")
                 || normalized.contains("token")
                 || normalized.contains("password")

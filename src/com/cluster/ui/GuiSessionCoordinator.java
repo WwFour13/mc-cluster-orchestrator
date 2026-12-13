@@ -10,6 +10,7 @@ import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
 import com.cluster.cloud.sync.WorldStructureValidationResult;
+import com.cluster.server.ClusterGuardUpdater;
 import com.cluster.server.HostMotd;
 import com.cluster.server.MinecraftServerPinger;
 import com.cluster.server.PingResult;
@@ -458,6 +459,7 @@ public final class GuiSessionCoordinator {
                     return;
                 }
                 if (abortLaunchIfLeaseLost("before Playit startup")) return;
+                ClusterGuardUpdater.ensureClusterGuardForServerStart(activeRoot, dashboard::appendConsoleLog);
                 PlayitService.purgeLegacyPlayitPlugin(activeRoot);
                 String playitBin = PlayitService.findPlayit(activeRoot);
                 if (playitBin != null) {

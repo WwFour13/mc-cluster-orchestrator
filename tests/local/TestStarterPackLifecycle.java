@@ -144,6 +144,11 @@ public class TestStarterPackLifecycle {
             Path pluginsDir = tempSrc.resolve("plugins");
             Files.createDirectories(pluginsDir.resolve("playit-gg"));
             Files.writeString(pluginsDir.resolve("ClusterGuard.jar"), "MOCK_CLUSTER_GUARD_JAR", StandardCharsets.UTF_8);
+            Files.writeString(pluginsDir.resolve("ClusterGuard-2.1.16.jar"), "MOCK_VERSIONED_GUARD_JAR", StandardCharsets.UTF_8);
+            Files.writeString(pluginsDir.resolve("ThirdPartyPlugin.jar"), "MOCK_THIRD_PARTY_PLUGIN", StandardCharsets.UTF_8);
+            Files.writeString(binDir.resolve(".cluster_guard_state.json"),
+                    "{\"release_version\":\"2.1.16\",\"sha256\":\"abc\",\"asset_url\":\"local-install-fallback\"}\n",
+                    StandardCharsets.UTF_8);
             Files.writeString(pluginsDir.resolve("playit-gg").resolve("config.yml"), "legacy-secret\n", StandardCharsets.UTF_8);
             Files.writeString(pluginsDir.resolve("playit-legacy.jar"), "LEGACY_JAR\n", StandardCharsets.UTF_8);
 
@@ -201,7 +206,10 @@ public class TestStarterPackLifecycle {
             assertTrue(zipEntries.contains("world_the_end/DIM1/region/r.0.0.mca"), "world_the_end region files must be included");
             assertTrue(zipEntries.contains("config/paper-global.yml"), "config/paper-global.yml must be included");
             assertTrue(zipEntries.contains("bin/.core_state.json"), "bin/.core_state.json metadata must be included");
-            assertTrue(zipEntries.contains("plugins/ClusterGuard.jar"), "plugins/ClusterGuard.jar must be included");
+            assertFalse(zipEntries.contains("bin/.cluster_guard_state.json"), "bin/.cluster_guard_state.json must be excluded from co-host packs");
+            assertFalse(zipEntries.contains("plugins/ClusterGuard.jar"), "plugins/ClusterGuard.jar must be excluded from co-host packs (distributed via GitHub Releases)");
+            assertFalse(zipEntries.contains("plugins/ClusterGuard-2.1.16.jar"), "Versioned ClusterGuard JARs must be excluded from co-host packs");
+            assertTrue(zipEntries.contains("plugins/ThirdPartyPlugin.jar"), "Third-party plugin JARs must still be included");
             assertTrue(zipEntries.contains("server.properties"), "server.properties must be included");
             assertTrue(zipEntries.contains("permissions.yml"), "permissions.yml must be included");
             assertTrue(zipEntries.contains("usercache.json"), "usercache.json must be included");
@@ -261,7 +269,14 @@ public class TestStarterPackLifecycle {
             assertFalse(Files.exists(tempDest.resolve("START_SERVER.bat")), "Legacy START_SERVER.bat must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("Setup_Desktop_Shortcut.bat")), "Legacy Setup_Desktop_Shortcut.bat must not be copied into cluster workspace");
             assertFalse(Files.exists(tempDest.resolve("tools/setup_shortcut.ps1")), "Legacy tools/ scripts must not be copied into cluster workspace");
-            assertTrue(Files.exists(tempDest.resolve("plugins/ClusterGuard.jar")), "Imported ClusterGuard must exist");
+            assertFalse(Files.exists(tempDest.resolve("plugins/ClusterGuard.jar")),
+                    "Managed ClusterGuard.jar must stay omitted during starter-pack import");
+            assertFalse(Files.exists(tempDest.resolve("plugins/ClusterGuard-2.1.16.jar")),
+                    "Versioned ClusterGuard JARs must stay omitted during starter-pack import");
+            assertFalse(Files.exists(tempDest.resolve("bin/.cluster_guard_state.json")),
+                    "Managed .cluster_guard_state.json must stay omitted during starter-pack import");
+            assertTrue(Files.exists(tempDest.resolve("plugins/ThirdPartyPlugin.jar")),
+                    "Third-party plugin JARs must be extracted during starter-pack import");
             assertTrue(Files.exists(tempDest.resolve("playit.toml")), "Imported playit.toml must exist");
 
             // EULA auto-acceptance assertion
@@ -295,6 +310,11 @@ public class TestStarterPackLifecycle {
                 zos.write("PACKAGED_LEGACY_JAR".getBytes(StandardCharsets.UTF_8));
                 zos.closeEntry();
 
+                ZipEntry legacyGuardEntry = new ZipEntry("plugins/ClusterGuard.jar");
+                zos.putNextEntry(legacyGuardEntry);
+                zos.write("LEGACY_PACKAGED_CLUSTERGUARD".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+
                 ZipEntry manifestEntry = new ZipEntry("manifest.json");
                 zos.putNextEntry(manifestEntry);
                 zos.write("{\"generation\":29}".getBytes(StandardCharsets.UTF_8));
@@ -303,6 +323,8 @@ public class TestStarterPackLifecycle {
 
             int updatedGen = StarterPackArchive.updateClusterInPlace(updateZip, tempDest, msg -> {});
             assertEquals(updatedGen, 29, "In-place update must apply the sync pack generation");
+            assertFalse(Files.exists(tempDest.resolve("plugins/ClusterGuard.jar")),
+                    "In-place starter-pack update must ignore legacy ClusterGuard.jar entries");
             assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.exe"), StandardCharsets.UTF_8),
                     "RUNNING_EXE", "Running MinecraftCluster.exe must not be overwritten in-place");
             assertEquals(Files.readString(tempDest.resolve("MinecraftCluster.jar"), StandardCharsets.UTF_8),
