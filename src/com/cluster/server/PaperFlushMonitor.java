@@ -102,8 +102,12 @@ public final class PaperFlushMonitor {
         if (cleanLine.contains("<")) return false;
         return cleanLine.endsWith("]: Saved the game")
                 || cleanLine.endsWith("]: Saved the world")
+                || cleanLine.endsWith("]: System chat: Saved the game")
+                || cleanLine.endsWith("]: System chat: Saved the world")
                 || cleanLine.equals("Saved the game")
-                || cleanLine.equals("Saved the world");
+                || cleanLine.equals("Saved the world")
+                || cleanLine.equals("System chat: Saved the game")
+                || cleanLine.equals("System chat: Saved the world");
     }
 
     public static boolean isFailedSaveLine(String cleanLine) {

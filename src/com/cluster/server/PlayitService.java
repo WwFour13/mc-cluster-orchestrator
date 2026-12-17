@@ -23,6 +23,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -42,8 +43,117 @@ public final class PlayitService {
                     Pattern.CASE_INSENSITIVE);
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[0-9;?]*[ -/]*[@-~]");
     private static final Pattern PLAYIT_CLAIM_URL_PATTERN = Pattern.compile("https://playit\\.gg/claim/[a-zA-Z0-9_-]+");
+    private static final Set<String> NON_TUNNEL_PLAYIT_ROOT_DOMAINS = Set.of(
+            "playit.gg", "play.gg", "ply.gg", "joinmc.link", "duckdns.org"
+    );
+    private static final Set<String> NON_TUNNEL_DIRECT_LABELS = Set.of(
+            "api", "www", "control", "ping", "auth", "agent", "agents",
+            "dns", "app", "dash", "dashboard", "docs", "status", "relay",
+            "claim", "claims", "login", "cdn", "static", "metrics", "telemetry"
+    );
+    private static final Set<String> NON_TUNNEL_INFRA_LABELS = Set.of(
+            "api", "control", "ping", "dns", "auth", "agent", "agents", "relay", "metrics", "telemetry"
+    );
 
     private PlayitService() {}
+
+    /**
+     * Returns {@code true} if {@code candidate} refers to a Playit infrastructure, API, or bare
+     * root domain rather than an assigned Minecraft player tunnel address.
+     */
+    public static boolean isNonTunnelPlayitHost(String candidate) {
+        if (candidate == null) return false;
+        String trimmed = candidate.trim();
+        if (trimmed.isEmpty()) return false;
+        int colon = trimmed.indexOf(':');
+        String host = colon >= 0 ? trimmed.substring(0, colon).trim() : trimmed;
+        while (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        if (NON_TUNNEL_PLAYIT_ROOT_DOMAINS.contains(lowerHost)) {
+            return true;
+        }
+        String rootSuffix = null;
+        for (String root : List.of(".playit.gg", ".play.gg", ".ply.gg")) {
+            if (lowerHost.endsWith(root)) {
+                rootSuffix = root;
+                break;
+            }
+        }
+        if (rootSuffix == null) {
+            return false;
+        }
+        String prefix = lowerHost.substring(0, lowerHost.length() - rootSuffix.length());
+        if (prefix.isEmpty()) return true;
+        String[] labels = prefix.split("\\.");
+        if (labels.length == 1) {
+            return NON_TUNNEL_DIRECT_LABELS.contains(labels[0]);
+        }
+        for (String label : labels) {
+            if (NON_TUNNEL_INFRA_LABELS.contains(label)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns {@code true} if {@code candidate} is a syntactically valid non-infrastructure tunnel host[:port]. */
+    public static boolean isValidTunnelAddressCandidate(String candidate) {
+        if (candidate == null) return false;
+        String trimmed = candidate.trim();
+        if (trimmed.isEmpty()) return false;
+        String host = trimmed;
+        int colon = trimmed.indexOf(':');
+        if (colon >= 0) {
+            if (trimmed.indexOf(':', colon + 1) >= 0) return false;
+            String portPart = trimmed.substring(colon + 1);
+            if (!portPart.matches("\\d{1,5}")) return false;
+            host = trimmed.substring(0, colon).trim();
+        }
+        while (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        if (host.isEmpty() || host.startsWith(".") || host.contains("..") || !host.contains(".")) {
+            return false;
+        }
+        return !isNonTunnelPlayitHost(host);
+    }
+
+    /**
+     * Returns {@code null} when a configured address is empty, a placeholder, or a Playit API/control
+     * domain mistakenly persisted earlier; otherwise returns the trimmed configured address.
+     */
+    public static String sanitizeConfiguredServerAddress(String address) {
+        if (address == null) return null;
+        String trimmed = address.trim();
+        if (trimmed.isEmpty() || trimmed.contains("auto.tun") || isNonTunnelPlayitHost(trimmed)) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    /** Returns {@code true} when a Playit console line represents DNS lookup, API, or transport errors. */
+    public static boolean isTunnelDiagnosticOrErrorLine(String lowerCleaned) {
+        if (lowerCleaned == null || lowerCleaned.isEmpty()) return false;
+        return lowerCleaned.contains("http://")
+                || lowerCleaned.contains("https://")
+                || lowerCleaned.startsWith("error")
+                || lowerCleaned.startsWith("warn")
+                || lowerCleaned.contains(" error ")
+                || lowerCleaned.contains(" warn ")
+                || lowerCleaned.contains("error:")
+                || lowerCleaned.contains("error=")
+                || lowerCleaned.contains("failed to ")
+                || lowerCleaned.contains("lookup")
+                || lowerCleaned.contains("timed out")
+                || lowerCleaned.contains("timeout")
+                || lowerCleaned.contains("connection refused")
+                || lowerCleaned.contains("unreachable")
+                || lowerCleaned.contains("sessionnotsetup")
+                || lowerCleaned.contains("session not setup")
+                || lowerCleaned.contains("unauthenticated");
+    }
 
     public static String stripAnsi(String rawLine) {
         if (rawLine == null) return "";
@@ -72,13 +182,18 @@ public final class PlayitService {
                 || normalized.contains("claim");
         String safeDetail = sensitiveOutput ? "[redacted sensitive Playit output]" : cleaned;
 
-        Matcher addressMatcher = PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(normalized);
-        if (addressMatcher.find()) {
-            if (filter == null || filter.shouldLog(cleaned)) {
-                RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "playit.tunnel.address",
-                        "address=" + addressMatcher.group());
+        if (!isTunnelDiagnosticOrErrorLine(normalized)) {
+            Matcher addressMatcher = PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(normalized);
+            while (addressMatcher.find()) {
+                String candidate = addressMatcher.group();
+                if (isValidTunnelAddressCandidate(candidate)) {
+                    if (filter == null || filter.shouldLog(cleaned)) {
+                        RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "playit.tunnel.address",
+                                "address=" + candidate);
+                    }
+                    return;
+                }
             }
-            return;
         }
 
         boolean isWarnOrError = PlayitOutputFilter.isPlayitErrorLine(normalized)

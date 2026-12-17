@@ -418,8 +418,9 @@ public class LauncherApp {
                 } else {
                     System.out.println("Local Lock File: None");
                 }
-                String statusAddr = ClusterUtils.extractJsonString(configJson, "server_address");
-                if (statusAddr == null || statusAddr.isEmpty()) {
+                String statusAddr = PlayitService.sanitizeConfiguredServerAddress(
+                        ClusterUtils.extractJsonString(configJson, "server_address"));
+                if (statusAddr == null) {
                     statusAddr = PlayitService.resolvePlayitAddressFromToml(rootDir);
                     if (statusAddr != null && !statusAddr.isEmpty()) {
                         ClusterUtils.saveServerAddressToConfig(rootDir, statusAddr);
@@ -569,8 +570,9 @@ public class LauncherApp {
     }
 
     public static String resolveServerAddressForChecks(Path rootDir, String configJson) {
-        String addr = ClusterUtils.extractJsonString(configJson, "server_address");
-        if (addr == null || addr.isEmpty()) {
+        String addr = PlayitService.sanitizeConfiguredServerAddress(
+                ClusterUtils.extractJsonString(configJson, "server_address"));
+        if (addr == null) {
             addr = PlayitService.resolvePlayitAddressFromToml(rootDir);
         }
         if (addr == null || addr.isEmpty()) {

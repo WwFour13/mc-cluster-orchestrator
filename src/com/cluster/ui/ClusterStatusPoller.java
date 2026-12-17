@@ -537,14 +537,17 @@ public final class ClusterStatusPoller {
             Path cfg = workspace.resolve("config.json");
             if (Files.exists(cfg)) {
                 String json = Files.readString(cfg);
-                String addr = ClusterUtils.extractJsonString(json, "server_address");
-                if (addr == null || addr.isEmpty()) {
-                    addr = ClusterUtils.extractJsonString(json, "playit_address");
+                String addr = PlayitService.sanitizeConfiguredServerAddress(
+                        ClusterUtils.extractJsonString(json, "server_address"));
+                if (addr == null) {
+                    addr = PlayitService.sanitizeConfiguredServerAddress(
+                            ClusterUtils.extractJsonString(json, "playit_address"));
                 }
-                if (addr == null || addr.isEmpty()) {
-                    addr = ClusterUtils.extractJsonString(json, "domain");
+                if (addr == null) {
+                    addr = PlayitService.sanitizeConfiguredServerAddress(
+                            ClusterUtils.extractJsonString(json, "domain"));
                 }
-                if (addr != null && !addr.isEmpty() && !addr.contains("auto.tun")) {
+                if (addr != null) {
                     return addr.contains(".") ? addr : addr + ".duckdns.org:25565";
                 }
             }
@@ -596,7 +599,7 @@ public final class ClusterStatusPoller {
         String cleaned = PlayitService.stripAnsi(line);
         if (cleaned.isEmpty() || PlayitService.isPlayitClaimPromptLine(cleaned)) return null;
         String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
-        if (lower.contains("http://") || lower.contains("https://")) {
+        if (PlayitService.isTunnelDiagnosticOrErrorLine(lower)) {
             return null;
         }
         if (!lower.contains("ply.gg") && !lower.contains("playit.gg") && !lower.contains("play.gg")
@@ -604,12 +607,18 @@ public final class ClusterStatusPoller {
             return null;
         }
         Matcher m = TUNNEL_LOG_ADDRESS_PATTERN.matcher(cleaned);
-        if (m.find()) {
-            return m.group(1).trim();
+        while (m.find()) {
+            String candidate = m.group(1).trim();
+            if (PlayitService.isValidTunnelAddressCandidate(candidate)) {
+                return candidate;
+            }
         }
         Matcher bareMatcher = PlayitService.PLAYIT_TUNNEL_ADDRESS_PATTERN.matcher(cleaned);
-        if (bareMatcher.find()) {
-            return bareMatcher.group().trim();
+        while (bareMatcher.find()) {
+            String candidate = bareMatcher.group().trim();
+            if (PlayitService.isValidTunnelAddressCandidate(candidate)) {
+                return candidate;
+            }
         }
         return null;
     }

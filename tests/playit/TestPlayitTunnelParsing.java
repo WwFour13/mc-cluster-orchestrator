@@ -295,6 +295,40 @@ public class TestPlayitTunnelParsing {
             assertTrue(!Files.exists(playitLogCluster.resolve("logs")),
                     "Playit logs must stay in centralized orchestrator logs dir, not per-server workspace");
 
+            // 7g. Reject Playit API/control-plane hostnames and heal poisoned config.json server_address
+            assertTrue(ClusterStatusPoller.extractDetectedServerAddress(
+                    "2026-12-16T20:55:50Z ERROR playit_agent_core::api: failed to lookup api.playit.gg") == null,
+                    "Playit DNS lookup error for api.playit.gg must never be extracted as server_address");
+            assertTrue(ClusterStatusPoller.extractDetectedServerAddress("tunnel: control.playit.gg") == null
+                            && ClusterStatusPoller.extractDetectedServerAddress("address: ping.playit.gg:443") == null
+                            && ClusterStatusPoller.extractDetectedServerAddress("playit.gg: www.playit.gg") == null
+                            && ClusterStatusPoller.extractDetectedServerAddress("address: playit.gg") == null,
+                    "Playit infrastructure and bare domains must never be extracted as tunnel addresses");
+            assertEquals(ClusterStatusPoller.extractDetectedServerAddress(
+                    "found minecraft java tunnel: example-cluster.auto.playit.gg"),
+                    "example-cluster.auto.playit.gg",
+                    "Assigned auto.playit.gg tunnel domain must continue to parse cleanly");
+            assertEquals(ClusterStatusPoller.extractDetectedServerAddress(
+                    "found minecraft java tunnel: api-box.tun.ply.gg:25565"),
+                    "api-box.tun.ply.gg:25565",
+                    "Valid player tunnel slug containing 'api-' must not be false-positived");
+
+            PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter,
+                    "2026-12-16T20:55:50Z ERROR playit_agent_core: failed to lookup api.playit.gg");
+            String postApiErrorLog = Files.readString(orchLog);
+            assertTrue(!postApiErrorLog.contains("address=api.playit.gg"),
+                    "api.playit.gg must never be logged as playit.tunnel.address");
+            assertTrue(postApiErrorLog.contains("failed to lookup api.playit.gg"),
+                    "Real Playit lookup error must still be recorded under playit.event");
+
+            Path poisonedCluster = Files.createDirectories(tempDir.resolve("poisoned-api-cluster"));
+            Files.writeString(poisonedCluster.resolve("config.json"),
+                    "{\"b2_bucket\":\"poisoned\",\"server_address\":\"api.playit.gg\"}\n",
+                    StandardCharsets.UTF_8);
+            assertEquals(ClusterStatusPoller.resolveDynamicServerAddress(poisonedCluster),
+                    "Connecting...",
+                    "Poisoned server_address=api.playit.gg in config.json must be ignored cleanly");
+
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 
         } catch (Throwable t) {

@@ -64,8 +64,9 @@ public final class ServerStarter {
         }
 
         // Dual-Layer Tunnel Ping Guard: check if a server is actively running on the public address
-        String targetServerAddr = ClusterUtils.extractJsonString(configJson, "server_address");
-        if (targetServerAddr == null || targetServerAddr.isEmpty()) {
+        String targetServerAddr = PlayitService.sanitizeConfiguredServerAddress(
+                ClusterUtils.extractJsonString(configJson, "server_address"));
+        if (targetServerAddr == null) {
             targetServerAddr = PlayitService.resolvePlayitAddressFromToml(rootDir);
             if (targetServerAddr != null && !targetServerAddr.isEmpty()) {
                 ClusterUtils.saveServerAddressToConfig(rootDir, targetServerAddr);

@@ -289,6 +289,18 @@ public class TestOutageAndFlushInvariants {
             readinessMon.observeConsoleLine("[04:06:37] [Server thread/INFO]: System chat: An unexpected error occurred while trying to execute that command");
             PaperFlushMonitor.FlushResult sysChatErrRes = readinessMon.awaitCompletion(2_000L);
 
+            readinessMon.beginFlushAttempt();
+            readinessMon.observeConsoleLine("[21:04:43] [Server thread/INFO]: <Steve> System chat: Saved the game");
+            PaperFlushMonitor.FlushResult spoofSysChatSaveRes = readinessMon.awaitCompletion(80L);
+
+            readinessMon.beginFlushAttempt();
+            readinessMon.observeConsoleLine("[21:04:43] [Server thread/INFO]: System chat: Saved the game");
+            PaperFlushMonitor.FlushResult sysChatSaveRes = readinessMon.awaitCompletion(2_000L);
+
+            readinessMon.beginFlushAttempt();
+            readinessMon.observeConsoleLine("[21:04:43] [Server thread/INFO]: System chat: Saved the world");
+            PaperFlushMonitor.FlushResult sysChatWorldSaveRes = readinessMon.awaitCompletion(2_000L);
+
             ServerKiller.prepareNewLaunchSession(bootStopDir);
             PaperFlushMonitor bootMon = new PaperFlushMonitor();
             PaperFlushMonitor.registerForWorkspace(bootStopDir, bootMon);
@@ -307,9 +319,10 @@ public class TestOutageAndFlushInvariants {
             readyMon.observeConsoleLine("[04:06:37] [Server thread/INFO]: Done (1.0s)! For help, type \"help\"");
             StringWriter readyStopCapture = new StringWriter();
             Process readyProc = spawnSleepingJavaSubprocess();
+            boolean gracefulSysChatStopOk;
             try (BufferedWriter readyStdin = createFlushTriggeringStdin(
-                    readyStopCapture, readyMon, "[04:07:00] [Server thread/INFO]: Saved the game")) {
-                ServerKiller.requestGracefulStop(bootStopDir, readyProc, readyStdin);
+                    readyStopCapture, readyMon, "[21:04:43] [Server thread/INFO]: System chat: Saved the game")) {
+                gracefulSysChatStopOk = ServerKiller.requestGracefulStop(bootStopDir, readyProc, readyStdin);
             } finally {
                 readyProc.destroyForcibly();
                 PaperFlushMonitor.clearForWorkspace(bootStopDir);
@@ -320,13 +333,19 @@ public class TestOutageAndFlushInvariants {
             if (!initiallyReady && !spoofedReady && realReady && ignoredSpoofedCmdEx
                     && !cmdExRes.confirmed() && cmdExRes.detail().contains("failure")
                     && !sysChatErrRes.confirmed() && sysChatErrRes.detail().contains("failure")
+                    && !spoofSysChatSaveRes.confirmed()
+                    && sysChatSaveRes.confirmed() && sysChatWorldSaveRes.confirmed()
+                    && gracefulSysChatStopOk
                     && !bootWritten.contains("save-all flush") && bootWritten.contains("stop\n")
                     && readyWritten.contains("save-all flush\n") && readyWritten.contains("stop\n")) {
-                System.out.println("  ✓ PASS: PaperFlushMonitor caught Paper command exceptions cleanly and ServerKiller skipped save-all flush during boot");
+                System.out.println("  ✓ PASS: PaperFlushMonitor confirmed Paper 26.3 System chat saves, blocked chat spoofs, caught command exceptions, and ServerKiller skipped boot flush");
             } else {
                 System.err.println("  ✗ FAIL: Boot/command-exception flush checks failed! ready="
                         + initiallyReady + "/" + spoofedReady + "/" + realReady
                         + ", cmdEx=" + cmdExRes.detail() + ", sysChat=" + sysChatErrRes.detail()
+                        + ", sysChatSave=" + sysChatSaveRes.confirmed() + "/" + sysChatWorldSaveRes.confirmed()
+                        + ", spoofSysChatSave=" + spoofSysChatSaveRes.confirmed()
+                        + ", gracefulSysChatStopOk=" + gracefulSysChatStopOk
                         + ", bootWritten=" + bootWritten + ", readyWritten=" + readyWritten);
                 failures++;
             }
