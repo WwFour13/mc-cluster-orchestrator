@@ -1,6 +1,8 @@
 package com.cluster.ui;
 
 import com.cluster.app.CleanupResult;
+import com.cluster.app.LauncherApp;
+import com.cluster.app.RecoveryCoordinator;
 import com.cluster.app.ServerKiller;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
@@ -9,10 +11,12 @@ import com.cluster.cloud.lock.RemoteStopService;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cloud.sync.WorldStructureValidationResult;
 import com.cluster.server.ClusterGuardUpdater;
 import com.cluster.server.HostMotd;
 import com.cluster.server.MinecraftServerPinger;
+import com.cluster.server.PaperFlushMonitor;
 import com.cluster.server.PingResult;
 import com.cluster.server.PlayitOutputFilter;
 import com.cluster.server.PlayitService;
@@ -38,6 +42,7 @@ import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Orchestrates GUI-triggered server hosting sessions: preflight collision/recovery checks,
@@ -73,12 +78,18 @@ public final class GuiSessionCoordinator {
                     "source=gui, reason=server_already_running");
             return;
         }
+        ServerKiller.prepareNewLaunchSession(activeRoot);
+        if (PlayitService.reapOrphanedPlayitProcess(activeRoot) == PlayitService.ReapResult.BLOCKED_UNVERIFIED) {
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "The saved Playit process could not be safely identified. Close the old process or resolve its saved process record before starting another tunnel.",
+                    "Playit Cleanup Required", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         ctx.isServerRunning = true;
         ctx.isServerStopping = false;
         ctx.launchLeaseLost.set(false);
         ctx.launchAborted.set(false);
         ctx.launchWorkerActive.set(true);
-        ServerKiller.prepareNewLaunchSession();
         ServerKiller.registerFailStopListener(reason -> {
             ctx.launchLeaseLost.set(true);
             SwingUtilities.invokeLater(() -> {
@@ -90,8 +101,8 @@ public final class GuiSessionCoordinator {
                     ctx.heartbeatScheduler.shutdownNow();
                 }
                 poller.showServerStoppingRadarStatus();
-                dashboard.appendConsoleLog("[FAIL-STOP] Cloud lease lost: " + reason);
-                dashboard.appendConsoleLog("[FAIL-STOP] Halting Playit tunnel & Minecraft server; local recovery status will be reported after shutdown.");
+                dashboard.appendConsoleLog("[FAIL-STOP] Cloud ownership lost or superseded: " + reason);
+                dashboard.appendConsoleLog("[FAIL-STOP] Halting Playit tunnel & Minecraft server; local world and recovery state will be reported after shutdown.");
             });
         });
         dashboard.setClusterSelectorEnabled(false);
@@ -146,17 +157,31 @@ public final class GuiSessionCoordinator {
                 Path lockPath = activeRoot.resolve(".server_active.lock");
                 Path coreDat = activeRoot.resolve("bin").resolve("core.dat");
 
-                // Milestone 1: Version Compatibility Check
+                // Milestone 1: Version Compatibility Check & Initial Cloud Manifest Read
                 dashboard.updateMilestoneStep(0, "1. Version Check...", ClusterTheme.COLOR_AMBER, 15);
                 dashboard.appendConsoleLog("[Step 1/5] Verifying cluster orchestrator compatibility...");
-                String minCloudVer = ClusterManifest.readCloudMinVersion(activeRoot, rclone, b2Target);
+                boolean emergencyMarkerActiveAtStart = EmergencyModeFileState.isMarkerActive(activeRoot);
+                CloudGenerationResult initialCloudCheck = ClusterManifest.checkCloudGeneration(activeRoot, rclone, b2Target);
+                if (initialCloudCheck != null) {
+                    ctx.lastCloudGenerationResult = initialCloudCheck;
+                }
+                boolean allowPreResetEmergencyBypass = emergencyMarkerActiveAtStart
+                        && initialCloudCheck != null
+                        && initialCloudCheck.status() == CloudGenerationResult.Status.QUOTA_EXCEEDED
+                        && EmergencyHosting.canResumeEmergencyOfflineBeforeReset(activeRoot);
+                String minCloudVer = (initialCloudCheck != null
+                        && (initialCloudCheck.status() == CloudGenerationResult.Status.OK
+                                || initialCloudCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET))
+                        ? initialCloudCheck.minOrchestratorVersion()
+                        : null;
                 boolean versionCompatible = (minCloudVer == null || minCloudVer.isEmpty()
                         || ClusterUtils.compareVersions(ClusterUtils.APP_VERSION, minCloudVer) >= 0);
                 RuntimeLogger.logRuntimeEvent(activeRoot, versionCompatible ? "INFO" : "WARN",
                         "preflight.version.check",
                         "localVersion=" + ClusterUtils.APP_VERSION
                                 + ", minCloudVersion=" + (minCloudVer != null && !minCloudVer.isEmpty() ? minCloudVer : "none")
-                                + ", compatible=" + versionCompatible);
+                                + ", compatible=" + versionCompatible
+                                + ", preResetEmergencyBypass=" + allowPreResetEmergencyBypass);
                 if (!versionCompatible) {
                     dashboard.appendConsoleLog("[ABORT] Outdated orchestrator! Cluster requires v" + minCloudVer + " (Local is v" + ClusterUtils.APP_VERSION + ").");
                     abortLaunch("Cluster requires orchestrator v" + minCloudVer + ".\nYour local version is v" + ClusterUtils.APP_VERSION + ".\nPlease update your launcher before hosting to ensure world integrity.");
@@ -225,48 +250,206 @@ public final class GuiSessionCoordinator {
                     return;
                 }
 
-                // Stale-host recovery check: If previous session lost ownership, local world is divergent
-                if (divergentMarker) {
-                    dashboard.appendConsoleLog("[RECOVERY REQUIRED] Local world is marked divergent from a previously lost session.");
-                    RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
-                            "dialog=stale_host_recovery");
-                    int recoveryChoice = JOptionPane.showConfirmDialog(ctx.frame,
-                            "STALE-HOST RECOVERY REQUIRED\n\n" +
-                            "Your previous hosting session lost cloud ownership (its lease expired or was superseded).\n" +
-                            "Your unpushed local progress was safely preserved, but cannot be published automatically.\n\n" +
-                            "To resume hosting, the latest cloud cluster state must be pulled.\n" +
-                            "A backup of your local world will be saved in backups/.\n\n" +
-                            "Proceed with cloud recovery synchronization?",
-                            "Divergent Local State", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
-                    RuntimeLogger.logRuntimeEvent(activeRoot, recoveryChoice == JOptionPane.YES_OPTION ? "INFO" : "WARN",
-                            "ui.prompt.choice",
-                            "dialog=stale_host_recovery, choice=" + (recoveryChoice == JOptionPane.YES_OPTION ? "YES" : "NO"));
-                    if (recoveryChoice != JOptionPane.YES_OPTION) {
-                        abortLaunch("STALE-HOST RECOVERY ABORTED\n\n" +
-                                "Launch cancelled. Your divergent local world remains in world/ and backups/.\n" +
-                                "Resolve divergence or pull fresh cloud data before hosting again.");
-                        return;
-                    }
-                }
-
-                // Milestone 2: Cloud Lock
+                // Milestone 2: Persistent Lock & Unpushed/Recovery State Resolution
                 dashboard.updateMilestoneStep(1, "2. Cloud Lock...", ClusterTheme.COLOR_AMBER, 35);
-                dashboard.appendConsoleLog("[Step 2/5] Acquiring cluster cloud lock...");
+                dashboard.appendConsoleLog("[Step 2/5] Inspecting local session state & acquiring cloud lock...");
+                ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(activeRoot);
                 boolean isEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
-                if (isEmergency) {
-                    RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "emergency.mode.detected",
-                            "localGeneration=" + ClusterManifest.readLocalGeneration(activeRoot));
-                    if (!EmergencyHosting.verifyEmergencyCloudLock(activeRoot, rclone, b2Target)) {
-                        abortLaunch("EMERGENCY CLOUD RESERVATION NOT VERIFIED\n\n" +
-                                "The persistent emergency reservation is missing or cannot be verified in Backblaze B2.\n" +
-                                EmergencyHosting.getEmergencyQuotaResetInstructions(activeRoot) + "\n\n" +
-                                "The reservation does not expire at quota reset. The hoster must push the local world and verify the release.\n" +
-                                "Hosting is blocked to prevent split-brain. Do not remove the local emergency marker unless an administrator has resolved the cloud lock.");
-                        return;
+                boolean skipWorldPull = false;
+                boolean resumedLocalSave = false;
+                String priorLockHolderHint = (initialCloudCheck != null && initialCloudCheck.lastHost() != null)
+                        ? initialCloudCheck.lastHost()
+                        : "";
+
+                if (localInsp.requiresRecoveryOrDirtyPrompt()) {
+                    RecoveryCoordinator.RecoveryProbe probe = RecoveryCoordinator.probe(
+                            activeRoot, rclone, b2Target, initialCloudCheck);
+                    if (probe.cloudLock() != null && probe.cloudLock().host() != null && !probe.cloudLock().host().isBlank()) {
+                        priorLockHolderHint = probe.cloudLock().host();
                     }
-                    dashboard.appendConsoleLog("[EMERGENCY MODE] Persistent cloud reservation verified. No heartbeat is required. "
-                            + EmergencyHosting.getEmergencyQuotaResetInstructions(activeRoot)
-                            + " Stop safely and push your local world to release the lock.");
+                    switch (probe.recoveryCase()) {
+                        case VERSION_GATE_BLOCKED -> {
+                            dashboard.appendConsoleLog("[VERSION GATE] " + probe.summaryMessage());
+                            abortLaunch(probe.summaryMessage());
+                            return;
+                        }
+                        case CASE_B_EMERGENCY_PRE_RESET -> {
+                            dashboard.appendConsoleLog("[EMERGENCY MODE] " + probe.summaryMessage());
+                            RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAResumeHosting(
+                                    activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+                            if (!outcome.success()) {
+                                abortLaunch(outcome.message());
+                                return;
+                            }
+                            isEmergency = true;
+                            skipWorldPull = outcome.shouldSkipWorldPull();
+                            resumedLocalSave = true;
+                        }
+                        case CASE_B_CLOUD_UNREACHABLE_HOLD, CASE_C_BLOCKED_FOREIGN_HOST, CASE_D_FAIL_CLOSED -> {
+                            dashboard.appendConsoleLog("[RECOVERY HOLD] " + probe.summaryMessage());
+                            abortLaunch(probe.summaryMessage());
+                            return;
+                        }
+                        case CASE_A_OWNED_NORMAL, CASE_A_OWNED_EMERGENCY -> {
+                            String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
+                            String ageText = "unknown age".equals(dirtyAge) ? "" : "\nUnpushed state age: " + dirtyAge;
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
+                                    "dialog=recovery_case_a, emergency=" + (probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_EMERGENCY));
+                            Object[] options = {
+                                    "Push Unpushed Save & Release Lock",
+                                    "Resume Hosting Local Save",
+                                    "Cancel"
+                            };
+                            int[] choiceHolder = new int[] { 2 };
+                            try {
+                                SwingUtilities.invokeAndWait(() -> choiceHolder[0] = JOptionPane.showOptionDialog(
+                                        ctx.frame,
+                                        probe.summaryMessage() + ageText + "\n\n"
+                                                + "Choose whether to push your unpushed local save to Backblaze B2 and release the lock,\n"
+                                                + "or resume hosting directly from this local save (skipping cloud pull).",
+                                        "Unpushed Local Changes (Lock Held)",
+                                        JOptionPane.DEFAULT_OPTION,
+                                        JOptionPane.WARNING_MESSAGE,
+                                        null,
+                                        options,
+                                        options[0]));
+                            } catch (Exception ignored) {}
+                            int choice = choiceHolder[0];
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "ui.prompt.choice",
+                                    "dialog=recovery_case_a, choice=" + choice);
+                            if (choice == 0) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAPushAndUnlock(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, bwLimit, probe, dashboard::appendConsoleLog);
+                                dashboard.appendConsoleLog((outcome.success() ? "[SUCCESS] " : "[ERROR] ") + outcome.message());
+                                abortLaunch(outcome.message(), !outcome.success(), false);
+                                if (outcome.success()) {
+                                    SwingUtilities.invokeLater(() -> {
+                                        JOptionPane.showMessageDialog(ctx.frame, outcome.message(),
+                                                "Push & Unlock Complete", JOptionPane.INFORMATION_MESSAGE);
+                                        ctx.showPostPushExportPrompt(ClusterManifest.readLocalGeneration(activeRoot));
+                                    });
+                                }
+                                return;
+                            } else if (choice == 1) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAResumeHosting(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+                                if (!outcome.success()) {
+                                    abortLaunch(outcome.message());
+                                    return;
+                                }
+                                isEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
+                                skipWorldPull = outcome.shouldSkipWorldPull();
+                                resumedLocalSave = true;
+                            } else {
+                                dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; unpushed local save and cloud lock preserved.");
+                                abortLaunch("Cancelled by operator.", false, false);
+                                return;
+                            }
+                        }
+                        case CASE_C_MATCHING_TUPLE -> {
+                            String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
+                            String ageText = "unknown age".equals(dirtyAge) ? "" : "\nLocal save age: " + dirtyAge;
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
+                                    "dialog=recovery_case_c_matching");
+                            Object[] options = {
+                                    "Resume This Local Save",
+                                    "Stash Local & Pull Cloud",
+                                    "Cancel"
+                            };
+                            int[] choiceHolder = new int[] { 2 };
+                            try {
+                                SwingUtilities.invokeAndWait(() -> choiceHolder[0] = JOptionPane.showOptionDialog(
+                                        ctx.frame,
+                                        probe.summaryMessage() + ageText + "\n\n"
+                                                + "• Resume This Local Save: Safely archives a backup in backups/, acquires a fresh cloud lock,\n"
+                                                + "  keeps your local progress intact, and boots without pulling.\n"
+                                                + "• Stash Local & Pull Cloud: Archives your local world in backups/ and syncs the cloud copy instead.",
+                                        "Local Recovery Available",
+                                        JOptionPane.DEFAULT_OPTION,
+                                        JOptionPane.WARNING_MESSAGE,
+                                        null,
+                                        options,
+                                        options[0]));
+                            } catch (Exception ignored) {}
+                            int choice = choiceHolder[0];
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "ui.prompt.choice",
+                                    "dialog=recovery_case_c_matching, choice=" + choice);
+                            if (choice == 0) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCLocalResume(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+                                if (!outcome.success()) {
+                                    abortLaunch(outcome.message());
+                                    return;
+                                }
+                                isEmergency = false;
+                                skipWorldPull = outcome.shouldSkipWorldPull();
+                                resumedLocalSave = true;
+                            } else if (choice == 1) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCStashAndPull(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+                                if (!outcome.success()) {
+                                    abortLaunch(outcome.message());
+                                    return;
+                                }
+                                isEmergency = false;
+                                skipWorldPull = outcome.shouldSkipWorldPull();
+                            } else {
+                                dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; local save preserved.");
+                                abortLaunch("Cancelled by operator.", false, false);
+                                return;
+                            }
+                        }
+                        case CASE_C_STASH_ONLY -> {
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
+                                    "dialog=recovery_case_c_stash");
+                            Object[] options = {
+                                    "Stash Local & Pull Cloud",
+                                    "Cancel"
+                            };
+                            int[] choiceHolder = new int[] { 1 };
+                            try {
+                                SwingUtilities.invokeAndWait(() -> choiceHolder[0] = JOptionPane.showOptionDialog(
+                                        ctx.frame,
+                                        probe.summaryMessage() + "\n\n"
+                                                + "Local resume is blocked because the cloud world advanced or local base metadata is unreliable.\n"
+                                                + "Stash your local save safely into backups/ and pull cloud Gen #"
+                                                + probe.cloudManifest().worldTuple().format() + "?",
+                                        "Cloud Sync Recovery Required",
+                                        JOptionPane.DEFAULT_OPTION,
+                                        JOptionPane.WARNING_MESSAGE,
+                                        null,
+                                        options,
+                                        options[0]));
+                            } catch (Exception ignored) {}
+                            int choice = choiceHolder[0];
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "ui.prompt.choice",
+                                    "dialog=recovery_case_c_stash, choice=" + choice);
+                            if (choice == 0) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCStashAndPull(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+                                if (!outcome.success()) {
+                                    abortLaunch(outcome.message());
+                                    return;
+                                }
+                                isEmergency = false;
+                                skipWorldPull = outcome.shouldSkipWorldPull();
+                            } else {
+                                dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; local save preserved.");
+                                abortLaunch("Cancelled by operator.", false, false);
+                                return;
+                            }
+                        }
+                        case NONE -> {
+                            if (!CloudLockManager.acquireCloudLock(activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
+                                abortLaunch("Could not acquire cloud lock.");
+                                return;
+                            }
+                        }
+                    }
+                    if (isEmergency) {
+                        dashboard.appendConsoleLog("[EMERGENCY MODE] Persistent cloud reservation verified. No heartbeat is required. "
+                                + EmergencyHosting.getEmergencyQuotaResetInstructions(activeRoot));
+                    }
                 } else if (!CloudLockManager.acquireCloudLock(activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
                     String emergencyHost = CloudLockManager.getLastEmergencyReservationHost();
                     if (emergencyHost != null && !emergencyHost.isBlank()) {
@@ -275,12 +458,12 @@ public final class GuiSessionCoordinator {
                         abortLaunch(reason);
                         return;
                     }
-                    if (ctx.lastCloudGenerationResult != null &&
-                        ctx.lastCloudGenerationResult.status() == CloudGenerationResult.Status.QUOTA_EXCEEDED &&
+                    if (initialCloudCheck != null &&
+                        initialCloudCheck.status() == CloudGenerationResult.Status.QUOTA_EXCEEDED &&
                         !ClusterUtils.isWorldEmpty(activeRoot)) {
                         int localGenForOffer = ClusterManifest.readLocalGeneration(activeRoot);
                         RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
-                                "dialog=emergency_mode_offer, cachedCloudStatus=" + ctx.lastCloudGenerationResult.status()
+                                "dialog=emergency_mode_offer, cachedCloudStatus=" + initialCloudCheck.status()
                                         + ", localGeneration=" + localGenForOffer);
                         final int[] emChoice = new int[1];
                         try {
@@ -334,7 +517,7 @@ public final class GuiSessionCoordinator {
                         }
                     } else {
                         RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "emergency.offer.skipped",
-                                "cachedCloudStatus=" + (ctx.lastCloudGenerationResult != null ? ctx.lastCloudGenerationResult.status() : "none")
+                                "cachedCloudStatus=" + (initialCloudCheck != null ? initialCloudCheck.status() : "none")
                                         + ", worldEmpty=" + worldEmpty);
                         dashboard.appendConsoleLog("[ABORT] Lock acquisition refused (Cluster is active on another host or cloud unreachable).");
                         abortLaunch("CLOUD LOCK REFUSED (LAUNCH BLOCKED)\n\n" +
@@ -345,7 +528,9 @@ public final class GuiSessionCoordinator {
                         return;
                     }
                 }
-                RemoteStopService.cancelRemoteStop(activeRoot, rclone, b2Target);
+                if (!isEmergency && !allowPreResetEmergencyBypass) {
+                    RemoteStopService.cancelRemoteStop(activeRoot, rclone, b2Target);
+                }
                 CloudLockManager.writeLockFile(lockPath, localHost);
                 dashboard.updateMilestoneStep(1, isEmergency ? "2. Lock Acquired (Emergency)" : "2. Lock Acquired", ClusterTheme.COLOR_EMERALD, 40);
 
@@ -368,6 +553,7 @@ public final class GuiSessionCoordinator {
                 // Milestone 3: World Sync, Admin Distribution & Mandatory Core Binary Verification
                 dashboard.updateMilestoneStep(2, "3. Verifying Cloud...", ClusterTheme.COLOR_AMBER, 55);
                 dashboard.appendConsoleLog("[Step 3/5] Verifying cloud generation & assessing bandwidth...");
+                CloudGenerationResult cloudCheck = initialCloudCheck;
                 if (isEmergency) {
                     int emergencyBaseGen = ClusterManifest.readLocalGeneration(activeRoot);
                     RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "sync.pull.emergency_bypass",
@@ -375,7 +561,10 @@ public final class GuiSessionCoordinator {
                     dashboard.appendConsoleLog(String.format("[EMERGENCY MODE] Active: Bypassing cloud pull. Hosting locally on Base Generation #%d.", emergencyBaseGen));
                     dashboard.updateMilestoneStep(2, "3. Emergency Base (#" + emergencyBaseGen + ")", ClusterTheme.COLOR_AMBER, 65);
                 } else {
-                    CloudGenerationResult cloudCheck = ClusterManifest.checkCloudGeneration(activeRoot, rclone, b2Target);
+                    if (cloudCheck == null || (cloudCheck.status() != CloudGenerationResult.Status.OK
+                            && cloudCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET)) {
+                        cloudCheck = ClusterManifest.checkCloudGeneration(activeRoot, rclone, b2Target);
+                    }
                     if (cloudCheck.status() != CloudGenerationResult.Status.OK && cloudCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
                         dashboard.appendConsoleLog("[SPLIT-BRAIN GUARD] Cloud check failed: " + cloudCheck.detailMessage());
                         abortLaunch("CLOUD STATE INDETERMINATE (LAUNCH BLOCKED)\n\n" +
@@ -387,14 +576,24 @@ public final class GuiSessionCoordinator {
                     }
 
                     int cloudGen = cloudCheck.generation();
-                    int localGen = ClusterManifest.readLocalGeneration(activeRoot);
+                    ClusterManifest.WorldTuple cloudTuple = cloudCheck.worldTuple();
+                    ClusterManifest.WorldTuple localTuple = ClusterManifest.readLocalTuple(activeRoot);
 
-                    if (!ServerKiller.hasDivergentMarker(activeRoot)
-                            && localGen > 0 && cloudGen > 0 && localGen == cloudGen
+                    if (skipWorldPull) {
+                        if (resumedLocalSave) {
+                            CloudSyncService.syncAdminDistribution(activeRoot, rclone, b2Target);
+                            dashboard.appendConsoleLog("[B2 Sync] Resuming local world state (#" + localTuple.format() + "); admin distribution synced, world pull skipped.");
+                            dashboard.updateMilestoneStep(2, "3. Local Resumed (#" + localTuple.format() + ")", ClusterTheme.COLOR_EMERALD, 65);
+                        } else {
+                            dashboard.appendConsoleLog("[B2 Sync] Recovery cloud state (#" + cloudTuple.format() + ") synchronized cleanly.");
+                            dashboard.updateMilestoneStep(2, "3. Synchronized (#" + cloudTuple.format() + ")", ClusterTheme.COLOR_EMERALD, 65);
+                        }
+                    } else if (!ServerKiller.hasDivergentMarker(activeRoot)
+                            && cloudTuple.generation() > 0 && localTuple.equals(cloudTuple)
                             && !ClusterUtils.isWorldEmpty(activeRoot)) {
                         RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "sync.pull.zero_egress",
-                                "cloudGeneration=" + cloudGen + ", localGeneration=" + localGen);
-                        dashboard.appendConsoleLog(String.format("[B2 Sync] Local base matches Cloud Generation #%d. Zero-egress bypass active (0 MB downloaded).", cloudGen));
+                                "cloudTuple=" + cloudTuple.format() + ", localTuple=" + localTuple.format());
+                        dashboard.appendConsoleLog(String.format("[B2 Sync] Local base matches Cloud Generation #%s. Zero-egress bypass active (0 MB downloaded).", cloudTuple.format()));
                         dashboard.updateMilestoneStep(2, "3. Synchronized (0 MB)", ClusterTheme.COLOR_EMERALD, 65);
                     } else {
                         double estMb = CloudSyncService.estimateEgressMb(activeRoot, rclone, b2Target, cloudGen);
@@ -421,7 +620,9 @@ public final class GuiSessionCoordinator {
                         }
 
                         CloudSyncService.syncAdminDistribution(activeRoot, rclone, b2Target);
-                        boolean syncOk = CloudSyncService.pullFromB2(activeRoot, rclone, b2Target, staleMin, true, cloudGen, estMb);
+                        boolean syncOk = CloudSyncService.pullFromB2(
+                                activeRoot, rclone, b2Target, staleMin, true,
+                                cloudGen, cloudCheck.incrementalGen(), estMb, false, false);
                         if (!syncOk) {
                             dashboard.appendConsoleLog("[ABORT] World synchronization failed.");
                             abortLaunch("WORLD SYNCHRONIZATION FAILED (LAUNCH BLOCKED)\n\n" +
@@ -471,12 +672,15 @@ public final class GuiSessionCoordinator {
                         pb.redirectErrorStream(true);
                         ctx.activePlayitProcess = pb.start();
                         ServerKiller.registerActivePlayitProcess(ctx.activePlayitProcess);
+                        PlayitService.recordStartedPlayitProcess(activeRoot, ctx.activePlayitProcess);
                         RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "playit.process.started",
                                 "pid=" + ctx.activePlayitProcess.pid());
                         if (!CloudLockManager.isHostingSessionValidForLaunch(activeRoot) || ctx.launchLeaseLost.get()) {
                             ServerKiller.failStopActiveHosting(activeRoot, "Lease lost while Playit was starting.");
                         }
                         Process startedPlayitProcess = ctx.activePlayitProcess;
+                        final String conflictHolderHint = priorLockHolderHint;
+                        final AtomicBoolean conflictDialogShown = new AtomicBoolean(false);
                         ctx.workerPool.submit(() -> {
                             PlayitOutputFilter outputFilter = new PlayitOutputFilter();
                             boolean claimNoticeLogged = false;
@@ -486,6 +690,18 @@ public final class GuiSessionCoordinator {
                                     String cleanLine = PlayitService.stripAnsi(pline);
                                     poller.checkLineForServerAddress(cleanLine);
                                     PlayitService.logPlayitOutputLine(activeRoot, outputFilter, pline);
+                                    if (outputFilter.checkForTunnelConflict(cleanLine)) {
+                                        RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "playit.conflict.detected",
+                                                "line=" + RuntimeLogger.quoteRuntimeLogField(cleanLine));
+                                        String conflictMsg = "Duplicate Playit tunnel session or takeover detected: " + cleanLine
+                                                + (conflictHolderHint.isBlank() ? "" : "\nLast observed cloud lock holder: " + conflictHolderHint)
+                                                + "\nVerify whether another host still has Playit open.";
+                                        dashboard.appendConsoleLog("[PLAYIT CONFLICT] " + conflictMsg.replace('\n', ' '));
+                                        if (!conflictDialogShown.getAndSet(true) && !GraphicsEnvironment.isHeadless()) {
+                                            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
+                                                    ctx.frame, conflictMsg, "Playit Tunnel Conflict", JOptionPane.WARNING_MESSAGE));
+                                        }
+                                    }
                                     if (!cleanLine.isEmpty() && outputFilter.shouldLog(cleanLine)) {
                                         dashboard.appendConsoleLog("[PlayIt] " + cleanLine);
                                     }
@@ -505,6 +721,9 @@ public final class GuiSessionCoordinator {
                                 }
                             } finally {
                                 PlayitService.logPlayitProcessExit(activeRoot, startedPlayitProcess, ctx.isServerStopping);
+                                if (!ctx.isServerStopping) {
+                                    PlayitService.reapOrphanedPlayitProcess(activeRoot);
+                                }
                             }
                         });
                     } catch (Exception e) {
@@ -550,7 +769,7 @@ public final class GuiSessionCoordinator {
                     }, 60, 60, TimeUnit.SECONDS);
                 }
 
-                if (saveIntervalMin > 0) {
+                if (finalB2 != null && !finalB2.isEmpty() && saveIntervalMin > 0) {
                     ctx.heartbeatScheduler.scheduleAtFixedRate(() -> {
                         CloudSyncService.triggerIncrementalPush(activeRoot, finalRclone, finalB2, finalBw, ctx.activeMcStdin);
                     }, saveIntervalMin, saveIntervalMin, TimeUnit.MINUTES);
@@ -598,8 +817,39 @@ public final class GuiSessionCoordinator {
                 mcPb.redirectErrorStream(true);
 
                 if (abortLaunchIfLeaseLost("before Minecraft startup")) return;
+                PaperFlushMonitor flushMonitor = new PaperFlushMonitor();
+                PaperFlushMonitor.registerForWorkspace(activeRoot, flushMonitor);
+                ClusterSessionState.RecoveryInspection preBootInsp = ClusterSessionState.inspect(activeRoot);
+                ClusterSessionState preBootSession = preBootInsp.session();
+                int dirtyBaseGen = resumedLocalSave && preBootSession.baseGeneration() > 0
+                        ? preBootSession.baseGeneration()
+                        : (preBootSession.baseGeneration() > 0
+                                ? preBootSession.baseGeneration()
+                                : (cloudCheck != null && cloudCheck.generation() > 0
+                                        ? cloudCheck.generation()
+                                        : ClusterManifest.readLocalGeneration(activeRoot)));
+                int dirtyBaseInc = resumedLocalSave && preBootSession.baseIncrementalGen() >= 0
+                        ? preBootSession.baseIncrementalGen()
+                        : (preBootSession.baseIncrementalGen() >= 0
+                                ? preBootSession.baseIncrementalGen()
+                                : (cloudCheck != null ? Math.max(0, cloudCheck.incrementalGen()) : 0));
+                ClusterSessionState.markHostingDirtyBeforeMcStart(
+                        activeRoot,
+                        CloudLockManager.getActiveLockId(),
+                        dirtyBaseGen,
+                        dirtyBaseInc,
+                        isEmergency,
+                        preBootSession.emergencyHost(),
+                        preBootSession.quotaResetAt()
+                );
+
                 HostMotd.applyHosterMotd(activeRoot, localHost);
-                ctx.activeMcProcess = mcPb.start();
+                try {
+                    ctx.activeMcProcess = mcPb.start();
+                } catch (IOException startErr) {
+                    PaperFlushMonitor.clearForWorkspace(activeRoot);
+                    throw startErr;
+                }
                 ctx.activeMcStdin = new BufferedWriter(new OutputStreamWriter(ctx.activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
                 ServerKiller.registerActiveMcProcess(ctx.activeMcProcess, ctx.activeMcStdin);
                 RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "mc.process.started",
@@ -608,15 +858,17 @@ public final class GuiSessionCoordinator {
                     ServerKiller.failStopActiveHosting(activeRoot, "Lease lost while Minecraft was starting.");
                 }
 
-                SwingUtilities.invokeLater(dashboard::setPrimaryActionOnlineSession);
+                SwingUtilities.invokeLater(dashboard::setPrimaryActionBootingSession);
 
-                // Stream stdout/stderr to GUI console
+                // Stream stdout/stderr to GUI console and flush monitor
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(ctx.activeMcProcess.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = r.readLine()) != null) {
                         dashboard.appendConsoleLog(line);
+                        flushMonitor.observeConsoleLine(line);
                         poller.checkLineForServerAddress(line);
-                        if (line.contains("Done (") && line.contains("For help, type")) {
+                        if (PaperFlushMonitor.isServerReadyLine(PlayitService.stripAnsi(line).trim())) {
+                            SwingUtilities.invokeLater(dashboard::setPrimaryActionOnlineSession);
                             try {
                                 HostMotd.restoreHosterMotdAfterServerReady(activeRoot);
                                 dashboard.appendConsoleLog("[HOSTER MOTD] Server loaded the host-specific MOTD; original server.properties restored locally.");
@@ -633,7 +885,11 @@ public final class GuiSessionCoordinator {
                 }
 
                 // Normal Process Exit
-                ctx.activeMcProcess.waitFor();
+                int mcExitCode = ctx.activeMcProcess.waitFor();
+                PaperFlushMonitor.clearForWorkspace(activeRoot);
+                if (mcExitCode != 0) {
+                    PlayitService.reapOrphanedPlayitProcess(activeRoot);
+                }
                 cleanupPostShutdown(activeRoot, lockPath, rclone, b2Target, localHost, staleMin, bwLimit);
 
             } catch (Throwable t) {
@@ -687,14 +943,7 @@ public final class GuiSessionCoordinator {
         poller.showServerStoppingRadarStatus();
         dashboard.appendConsoleLog("[GUI] Initiating graceful server shutdown and world save...");
 
-        ctx.workerPool.submit(() -> {
-            try {
-                synchronized (mcStdin) {
-                    mcStdin.write("stop\n");
-                    mcStdin.flush();
-                }
-            } catch (Exception ignored) {}
-        });
+        ctx.workerPool.submit(() -> ServerKiller.requestGracefulStop(ctx.rootDir, mcProc, mcStdin));
     }
 
     private void cleanupPostShutdown(Path activeRoot, Path lockPath, String rclone, String b2Target, String localHost, int staleMin, String bwLimit) {
@@ -722,8 +971,11 @@ public final class GuiSessionCoordinator {
 
         boolean lostSessionStop = ServerKiller.hasDivergentMarker(activeRoot);
         boolean lostWorldNeedsBackup = lostSessionStop && !ClusterUtils.isWorldEmpty(activeRoot);
+        Process finishedMcProcess = ctx.activeMcProcess;
+        BufferedWriter finishedMcStdin = ctx.activeMcStdin;
         CleanupResult cleanupResult = ServerKiller.cleanup(activeRoot, lockPath, rclone, b2Target, localHost, staleMin, bwLimit,
-                null, null, true);
+                finishedMcProcess, finishedMcStdin, true);
+        PaperFlushMonitor.clearForWorkspace(activeRoot);
         ctx.activeMcProcess = null;
         ctx.activePlayitProcess = null;
         ctx.activeMcStdin = null;
@@ -765,16 +1017,22 @@ public final class GuiSessionCoordinator {
                         ? "[FAIL-STOP] Session stopped due to lost cloud lease. Divergent world was quarantined into backups/ and NOT pushed."
                         : "[FAIL-STOP] Session stopped due to lost cloud lease. No non-empty divergent world needed backup; cloud push/release was skipped.");
                 JOptionPane.showMessageDialog(ctx.frame,
-                        "Your hosting session lost cloud lease ownership and was fail-stopped to prevent split-brain.\n\n" +
+                        "Your hosting session lost cloud ownership and was fail-stopped to prevent split-brain.\n\n" +
                         "• Cloud upload and lock release were skipped to protect the cluster.\n" +
                         (lostWorldNeedsBackup
                                 ? "• Your local world copy was quarantined safely inside backups/.\n"
                                 : "• No non-empty local world required quarantine.\n") +
-                        "• Restarting later will sync cleanly from Backblaze B2.",
-                        "Session Lease Lost (Fail-Stop)", JOptionPane.WARNING_MESSAGE);
+                        "• On your next Start, you can Resume Local Save (if the cloud did not advance and lock is free) or Stash & Pull cleanly from Backblaze B2.",
+                        "Session Ownership Lost (Fail-Stop)", JOptionPane.WARNING_MESSAGE);
             } else {
                 dashboard.appendConsoleLog("[WARN] Server stopped, but cloud synchronization or lock release failed or was skipped.");
-                if (emergencySession) poller.pollEmergencyReservationReachability();
+                ClusterSessionState.RecoveryInspection postInsp = ClusterSessionState.inspect(activeRoot);
+                if (postInsp.session().unpushedChanges()) {
+                    dashboard.appendConsoleLog("[LOCAL SAFE] Your unpushed world progress remains preserved locally; use Push & Unlock or Start to recover.");
+                }
+                if (emergencySession || postInsp.session().unpushedChanges()) {
+                    poller.pollEmergencyReservationReachability();
+                }
             }
         });
     }
@@ -822,10 +1080,12 @@ public final class GuiSessionCoordinator {
         } catch (IOException e) {
             dashboard.appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties after launch abort: " + e.getMessage());
         }
+        PaperFlushMonitor.clearForWorkspace(activeRoot);
         ctx.activeMcProcess = null;
         ctx.activePlayitProcess = null;
         ctx.activeMcStdin = null;
         ServerKiller.clearActiveRuntimeProcesses();
+        PlayitService.reapOrphanedPlayitProcess(activeRoot);
         String lockIdToRelease = CloudLockManager.getActiveLockId();
         boolean holdEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
         if (lockIdToRelease != null && !lockIdToRelease.isEmpty() && !holdEmergency && !ctx.launchLeaseLost.get()) {

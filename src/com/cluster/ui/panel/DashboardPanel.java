@@ -303,6 +303,18 @@ public final class DashboardPanel {
         }
     }
 
+    public void setPrimaryActionBootingSession() {
+        if (primaryActionBtn != null) {
+            primaryActionBtn.setText("■  STOP SERVER (BOOTING)");
+            primaryActionBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
+            primaryActionBtn.setEnabled(true);
+        }
+        if (statusBadge != null) {
+            statusBadge.setText("● Booting PaperMC...");
+            statusBadge.setForeground(ClusterTheme.COLOR_AMBER);
+        }
+    }
+
     public void setPrimaryActionOnlineSession() {
         if (primaryActionBtn != null) {
             primaryActionBtn.setText("■  SAFE SHUTDOWN & CLOUD PUSH");
@@ -624,15 +636,46 @@ public final class DashboardPanel {
 
     public void updateEmergencyPushBanner(boolean cloudReachable) {
         ctx.emergencyPushAvailable = cloudReachable;
-        boolean show = cloudReachable && EmergencyModeFileState.isMarkerActive(ctx.rootDir);
+        boolean running = ctx.isServerRunning;
+        boolean stopping = ctx.isServerStopping;
+        boolean emergency = EmergencyModeFileState.isMarkerActive(ctx.rootDir);
+        com.cluster.cloud.sync.ClusterSessionState.RecoveryInspection localInsp =
+                com.cluster.cloud.sync.ClusterSessionState.inspect(ctx.rootDir);
+        com.cluster.cloud.sync.ClusterSessionState s = localInsp.session();
+
+        boolean showEmergencyPush = emergency && cloudReachable;
+        boolean showNormalDirtyPush = !emergency && !running && !stopping && cloudReachable
+                && s.unpushedChanges() && !s.supersededByForceUnlock()
+                && !localInsp.legacyDivergentMarkerPresent() && !s.activeLockId().isBlank();
+        boolean showRecoveryNotice = !emergency && !running && !stopping && !showNormalDirtyPush
+                && localInsp.requiresRecoveryOrDirtyPrompt();
+
+        boolean show = showEmergencyPush || showNormalDirtyPush || showRecoveryNotice;
         emergencyPushBanner.setVisible(show);
         if (show) {
-            boolean running = ctx.isServerRunning;
-            emergencyPushBannerText.setText(running
-                    ? "Backblaze B2 is reachable. Safely stop the server, push its final save, and release the emergency reservation."
-                    : "Backblaze B2 is reachable. Push the final save and release the emergency reservation.");
-            emergencyPushBtn.setText(running ? "STOP, PUSH & RELEASE" : "PUSH & RELEASE");
-            emergencyPushBtn.setEnabled(!ctx.isServerStopping && !ctx.emergencyPushInProgress.get());
+            if (showEmergencyPush) {
+                emergencyPushBannerText.setText(running
+                        ? "Backblaze B2 is reachable. Safely stop the server, push its final save, and release the emergency reservation."
+                        : "Backblaze B2 is reachable. Push the final save and release the emergency reservation.");
+                emergencyPushBtn.setText(running ? "STOP, PUSH & RELEASE" : "PUSH & RELEASE");
+                emergencyPushBtn.setVisible(true);
+                emergencyPushBtn.setEnabled(!stopping && !ctx.emergencyPushInProgress.get());
+            } else if (showNormalDirtyPush) {
+                String dirtyAge = com.cluster.app.LauncherApp.formatRelativeAge(s.dirtySince());
+                String ageClause = "unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " ago)";
+                emergencyPushBannerText.setText("Unpushed local save detected" + ageClause
+                        + ". Push & Unlock to publish your save, or press Start to resume.");
+                emergencyPushBtn.setText("PUSH & UNLOCK");
+                emergencyPushBtn.setVisible(true);
+                emergencyPushBtn.setEnabled(!ctx.emergencyPushInProgress.get());
+            } else {
+                String dirtyAge = com.cluster.app.LauncherApp.formatRelativeAge(s.dirtySince());
+                String ageClause = "unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " ago)";
+                emergencyPushBannerText.setText("Recovery required" + ageClause
+                        + ": " + localInsp.detailMessage()
+                        + " Click Start above to Resume Local Save or Stash & Pull.");
+                emergencyPushBtn.setVisible(false);
+            }
         }
         refreshBottomBannerLayout();
     }
@@ -800,6 +843,21 @@ public final class DashboardPanel {
                 if (java25Banner != null) java25Banner.setVisible(true);
             } else if (EmergencyModeFileState.isMarkerActive(ctx.rootDir)) {
                 primaryActionBtn.setText("▶  START SERVER (EMERGENCY MODE)");
+                primaryActionBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
+                primaryActionBtn.setEnabled(true);
+                if (unconfiguredBanner != null) unconfiguredBanner.setVisible(false);
+                if (java25Banner != null) java25Banner.setVisible(false);
+            } else if (com.cluster.cloud.sync.ClusterSessionState.inspect(ctx.rootDir).requiresRecoveryOrDirtyPrompt()) {
+                com.cluster.cloud.sync.ClusterSessionState.RecoveryInspection localInsp =
+                        com.cluster.cloud.sync.ClusterSessionState.inspect(ctx.rootDir);
+                if (localInsp.sessionCorrupt()
+                        || localInsp.session().supersededByForceUnlock()
+                        || localInsp.legacyDivergentMarkerPresent()
+                        || localInsp.session().activeLockId().isBlank()) {
+                    primaryActionBtn.setText("⚠  RECOVERY REQUIRED");
+                } else {
+                    primaryActionBtn.setText("▶  RESUME / PUSH LOCAL SAVE");
+                }
                 primaryActionBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
                 primaryActionBtn.setEnabled(true);
                 if (unconfiguredBanner != null) unconfiguredBanner.setVisible(false);

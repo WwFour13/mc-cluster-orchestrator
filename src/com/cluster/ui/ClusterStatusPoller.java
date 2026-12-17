@@ -1,12 +1,15 @@
 package com.cluster.ui;
 
 import com.cluster.app.LauncherApp;
+import com.cluster.app.RecoveryCoordinator;
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
 import com.cluster.cloud.lock.EmergencyModeFileState;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cluster.ClusterRegistry;
 import com.cluster.server.ClusterGuardUpdater;
 import com.cluster.server.MinecraftServerPinger;
@@ -17,7 +20,6 @@ import com.cluster.ui.component.ModernButton;
 import com.cluster.ui.panel.ClusterAdminPanel;
 import com.cluster.ui.panel.DashboardPanel;
 import com.cluster.util.ClusterUtils;
-import com.cluster.util.CommandResult;
 import com.cluster.util.GitHubUpdateChecker;
 import com.cluster.util.RuntimeLogger;
 
@@ -27,8 +29,6 @@ import javax.swing.Timer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -168,30 +168,30 @@ public final class ClusterStatusPoller {
                 String endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
                 String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
 
-                CommandResult catRes = CloudLockManager.readCloudLock(workspace, rclone, b2Target);
+                CloudLockInspection lockInsp = CloudLockManager.inspectCloudLock(workspace, rclone, b2Target);
                 CloudGenerationResult genCheck = ClusterManifest.checkCloudGeneration(workspace, rclone, b2Target);
                 String resolvedAddr = resolveDynamicServerAddress(workspace);
                 boolean hasResolvedAddr = DashboardPanel.isConfiguredAddress(resolvedAddr);
 
-                String activeHost = null;
-                boolean remoteLocked = false;
-                if (catRes.exitCode() == 0 && !catRes.stdout().isBlank()) {
-                    activeHost = ClusterUtils.extractJsonString(catRes.stdout(), "host");
-                    boolean released = ClusterUtils.extractJsonBoolean(catRes.stdout(), "released", false);
-                    String timestampStr = ClusterUtils.extractJsonString(catRes.stdout(), "timestamp");
-                    boolean isStale = false;
-                    if (timestampStr != null && !timestampStr.isEmpty()) {
-                        try {
-                            Instant lastBeat = Instant.parse(timestampStr);
-                            long elapsedMinutes = Duration.between(lastBeat, Instant.now()).toMinutes();
-                            if (elapsedMinutes >= 12) isStale = true;
-                        } catch (Exception ignored) {}
-                    }
-                    remoteLocked = !released && activeHost != null && !activeHost.isEmpty() && !isStale;
-                }
+                ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(workspace);
+                String activeHost = lockInsp.host();
+                boolean remoteLocked = lockInsp.isActiveLock();
+                boolean ownNormalDirtyLock = !ctx.isServerRunning
+                        && localInsp.session().unpushedChanges()
+                        && !localInsp.session().supersededByForceUnlock()
+                        && !localInsp.legacyDivergentMarkerPresent()
+                        && !localInsp.session().emergencyMode()
+                        && lockInsp.status() == CloudLockInspection.Status.ACTIVE_NORMAL
+                        && !localInsp.session().activeLockId().isBlank()
+                        && localInsp.session().activeLockId().equals(lockInsp.lockId());
+                boolean emergencyMarker = EmergencyModeFileState.isMarkerActive(workspace);
+                boolean ownEmergencyReachable = emergencyMarker
+                        && lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY
+                        && (localInsp.session().activeLockId().isBlank()
+                                || localInsp.session().activeLockId().equals(lockInsp.lockId()));
 
                 boolean shouldPingTunnel = !ctx.isServerRunning
-                        && !EmergencyModeFileState.isMarkerActive(workspace)
+                        && !emergencyMarker
                         && (genCheck.status() == CloudGenerationResult.Status.OK || genCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET)
                         && !remoteLocked
                         && hasResolvedAddr;
@@ -200,7 +200,7 @@ public final class ClusterStatusPoller {
                         : PingResult.offline();
 
                 final String finalActiveHost = activeHost;
-                final boolean finalRemoteLocked = remoteLocked;
+                final boolean pushReady = emergencyMarker ? ownEmergencyReachable : ownNormalDirtyLock;
                 SwingUtilities.invokeLater(() -> {
                     if (!workspace.equals(ctx.rootDir)) return;
                     ctx.lastCloudGenerationResult = genCheck;
@@ -213,19 +213,40 @@ public final class ClusterStatusPoller {
                         dashboard.setIpAddress(hasResolvedAddr ? resolvedAddr : "");
                     }
                     if (ctx.isServerRunning) {
-                        if (EmergencyModeFileState.isMarkerActive(workspace)) {
+                        if (emergencyMarker) {
                             dashboard.setStatusBadge("● Hosting (Emergency Mode)", ClusterTheme.COLOR_AMBER, null);
                         } else {
                             dashboard.setStatusBadge("● Hosting Session (Local)", ClusterTheme.COLOR_BLUE, null);
                         }
-                    } else if (EmergencyModeFileState.isMarkerActive(workspace)) {
+                    } else if (emergencyMarker) {
                         dashboard.setStatusBadge("● Emergency Local Mode", ClusterTheme.COLOR_AMBER,
                                 EmergencyHosting.getEmergencyQuotaResetInstructions(workspace)
-                                        + " The reservation remains until the hoster pushes their save.");
+                                        + " The reservation persists until pushed or Force Unlocked.");
+                    } else if (lockInsp.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+                        dashboard.setStatusBadge("● Lock Metadata Corrupt", ClusterTheme.COLOR_ROSE, lockInsp.detailMessage());
                     } else if (genCheck.status() != CloudGenerationResult.Status.OK && genCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
                         dashboard.setStatusBadge("● Cloud Error (" + genCheck.status() + ")", ClusterTheme.COLOR_ROSE, genCheck.detailMessage());
-                    } else if (finalRemoteLocked) {
-                        dashboard.setStatusBadge("● Active on " + finalActiveHost, ClusterTheme.COLOR_AMBER, null);
+                    } else if (lockInsp.status() == CloudLockInspection.Status.TRANSIENT_ERROR) {
+                        dashboard.setStatusBadge("● Lock Check Failed", ClusterTheme.COLOR_ROSE, lockInsp.detailMessage());
+                    } else if (ownNormalDirtyLock) {
+                        String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
+                        dashboard.setStatusBadge("● Unpushed Save (Lock Held)", ClusterTheme.COLOR_AMBER,
+                                "Session held lock " + ClusterUtils.shortLockId(lockInsp.lockId())
+                                        + ("unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " old)")
+                                        + ". Click Push & Unlock or Start to resume.");
+                    } else if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY) {
+                        dashboard.setStatusBadge("● Emergency Lock on " + finalActiveHost, ClusterTheme.COLOR_AMBER,
+                                "Persistent emergency reservation held by " + finalActiveHost
+                                        + ". Do not Force Unlock unless hoster abandoned recovery.");
+                    } else if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_NORMAL) {
+                        String lockAge = LauncherApp.formatRelativeAge(lockInsp.timestamp());
+                        dashboard.setStatusBadge("● Active on " + finalActiveHost, ClusterTheme.COLOR_AMBER,
+                                "Persistent lock held by " + finalActiveHost
+                                        + ("unknown".equals(lockAge) ? "" : " (" + lockAge + " old)")
+                                        + ". Never expires automatically.");
+                    } else if (localInsp.requiresRecoveryOrDirtyPrompt()) {
+                        dashboard.setStatusBadge("● Recovery Required", ClusterTheme.COLOR_AMBER,
+                                "Local save needs recovery (" + localInsp.detailMessage() + "). Click Start to Resume Local Save or Stash & Pull.");
                     } else {
                         updateIdleOrTunnelStatus(tunnelPing);
                     }
@@ -234,6 +255,7 @@ public final class ClusterStatusPoller {
                     ctx.lastStatusBadgeTooltip = dashboard.getStatusBadgeTooltip();
                     adminPanel.updateAdminLabels(genCheck, bucket);
                     dashboard.updatePrimaryButtonState();
+                    dashboard.updateEmergencyPushBanner(pushReady);
                     refreshLiveRadarAsync();
                 });
             } catch (Exception e) {
@@ -268,7 +290,15 @@ public final class ClusterStatusPoller {
 
     public void pollEmergencyReservationReachability() {
         Path workspace = ctx.rootDir;
-        if (!EmergencyModeFileState.isMarkerActive(workspace)) {
+        ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(workspace);
+        boolean emergencyActive = EmergencyModeFileState.isMarkerActive(workspace);
+        boolean normalDirtyOwnedCheck = !ctx.isServerRunning
+                && localInsp.session().unpushedChanges()
+                && !localInsp.session().supersededByForceUnlock()
+                && !localInsp.legacyDivergentMarkerPresent()
+                && !localInsp.session().emergencyMode()
+                && !localInsp.session().activeLockId().isBlank();
+        if (!emergencyActive && !normalDirtyOwnedCheck) {
             SwingUtilities.invokeLater(() -> dashboard.updateEmergencyPushBanner(false));
             return;
         }
@@ -285,7 +315,15 @@ public final class ClusterStatusPoller {
                 String endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
                 String rclone = ctx.ensureAndFindRclone(workspace);
                 String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
-                reachable = EmergencyHosting.isEmergencyCloudReservationReachable(workspace, rclone, b2Target);
+                if (emergencyActive) {
+                    reachable = EmergencyHosting.isEmergencyCloudReservationReachable(workspace, rclone, b2Target);
+                } else {
+                    CloudLockInspection lockInsp = CloudLockManager.inspectCloudLock(workspace, rclone, b2Target);
+                    ClusterSessionState.RecoveryInspection latest = ClusterSessionState.inspect(workspace);
+                    reachable = lockInsp.status() == CloudLockInspection.Status.ACTIVE_NORMAL
+                            && !latest.session().activeLockId().isBlank()
+                            && latest.session().activeLockId().equals(lockInsp.lockId());
+                }
             } catch (Exception ignored) {
                 // Transient probe failures keep the push action hidden; the button reports actionable errors.
             } finally {
@@ -299,25 +337,39 @@ public final class ClusterStatusPoller {
     }
 
     public void handleEmergencyPushAction() {
-        if (!ctx.emergencyPushAvailable || !EmergencyModeFileState.isMarkerActive(ctx.rootDir)) return;
+        ClusterSessionState.RecoveryInspection initialInsp = ClusterSessionState.inspect(ctx.rootDir);
+        boolean emergencyActive = EmergencyModeFileState.isMarkerActive(ctx.rootDir);
+        boolean normalDirtyOwned = !ctx.isServerRunning
+                && initialInsp.session().unpushedChanges()
+                && !initialInsp.session().supersededByForceUnlock()
+                && !initialInsp.legacyDivergentMarkerPresent()
+                && !initialInsp.session().emergencyMode()
+                && !initialInsp.session().activeLockId().isBlank();
+
+        if (!ctx.emergencyPushAvailable || (!emergencyActive && !normalDirtyOwned)) return;
         if (!ctx.emergencyPushInProgress.compareAndSet(false, true)) return;
         dashboard.updateEmergencyPushBanner(ctx.emergencyPushAvailable);
         RuntimeLogger.logRuntimeEvent(ctx.rootDir, "INFO", "emergency.push.requested",
-                "source=gui, serverRunning=" + ctx.isServerRunning
+                "source=gui, emergency=" + emergencyActive + ", serverRunning=" + ctx.isServerRunning
                         + ", localGeneration=" + ClusterManifest.readLocalGeneration(ctx.rootDir));
 
-        if (ctx.isServerRunning) {
+        if (emergencyActive && ctx.isServerRunning) {
             ctx.appendConsoleLog("[EMERGENCY PUSH] Safe shutdown requested. The final save will be pushed before the reservation is released.");
             ctx.terminateServerHandler.run();
             return;
         }
 
-        ctx.appendConsoleLog("[EMERGENCY PUSH] Starting final cloud push and emergency artifact cleanup...");
+        ctx.appendConsoleLog(emergencyActive
+                ? "[EMERGENCY PUSH] Starting final cloud push and emergency artifact cleanup..."
+                : "[PUSH & UNLOCK] Verifying cloud ownership and pushing unpushed local save...");
         Path workspace = ctx.rootDir;
         ctx.workerPool.submit(() -> {
             boolean completed = false;
+            String detailMsg = "";
             try {
                 String json = Files.readString(workspace.resolve("config.json"));
+                String host = ClusterUtils.extractJsonString(json, "host_name");
+                if (host == null || host.isBlank()) host = ClusterUtils.getHostName();
                 String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
                 String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
                 String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
@@ -326,27 +378,49 @@ public final class ClusterStatusPoller {
                 String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
                 int staleMin = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 12);
                 String bwLimit = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
-                String host = ClusterUtils.extractJsonString(
-                        Files.readString(workspace.resolve(".emergency_host.json")), "host");
-                completed = EmergencyHosting.retryEmergencyFinalPush(
-                        workspace, rclone, b2Target, host, staleMin, bwLimit, ctx::appendConsoleLog);
+
+                if (emergencyActive) {
+                    String emHost = initialInsp.session().emergencyHost();
+                    if (emHost == null || emHost.isBlank()) emHost = host;
+                    completed = EmergencyHosting.retryEmergencyFinalPush(
+                            workspace, rclone, b2Target, emHost, staleMin, bwLimit, ctx::appendConsoleLog);
+                } else {
+                    RecoveryCoordinator.RecoveryProbe probe = RecoveryCoordinator.probe(workspace, rclone, b2Target);
+                    if (probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_NORMAL
+                            || probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_EMERGENCY) {
+                        RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAPushAndUnlock(
+                                workspace, rclone, b2Target, host, staleMin, bwLimit, probe, ctx::appendConsoleLog);
+                        completed = outcome.success();
+                        detailMsg = outcome.message();
+                    } else {
+                        detailMsg = probe.summaryMessage();
+                        ctx.appendConsoleLog("[PUSH & UNLOCK] Cannot push directly: " + detailMsg);
+                    }
+                }
             } catch (Exception e) {
-                ctx.appendConsoleLog("[EMERGENCY PUSH] Could not complete final push: " + e.getMessage());
+                detailMsg = e.getMessage();
+                ctx.appendConsoleLog("[PUSH & UNLOCK] Could not complete push: " + detailMsg);
             }
 
             boolean result = completed;
+            String finalMsg = detailMsg;
             SwingUtilities.invokeLater(() -> {
                 ctx.emergencyPushInProgress.set(false);
                 if (workspace.equals(ctx.rootDir)) {
                     if (result) {
-                        ctx.appendConsoleLog("[SUCCESS] Emergency hosting is fully synchronized. The cloud lock and local emergency marker are cleared.");
+                        ctx.appendConsoleLog(emergencyActive
+                                ? "[SUCCESS] Emergency hosting is fully synchronized. The cloud lock and local emergency marker are cleared."
+                                : "[SUCCESS] " + finalMsg);
                         invalidateCloudCache();
                         refreshCloudLockStatus(true);
                         dashboard.updateEmergencyPushBanner(false);
                         ctx.showPostPushExportPrompt(ClusterManifest.readLocalGeneration(workspace));
                     } else {
-                        ctx.appendConsoleLog("[WARN] Emergency push is incomplete. Local world data and any unreleased reservation were retained.");
+                        ctx.appendConsoleLog(emergencyActive
+                                ? "[WARN] Emergency push is incomplete. Local world data and any unreleased reservation were retained."
+                                : "[WARN] Push & Unlock did not complete: " + finalMsg);
                         dashboard.updateEmergencyPushBanner(false);
+                        refreshCloudLockStatus(true);
                         pollEmergencyReservationReachability();
                     }
                 }

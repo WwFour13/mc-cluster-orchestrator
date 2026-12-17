@@ -200,6 +200,7 @@ public final class GuiContext {
         this.rootDir = newRoot;
         RuntimeLogger.configureRuntimeLogging(this.rootDir);
         invalidateCloudCache();
+        workerPool.submit(() -> PlayitService.reapOrphanedPlayitProcess(newRoot));
         runOnEdt(() -> {
             ipAddressSetter.accept("");
             updateTestLogControls();

@@ -25,7 +25,7 @@ import java.util.regex.Pattern;
 /** Shared orchestrator constants, environment discovery, JSON helpers, and small utilities. */
 public final class ClusterUtils {
 
-    public static final String APP_VERSION = "2.1.17";
+    public static final String APP_VERSION = "2.2.0";
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))

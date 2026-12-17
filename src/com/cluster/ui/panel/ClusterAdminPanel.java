@@ -1,6 +1,8 @@
 package com.cluster.ui.panel;
 
+import com.cluster.app.LauncherApp;
 import com.cluster.app.ServerKiller;
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
 import com.cluster.cloud.lock.EmergencyModeFileState;
@@ -8,8 +10,11 @@ import com.cluster.cloud.lock.RemoteStopService;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cluster.ClusterToken;
+import com.cluster.server.MinecraftServerPinger;
 import com.cluster.server.PaperDownloader;
+import com.cluster.server.PingResult;
 import com.cluster.server.PlayitService;
 import com.cluster.ui.GuiContext;
 import com.cluster.ui.component.ClusterTheme;
@@ -32,10 +37,12 @@ import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Desktop;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridLayout;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.function.Consumer;
@@ -52,6 +59,7 @@ public final class ClusterAdminPanel {
 
     private JLabel adminClusterHeaderLabel;
     private JLabel testLogStatusLabel;
+    private ModernButton openLogsBtn;
     private ModernButton testLogToggleBtn;
     private JTextField adminInviteKeyField;
     private ModernButton adminCopyKeyBtn;
@@ -112,12 +120,18 @@ public final class ClusterAdminPanel {
         testLogStatusLabel.setForeground(ClusterTheme.COLOR_AMBER);
         testLogStatusLabel.setVisible(false);
 
+        openLogsBtn = new ModernButton("Open Logs", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_MUTED, 11, 6);
+        openLogsBtn.setPreferredSize(new Dimension(92, 28));
+        openLogsBtn.setToolTipText("Open the central orchestrator logs folder (" + RuntimeLogger.getGlobalLogsDirectory() + ")");
+        openLogsBtn.addActionListener(e -> openGlobalLogsDirectory());
+
         testLogToggleBtn = new ModernButton("Start Test Log", ClusterTheme.COLOR_BG_CARD, ClusterTheme.COLOR_TEXT_MUTED, 11, 6);
         testLogToggleBtn.setPreferredSize(new Dimension(118, 28));
-        testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
+        testLogToggleBtn.setToolTipText("Start a dedicated titled log file in " + RuntimeLogger.getGlobalLogsDirectory() + " for isolated break testing");
         testLogToggleBtn.addActionListener(e -> toggleTestLogSession());
 
         testLogBar.add(testLogStatusLabel);
+        testLogBar.add(openLogsBtn);
         testLogBar.add(testLogToggleBtn);
         updateTestLogControls();
 
@@ -396,21 +410,31 @@ public final class ClusterAdminPanel {
 
     public void updateAdminLabels(CloudGenerationResult cloudCheck, String bucket) {
         if (adminGenLabel == null || adminCloudLabel == null || cloudCheck == null) return;
-        int localGen = ClusterManifest.readLocalGeneration(ctx.rootDir);
+        ClusterManifest.WorldTuple localTuple = ClusterManifest.readLocalTuple(ctx.rootDir);
         if (cloudCheck.status() == CloudGenerationResult.Status.OK) {
-            adminGenLabel.setText("Active World Generation: #" + cloudCheck.generation() + " (Local Base: #" + localGen + ")");
+            adminGenLabel.setText("Active World Generation: #" + cloudCheck.worldTuple().format()
+                    + " (Local Base: #" + localTuple.format() + ")");
             adminGenLabel.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
-            adminGenLabel.setToolTipText("Cloud generation verified from Backblaze B2");
+            String saveTs = (cloudCheck.lastSaveTimestamp() != null && !cloudCheck.lastSaveTimestamp().isBlank())
+                    ? cloudCheck.lastSaveTimestamp()
+                    : cloudCheck.timestamp();
+            String saveSource = (cloudCheck.lastSaveSource() != null && !cloudCheck.lastSaveSource().isBlank())
+                    ? cloudCheck.lastSaveSource()
+                    : "save";
+            adminGenLabel.setToolTipText("Cloud tuple verified | Last save (" + saveSource + "): "
+                    + (saveTs != null && !saveTs.isBlank()
+                    ? saveTs + " (" + LauncherApp.formatRelativeAge(saveTs) + ")"
+                    : "unknown"));
             adminCloudLabel.setText("Cloud Provider: Backblaze B2 (" + (bucket != null ? bucket : "") + ") | Anti-Collision Active");
             adminCloudLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
         } else if (cloudCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET) {
-            adminGenLabel.setText("Active World Generation: #1 [Fresh Bucket] (Local Base: #" + localGen + ")");
+            adminGenLabel.setText("Active World Generation: #1.0 [Fresh Bucket] (Local Base: #" + localTuple.format() + ")");
             adminGenLabel.setForeground(ClusterTheme.COLOR_BLUE);
             adminGenLabel.setToolTipText("No remote manifest found; starting fresh generation");
             adminCloudLabel.setText("Cloud Provider: Backblaze B2 (" + (bucket != null ? bucket : "") + ") | Initializing");
             adminCloudLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
         } else {
-            adminGenLabel.setText("Active World Generation: [Error: " + cloudCheck.status() + "] (Local Base: #" + localGen + ")");
+            adminGenLabel.setText("Active World Generation: [Error: " + cloudCheck.status() + "] (Local Base: #" + localTuple.format() + ")");
             adminGenLabel.setForeground(ClusterTheme.COLOR_ROSE);
             adminGenLabel.setToolTipText(cloudCheck.detailMessage());
             adminCloudLabel.setText("Cloud Error: " + cloudCheck.detailMessage());
@@ -514,15 +538,30 @@ public final class ClusterAdminPanel {
             testLogToggleBtn.setText("End Test Log");
             testLogToggleBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
             testLogToggleBtn.setForeground(Color.WHITE);
-            testLogToggleBtn.setToolTipText("Close '" + fileName + "' and return to logs/cluster-orchestrator.log");
+            testLogToggleBtn.setToolTipText("Close '" + fileName + "' and return to " + RuntimeLogger.getMainLogFile());
         } else {
             testLogStatusLabel.setText("");
             testLogStatusLabel.setVisible(false);
             testLogToggleBtn.setText("Start Test Log");
             testLogToggleBtn.setBackgroundColor(ClusterTheme.COLOR_BG_CARD);
             testLogToggleBtn.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
-            testLogToggleBtn.setToolTipText("Start a dedicated titled log file under logs/ for isolated break testing");
+            testLogToggleBtn.setToolTipText("Start a dedicated titled log file in " + RuntimeLogger.getGlobalLogsDirectory() + " for isolated break testing");
         }
+    }
+
+    private void openGlobalLogsDirectory() {
+        Path logsDir = RuntimeLogger.getGlobalLogsDirectory();
+        try {
+            Files.createDirectories(logsDir);
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                Desktop.getDesktop().open(logsDir.toFile());
+                return;
+            }
+        } catch (IOException | UnsupportedOperationException ignored) {}
+        ClusterTheme.copyToClipboard(logsDir.toString());
+        JOptionPane.showMessageDialog(ctx.frame,
+                "Orchestrator logs directory copied to clipboard:\n" + logsDir,
+                "Orchestrator Logs Folder", JOptionPane.INFORMATION_MESSAGE);
     }
 
     private void toggleTestLogSession() {
@@ -531,7 +570,7 @@ public final class ClusterAdminPanel {
             Path ended = RuntimeLogger.endTestLog(activeRoot);
             updateTestLogControls();
             if (ended != null) {
-                ctx.appendConsoleLog("[Test Log] Ended '" + ended.getFileName() + "'; resumed logs/cluster-orchestrator.log.");
+                ctx.appendConsoleLog("[Test Log] Ended '" + ended.getFileName() + "'; resumed " + RuntimeLogger.getMainLogFile() + ".");
             }
             return;
         }
@@ -561,7 +600,7 @@ public final class ClusterAdminPanel {
                             + ", cachedCloudStatus=" + (cached != null ? cached.status() : "none")
                             + ", cachedCloudGeneration=" + (cached != null ? cached.generation() : -1)
                             + ", cachedMinVersion=" + (cached != null && cached.minOrchestratorVersion() != null ? cached.minOrchestratorVersion() : "none"));
-            ctx.appendConsoleLog("[Test Log] Recording '" + trimmed + "' -> logs/" + started.getFileName());
+            ctx.appendConsoleLog("[Test Log] Recording '" + trimmed + "' -> " + started);
         }
     }
 
@@ -606,51 +645,153 @@ public final class ClusterAdminPanel {
 
     private void handleEmergencyUnlockRequest() {
         Path activeRoot = ctx.rootDir;
-        RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown", "dialog=force_unlock_confirm");
-        int confirm = JOptionPane.showConfirmDialog(ctx.frame,
-                "Force unlock will clear all distributed cluster locks.\nOnly perform this if a hoster hard-crashed or lost power.\n\nProceed?",
-                "Confirm Emergency Force Unlock", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
-        RuntimeLogger.logRuntimeEvent(activeRoot, confirm == JOptionPane.YES_OPTION ? "WARN" : "INFO",
-                "ui.prompt.choice",
-                "dialog=force_unlock_confirm, choice=" + (confirm == JOptionPane.YES_OPTION ? "YES" : "NO"));
-        if (confirm != JOptionPane.YES_OPTION) return;
+        if (ctx.isServerRunning) {
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "This machine is currently running a Minecraft server session.\nStop the server cleanly instead of Force Unlocking.",
+                    "Force Unlock Blocked", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
 
-        ctx.appendConsoleLog("[UNLOCK] Wiping local and distributed cloud locks...");
+        ctx.appendConsoleLog("[UNLOCK] Running Guarded Force Unlock preflight (live ping + cloud lock + manifest)...");
         ctx.workerPool.submit(() -> {
             try {
-                Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
                 Path cfg = activeRoot.resolve("config.json");
-                boolean unlocked = false;
-                if (Files.exists(cfg)) {
-                    String json = Files.readString(cfg);
-                    String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
-                    String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
-                    String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
-                    String rclone = ctx.ensureAndFindRclone(activeRoot);
-                    String endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
-                    String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
-                    unlocked = CloudLockManager.forceReleaseCloudLock(activeRoot, rclone, b2Target);
-                    if (unlocked) {
-                        if (EmergencyModeFileState.isMarkerActive(activeRoot)) {
-                            ServerKiller.preserveLocalWorldAsRecovery(activeRoot);
-                            ServerKiller.markLocalWorldDivergent(
-                                    activeRoot, "Emergency reservation manually force-unlocked before final push", "");
-                        }
-                        EmergencyHosting.clearEmergencyMode(activeRoot);
-                        RemoteStopService.cancelRemoteStop(activeRoot, rclone, b2Target);
+                if (!Files.exists(cfg)) {
+                    Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
+                    ctx.appendConsoleLog("[UNLOCK] No config.json found; cleared local lock file only.");
+                    return;
+                }
+                String json = Files.readString(cfg);
+                String bucket = ClusterUtils.extractJsonString(json, "b2_bucket");
+                String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
+                String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
+                String endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
+                if (bucket == null || bucket.isBlank() || keyId == null || appKey == null) {
+                    Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
+                    ctx.appendConsoleLog("[UNLOCK] B2 is not configured; cleared local lock file.");
+                    ctx.invalidateCloudCache();
+                    ctx.refreshCloudLockStatus(true);
+                    return;
+                }
+
+                // 1. Live Server Ping Guard before allowing Force Unlock
+                String addr = LauncherApp.resolveServerAddressForChecks(activeRoot, json);
+                if (addr != null && !addr.isBlank()) {
+                    PingResult pr = MinecraftServerPinger.pingMinecraftServer(addr);
+                    if (pr.isOnline) {
+                        RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "lock.force_unlock.blocked_live_server",
+                                "address=" + addr + ", players=" + pr.onlinePlayers + "/" + pr.maxPlayers);
+                        SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                                "Force Unlock BLOCKED!\n\n"
+                                        + "The server & Playit tunnel (" + addr + ") are currently LIVE ("
+                                        + pr.onlinePlayers + "/" + pr.maxPlayers + " players online).\n"
+                                        + "Do not Force Unlock while another host is still running. Ask the hoster to stop cleanly or use Remote Stop.",
+                                "Live Server Detected", JOptionPane.ERROR_MESSAGE));
+                        ctx.appendConsoleLog("[UNLOCK BLOCKED] Server at " + addr + " is LIVE (" + pr.onlinePlayers + "/" + pr.maxPlayers + " online).");
+                        return;
                     }
                 }
-                if (unlocked) {
-                    ctx.appendConsoleLog("[UNLOCK] Cluster lock released successfully. Any local emergency save remains on this device.");
-                } else {
-                    ctx.appendConsoleLog("[ERROR] Cloud lock could not be verified as released; emergency marker was retained.");
+
+                String rclone = ctx.ensureAndFindRclone(activeRoot);
+                String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
+
+                // 2. Strict preflight check on BOTH cluster.lock AND manifest.json
+                CloudLockManager.ForceUnlockPreflight preflight = CloudLockManager.prepareForceUnlock(activeRoot, rclone, b2Target);
+                if (preflight.status() == CloudLockManager.ForceUnlockPreflight.Status.ALREADY_FREE) {
+                    Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
+                    ctx.appendConsoleLog("[UNLOCK] " + preflight.detailMessage());
+                    ctx.invalidateCloudCache();
+                    ctx.refreshCloudLockStatus(true);
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                            preflight.detailMessage(), "Cluster Lock Already Free", JOptionPane.INFORMATION_MESSAGE));
+                    return;
                 }
-                ctx.invalidateCloudCache();
-                ctx.refreshCloudLockStatus(true);
+                if (preflight.status() == CloudLockManager.ForceUnlockPreflight.Status.BLOCKED) {
+                    RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "lock.force_unlock.preflight_blocked",
+                            "reason=" + RuntimeLogger.quoteRuntimeLogField(preflight.detailMessage()));
+                    ctx.appendConsoleLog("[UNLOCK BLOCKED] " + preflight.detailMessage());
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                            "Guarded Force Unlock BLOCKED.\n\n" + preflight.detailMessage()
+                                    + "\n\nCloud locks are never wiped when lock or manifest metadata cannot be verified.",
+                            "Force Unlock Blocked", JOptionPane.WARNING_MESSAGE));
+                    return;
+                }
+
+                CloudLockInspection li = preflight.lockInspection();
+                CloudGenerationResult mf = preflight.manifestResult();
+                String snapshotTs = (mf.lastSaveTimestamp() != null && !mf.lastSaveTimestamp().isBlank())
+                        ? mf.lastSaveTimestamp()
+                        : mf.timestamp();
+                String snapshotSource = (mf.lastSaveSource() != null && !mf.lastSaveSource().isBlank())
+                        ? mf.lastSaveSource()
+                        : "save";
+                String lockDetail = li.emergency()
+                        ? "Persistent EMERGENCY RESERVATION (Quota resets: " + li.quotaResetAt() + ")\n"
+                                + "Warning: Unless the emergency hoster abandoned recovery, let them push after quota resets!"
+                        : "Last Heartbeat: " + li.timestamp() + " (" + LauncherApp.formatRelativeAge(li.timestamp()) + ")";
+
+                String promptMsg = "GUARDED FORCE UNLOCK WARNING\n\n"
+                        + "Current Lock Holder : " + li.host() + "\n"
+                        + lockDetail + "\n\n"
+                        + "Last Cloud Snapshot : Gen #" + mf.worldTuple().format() + " (" + snapshotSource + ")\n"
+                        + "Snapshot Age        : " + (snapshotTs != null && !snapshotTs.isBlank()
+                                ? snapshotTs + " (" + LauncherApp.formatRelativeAge(snapshotTs) + ")"
+                                : "unknown") + "\n\n"
+                        + "DATA-LOSS RISK: Gameplay on '" + li.host() + "' after Gen #" + mf.worldTuple().format()
+                        + " is NOT in Backblaze B2 and may be permanently lost if you take over.\n\n"
+                        + "ZOMBIE PLAYIT CHECK: Confirm '" + li.host() + "'s PC and Playit tunnel process are completely closed.\n\n"
+                        + "Proceed with Force Unlock?";
+
+                SwingUtilities.invokeLater(() -> {
+                    RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown", "dialog=force_unlock_confirm");
+                    int confirm = JOptionPane.showConfirmDialog(ctx.frame, promptMsg,
+                            "Confirm Guarded Force Unlock", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                    RuntimeLogger.logRuntimeEvent(activeRoot, confirm == JOptionPane.YES_OPTION ? "WARN" : "INFO",
+                            "ui.prompt.choice",
+                            "dialog=force_unlock_confirm, choice=" + (confirm == JOptionPane.YES_OPTION ? "YES" : "NO"));
+                    if (confirm != JOptionPane.YES_OPTION) {
+                        ctx.appendConsoleLog("[UNLOCK] Force Unlock cancelled by operator.");
+                        return;
+                    }
+
+                    // 3. Revalidate both lock & manifest immediately before tombstone write
+                    ctx.workerPool.submit(() -> {
+                        try {
+                            CloudLockManager.ForceUnlockExecutionResult exec =
+                                    CloudLockManager.executeGuardedForceUnlock(activeRoot, rclone, b2Target, preflight);
+                            if (exec.alreadyFree()) {
+                                Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
+                                ctx.appendConsoleLog("[UNLOCK] " + exec.detailMessage());
+                            } else if (!exec.unlocked()) {
+                                ctx.appendConsoleLog("[UNLOCK ABORTED] " + exec.detailMessage());
+                                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                                        "Force Unlock was ABORTED during pre-write revalidation:\n\n" + exec.detailMessage(),
+                                        "Force Unlock Aborted", JOptionPane.WARNING_MESSAGE));
+                            } else {
+                                Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
+                                String localLockId = ClusterSessionState.inspect(activeRoot).session().activeLockId();
+                                if (EmergencyModeFileState.isMarkerActive(activeRoot)
+                                        || (!localLockId.isBlank() && localLockId.equals(li.lockId()))) {
+                                    ServerKiller.preserveLocalWorldAsRecovery(activeRoot);
+                                    ClusterSessionState.markSupersededByForceUnlock(activeRoot);
+                                    EmergencyHosting.clearEmergencyMode(activeRoot);
+                                }
+                                RemoteStopService.cancelRemoteStop(activeRoot, rclone, b2Target);
+                                ctx.appendConsoleLog("[UNLOCK] Cluster lock forcefully released and verified (pre-existing world/local state preserved).");
+                            }
+                            ctx.invalidateCloudCache();
+                            ctx.refreshCloudLockStatus(true);
+                        } catch (Exception ex) {
+                            RuntimeLogger.logRuntimeEvent(activeRoot, "ERROR", "lock.force_unlock.error",
+                                    "reason=" + RuntimeLogger.quoteRuntimeLogField(ex.getMessage()));
+                            ctx.appendConsoleLog("[ERROR] Unlock failed: " + ex.getMessage());
+                        }
+                    });
+                });
             } catch (Exception ex) {
                 RuntimeLogger.logRuntimeEvent(activeRoot, "ERROR", "lock.force_unlock.error",
                         "reason=" + RuntimeLogger.quoteRuntimeLogField(ex.getMessage()));
-                ctx.appendConsoleLog("[ERROR] Unlock failed: " + ex.getMessage());
+                ctx.appendConsoleLog("[ERROR] Unlock preflight failed: " + ex.getMessage());
             }
         });
     }
