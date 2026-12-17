@@ -5,7 +5,7 @@
 
     <groupId>com.cluster</groupId>
     <artifactId>mc-cluster-orchestrator</artifactId>
-    <version>1.0.0</version>
+    <version>2.2.0</version>
     <packaging>jar</packaging>
 
     <name>MC Cluster Orchestrator</name>

@@ -49,7 +49,7 @@ Default paths: `%LOCALAPPDATA%\MinecraftCluster\` (Windows installer), `~/minecr
 
 | File | Fallback / Override | Exact Schema / Contents |
 | :--- | :--- | :--- |
-| `clusters.json` | `<workspace>/clusters.json` (only if `~/.minecraft-cluster/` cannot be created) | JSON containing `activeClusterId`, `storageRoot` (`~/MinecraftClusters`), and `clusters[]` (`id`, `name`, `path`, `bucket`, `domain`, `lastActive`) |
+| `clusters.json` | `<workspace>/clusters.json` (only if `~/.minecraft-cluster/` cannot be created) | JSON containing `active_cluster`, `storage_root` (`~/MinecraftClusters`), and `clusters[]` (`id`, `name`, `path`, `bucket`, `server_address`, `last_active`) |
 | `logs/cluster-orchestrator.log[.1-.4]` | Override via `-Dcluster.logs.dir=<path>` | Global host-wide infrastructure event history (launch blocks, exact cloud lock payloads/decisions, lock transitions, heartbeats, pull/push, Playit telemetry, cluster switches tagged by `cluster=<name>`, fail-stop and shutdown outcomes); rotates at 2 MB; contains host names and full lock IDs, so share privately |
 | `logs/test-<yyyyMMdd_HHmmss>-<slug>.log` | Override via `-Dcluster.logs.dir=<path>` | Optional isolated break-testing transcript toggled from Cluster Admin **Start Test Log** / **Stop Test Log** (**Open Logs** opens this directory) |
 
@@ -92,7 +92,7 @@ Every file below matches `ALLOWED_FILTER_INCLUDES` in `SyncFilterValidator.java`
 | `.server_active.lock` | Local pre-launch write (`{host, timestamp}`) | Same-machine concurrent-launch lock; deleted on shutdown |
 | `.emergency_host.json` | Legacy pre-v2.2.0 marker | Migrated automatically into `.cluster_session` (`emergency_mode`, `quota_reset_at`, `active_lock_id`, `unpushed_changes`) |
 | `.lost_host_recovery.json` | Legacy pre-v2.2.0 divergent marker | Migrated/routed via Case C recovery (`superseded_by_force_unlock`, `unpushed_changes`), cleared only after chosen recovery completes |
-| `backups/recovery-world-<UTC_ts>-<8hex>/` | `preserveLocalWorldAsRecovery` | Quarantined local `world/` copy taken before recovery pull |
+| `backups/recovery-world-<UTC_ts>-<8hex>/` | `preserveLocalWorldAsRecovery` | Quarantined local `world*` dimensions copy taken before recovery pull or Case C local resume |
 | `logs/latest.log` | Minecraft/Paper process output | Excluded from B2 and Co-Host ZIPs (orchestrator logs live in `~/.minecraft-cluster/logs/`, not inside cluster workspaces) |
 | `cache/**`, `crash-reports/**`, `.paper/**`, `libraries/**`, `versions/**` | PaperMC / JVM runtime caches | Excluded from B2 and Co-Host ZIPs |
 | `*.tmp`, `*.log`, `*.update`, `.rclone-tmp*`, `*.zip`, `*.tar*`, `*.7z`, `*.rar`, `cohost-files*`, `*-cohost-files*`, `*.exe`, `*.lnk`, `*.bat`, `*.sh`, `*.command`, `*.ps1`, `/backups/**`, `/tools/**` | Transient files, archives, executables, wrappers | Hard-excluded by filters + `--exclude` CLI flags |
@@ -125,7 +125,7 @@ Every file below matches `ALLOWED_FILTER_INCLUDES` in `SyncFilterValidator.java`
 
 ## 6. GitHub Release / CI Assets (`out/release/*`)
 
-Built natively across 3 OS runners by `.github/workflows/release-packages.yml` into the `release-assets` workflow artifact (`contents: read`; release publishing is currently separate/manual). **Zero third-party binaries** (`config.json`, `bin/core.dat`, `rclone`, and `playit` are never included):
+Built natively across 3 OS runners by `.github/workflows/release-packages.yml` into the `release-assets` workflow artifact, and automatically published to GitHub Releases on `v*` tag pushes (`permissions: contents: write` on the `release` job). **Zero third-party binaries** (`config.json`, `bin/core.dat`, `rclone`, and `playit` are never included):
 
 | Release Asset | Contents |
 | :--- | :--- |

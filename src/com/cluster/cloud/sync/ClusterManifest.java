@@ -74,6 +74,10 @@ public final class ClusterManifest {
     }
 
     public static CloudGenerationResult parseManifestCommandResult(CommandResult res) {
+        if (res != null && res.exitCode() == 0 && (res.stdout() == null || res.stdout().trim().isEmpty())) {
+            return new CloudGenerationResult(-1, CloudGenerationResult.Status.CORRUPT_JSON,
+                    "Corrupted manifest.json in cloud (Empty 0-byte payload)");
+        }
         if (res != null && res.exitCode() == 0 && res.stdout() != null && !res.stdout().isEmpty()) {
             MiniJson.JsonObject mObj;
             try {

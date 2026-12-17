@@ -329,6 +329,19 @@ public class TestPlayitTunnelParsing {
                     "Connecting...",
                     "Poisoned server_address=api.playit.gg in config.json must be ignored cleanly");
 
+            // 7h. joinmc.link parsing & independent console filter preservation
+            assertEquals(ClusterStatusPoller.extractDetectedServerAddress("found minecraft java tunnel: realm-node.joinmc.link"),
+                    "realm-node.joinmc.link",
+                    "Assigned joinmc.link tunnel address must parse cleanly");
+            assertTrue(ClusterStatusPoller.extractDetectedServerAddress("tunnel: joinmc.link") == null,
+                    "Bare joinmc.link root domain must never be treated as a tunnel address");
+            PlayitOutputFilter dedicatedLogFilter = new PlayitOutputFilter();
+            PlayitOutputFilter dedicatedConsoleFilter = new PlayitOutputFilter();
+            String sampleTunnelLine = "found minecraft java tunnel: first-pass.auto.playit.gg";
+            PlayitService.logPlayitOutputLine(playitLogCluster, dedicatedLogFilter, sampleTunnelLine);
+            assertTrue(dedicatedConsoleFilter.shouldLog(sampleTunnelLine),
+                    "Logging Playit telemetry must not suppress first-pass console output when separated filters are used");
+
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 
         } catch (Throwable t) {
