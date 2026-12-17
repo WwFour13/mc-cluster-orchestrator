@@ -1,6 +1,7 @@
 package com.cluster.cluster;
 
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.server.HostMotd;
 import com.cluster.server.PaperDownloader;
 import com.cluster.server.PlayitService;
@@ -50,6 +51,13 @@ public final class StarterPackArchive {
 
     private static void exportStarterPackLocked(Path rootDir, Path destZipPath, Consumer<String> logger) throws IOException {
         if (logger == null) logger = System.out::println;
+        ClusterSessionState.RecoveryInspection sessionInsp = ClusterSessionState.inspect(rootDir);
+        if (sessionInsp.session().unpushedChanges()
+                || sessionInsp.session().supersededByForceUnlock()
+                || sessionInsp.legacyDivergentMarkerPresent()
+                || sessionInsp.session().emergencyMode()) {
+            throw new IOException("Co-host export blocked while local world has unpushed, emergency, or unresolved recovery state.");
+        }
         logger.accept("[Co-host Sync] Initializing package export from " + rootDir + "...");
 
         // Ensure eula.txt is set to eula=true
@@ -127,10 +135,15 @@ public final class StarterPackArchive {
                 }
             }
 
-            // 5. Ensure manifest.json is embedded with the local generation
+            // 5. Ensure manifest.json is embedded with the local generation tuple
             Path manifestPath = rootDir.resolve("manifest.json");
             int localGen = ClusterManifest.readLocalGeneration(rootDir);
-            ClusterManifest.writeLocalGeneration(rootDir, localGen);
+            int localInc = ClusterManifest.readLocalIncrementalGen(rootDir);
+            if (!Files.exists(manifestPath)) {
+                ClusterManifest.writeLocalTupleAndManifest(rootDir, localGen, localInc, "", "");
+            } else {
+                ClusterSessionState.updateBaseTuplePreservingState(rootDir, localGen, localInc);
+            }
             String mJson;
             if (Files.exists(manifestPath)) {
                 mJson = Files.readString(manifestPath);
@@ -486,14 +499,17 @@ public final class StarterPackArchive {
         // Sync local generation session file from unpacked manifest
         Path manifestFile = targetDir.resolve("manifest.json");
         int starterGen = 1;
+        int starterInc = 0;
         if (Files.exists(manifestFile)) {
             try {
                 String mJson = Files.readString(manifestFile);
                 starterGen = ClusterUtils.extractJsonInt(mJson, "generation", 1);
+                starterInc = Math.max(0, ClusterUtils.extractJsonInt(mJson, "incremental_gen", 0));
             } catch (Exception ignored) {}
         }
-        ClusterManifest.writeLocalGeneration(targetDir, starterGen);
-        logger.accept("[Starter Pack] Initialized local cluster session at Generation #" + starterGen);
+        ClusterSessionState.completeCleanCloudSync(targetDir, starterGen, starterInc);
+        logger.accept("[Starter Pack] Initialized local cluster session at Generation #" + starterGen
+                + (starterInc > 0 ? "." + starterInc : ""));
 
         // Read config.json to identify cluster details
         Path cfgFile = targetDir.resolve("config.json");
@@ -535,9 +551,17 @@ public final class StarterPackArchive {
 
     public static int updateClusterInPlace(Path zipPath, Path rootDir, Consumer<String> logger) throws IOException {
         if (logger == null) logger = System.out::println;
+        ClusterSessionState.RecoveryInspection insp = ClusterSessionState.inspect(rootDir);
+        if (insp.session().unpushedChanges()
+                || insp.session().supersededByForceUnlock()
+                || insp.legacyDivergentMarkerPresent()
+                || insp.session().emergencyMode()) {
+            throw new IOException("Cannot apply Co-host Sync Pack over unpushed, emergency, or divergent local world. Resolve or recover it first.");
+        }
         logger.accept("[Co-host Sync] Updating active cluster from " + zipPath.getFileName() + "...");
 
         int newGen = -1;
+        int newInc = 0;
         int entryCount = 0;
         Path targetRoot = rootDir.toAbsolutePath().normalize();
         String packageRoot = inspectSyncPackRoot(zipPath);
@@ -621,6 +645,7 @@ public final class StarterPackArchive {
                         try {
                             String mJson = new String(data, StandardCharsets.UTF_8);
                             newGen = ClusterUtils.extractJsonInt(mJson, "generation", -1);
+                            newInc = Math.max(0, ClusterUtils.extractJsonInt(mJson, "incremental_gen", 0));
                         } catch (Exception ignored) {}
                     }
                 }
@@ -629,8 +654,9 @@ public final class StarterPackArchive {
         }
 
         if (newGen > 0) {
-            ClusterManifest.writeLocalGeneration(rootDir, newGen);
-            logger.accept("[Co-host Sync] Local world base updated to Generation #" + newGen);
+            ClusterSessionState.completeCleanCloudSync(rootDir, newGen, newInc);
+            logger.accept("[Co-host Sync] Local world base updated to Generation #" + newGen
+                    + (newInc > 0 ? "." + newInc : ""));
         }
         logger.accept("[Co-host Sync] In-place cluster update complete! 0 MB cloud egress consumed.");
         return newGen;

@@ -1,5 +1,8 @@
 package com.cluster.cloud.lock;
 
+import com.cluster.cloud.sync.CloudGenerationResult;
+import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.CommandResult;
 import com.cluster.util.FailStopHandler;
@@ -11,9 +14,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -22,8 +25,38 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
-/** Manages distributed cloud-lock acquisition, heartbeat lease renewal, tombstones, and maintenance locking. */
+/**
+ * Manages persistent cloud-lock acquisition, liveness verification (with transient-outage tolerance
+ * for already-running hosts), guarded Force Unlock preflight/revalidation, tombstones, and maintenance locking.
+ */
 public final class CloudLockManager {
+
+    public enum OwnershipVerification {
+        VERIFIED,
+        UNVERIFIED_TRANSIENT,
+        DEFINITIVE_LOSS
+    }
+
+    public record ForceUnlockPreflight(
+            Status status,
+            String detailMessage,
+            CloudLockInspection lockInspection,
+            CloudGenerationResult manifestResult
+    ) {
+        public enum Status {
+            READY,
+            ALREADY_FREE,
+            BLOCKED
+        }
+    }
+
+    public record ForceUnlockExecutionResult(
+            boolean unlocked,
+            boolean alreadyFree,
+            boolean revalidationChanged,
+            String detailMessage,
+            ForceUnlockPreflight refreshedPreflight
+    ) {}
 
     @FunctionalInterface
     public interface MaintenanceTask<T> {
@@ -41,8 +74,7 @@ public final class CloudLockManager {
             CloudLockLease session = currentSession;
             return !leaseLostFlag.get()
                     && session != null
-                    && session.getState() == LeaseState.ACTIVE
-                    && session.isLeaseValid();
+                    && session.getState() == LeaseState.ACTIVE;
         }
     }
 
@@ -57,6 +89,7 @@ public final class CloudLockManager {
     private static volatile FailStopHandler failStopHandler = null;
     private static volatile Predicate<Path> divergentMarkerChecker = null;
     private static volatile EmergencyModeState emergencyModeState = EmergencyModeFileState.INSTANCE;
+    private static final ThreadLocal<Boolean> maintenanceTaskContext = ThreadLocal.withInitial(() -> false);
 
     private CloudLockManager() {}
 
@@ -73,6 +106,9 @@ public final class CloudLockManager {
     }
 
     public static void triggerFailStop(Path rootDir, String reason) {
+        if (rootDir != null) {
+            ClusterSessionState.markSupersededByForceUnlock(rootDir);
+        }
         FailStopHandler handler = failStopHandler;
         if (handler != null) {
             handler.failStop(rootDir, reason);
@@ -98,6 +134,10 @@ public final class CloudLockManager {
 
     public static void setCurrentSession(CloudLockLease session) {
         currentSession = session;
+    }
+
+    public static boolean isMaintenanceTaskActive() {
+        return maintenanceTaskContext.get();
     }
 
     public static void clearCurrentSession() {
@@ -130,7 +170,8 @@ public final class CloudLockManager {
 
     public static void writeLockFile(Path path, String host) throws IOException {
         String json = String.format("{\"host\":\"%s\",\"timestamp\":\"%s\"}",
-                host, DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
+                ClusterUtils.escapeJsonString(host != null ? host : "UnknownHost"),
+                DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
         Files.writeString(path, json, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
     }
 
@@ -138,24 +179,24 @@ public final class CloudLockManager {
         CloudLockLease session = currentSession;
         if (session != null) {
             if (session.getState() == LeaseState.LOST) {
-                triggerFailStop(rootDir, "Hosting lease was already lost before Minecraft process launch.");
+                triggerFailStop(rootDir, "Hosting session was already superseded before Minecraft process launch.");
                 return false;
             }
-            if (!session.isLeaseValid()) {
-                triggerFailStop(rootDir, "Lease expired before Minecraft process launch.");
+            if (!session.isOwnershipVerified()) {
                 return false;
             }
         }
         Predicate<Path> checker = divergentMarkerChecker;
-        if (checker != null) {
-            return !checker.test(rootDir);
+        if (checker != null && checker.test(rootDir)) {
+            return false;
         }
-        return rootDir == null || !Files.exists(rootDir.resolve(".lost_host_recovery.json"));
+        return rootDir == null || (!Files.exists(rootDir.resolve(ClusterSessionState.LEGACY_DIVERGENT_FILE))
+                && !ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock());
     }
 
     /**
      * Acquires a temporary maintenance cloud lock (when no hosting session is active), sustains it
-     * with a daemon heartbeat loop during {@code task}, and verifies release afterward.
+     * with a daemon liveness loop during {@code task}, and verifies release afterward.
      */
     public static <T> MaintenanceResult<T> withMaintenanceLock(
             Path rootDir,
@@ -169,11 +210,15 @@ public final class CloudLockManager {
             Runnable onLockReleased,
             MaintenanceTask<T> task
     ) throws Exception {
+        boolean nestedMaintenance = maintenanceTaskContext.get();
+        if (currentSession != null && !nestedMaintenance) {
+            throw new IOException("Cannot acquire a maintenance lock while a hosting session is active.");
+        }
         boolean maintenanceLockAcquired = false;
         boolean maintenanceLockReleased = true;
         String maintenanceLockId = null;
         ScheduledExecutorService maintenanceHeartbeat = null;
-        AtomicBoolean maintenanceLeaseLost = new AtomicBoolean(false);
+        AtomicBoolean maintenanceSuperseded = new AtomicBoolean(false);
         T value = null;
         try {
             if (currentSession == null) {
@@ -194,12 +239,20 @@ public final class CloudLockManager {
                     return thread;
                 });
                 maintenanceHeartbeat.scheduleAtFixedRate(() -> {
-                    if (!renewHostingLease(rootDir, rclone, b2Target, host)) {
-                        maintenanceLeaseLost.set(true);
+                    renewHostingLease(rootDir, rclone, b2Target, host);
+                    CloudLockLease cur = currentSession;
+                    if (cur != null && cur.getState() == LeaseState.LOST) {
+                        maintenanceSuperseded.set(true);
                     }
                 }, heartbeatSeconds, heartbeatSeconds, TimeUnit.SECONDS);
             }
-            value = task.execute(new MaintenanceContext(maintenanceLeaseLost));
+            boolean previousMaintenanceContext = maintenanceTaskContext.get();
+            maintenanceTaskContext.set(true);
+            try {
+                value = task.execute(new MaintenanceContext(maintenanceSuperseded));
+            } finally {
+                maintenanceTaskContext.set(previousMaintenanceContext);
+            }
         } finally {
             boolean heartbeatStopped = true;
             if (maintenanceHeartbeat != null) {
@@ -213,22 +266,30 @@ public final class CloudLockManager {
             }
             if (maintenanceLockAcquired) {
                 CloudLockLease session = currentSession;
-                if (!heartbeatStopped || maintenanceLeaseLost.get() || session == null
-                        || session.getState() != LeaseState.ACTIVE
-                        || !session.isLeaseValid()) {
+                if (!heartbeatStopped || maintenanceSuperseded.get() || session == null
+                        || session.getState() == LeaseState.LOST) {
                     maintenanceLockReleased = false;
                     if (log != null) {
-                        log.accept("Maintenance lock was retained because heartbeat or ownership was not verified.");
+                        log.accept("Maintenance lock was retained because ownership was lost or interrupted.");
                     }
                 } else {
-                    maintenanceLockReleased = releaseCloudLock(rootDir, rclone, b2Target, maintenanceLockId);
-                    if (maintenanceLockReleased) {
-                        clearCurrentSession();
-                        if (onLockReleased != null) {
-                            onLockReleased.run();
+                    OwnershipVerification verified = verifyOwnershipForCloudWrite(
+                            rootDir, rclone, b2Target, maintenanceLockId, false);
+                    if (verified == OwnershipVerification.VERIFIED) {
+                        maintenanceLockReleased = releaseCloudLock(rootDir, rclone, b2Target, maintenanceLockId);
+                        if (maintenanceLockReleased) {
+                            clearCurrentSession();
+                            if (onLockReleased != null) {
+                                onLockReleased.run();
+                            }
+                        } else if (log != null) {
+                            log.accept("Maintenance lock release could not be verified; Force Unlock may be required.");
                         }
-                    } else if (log != null) {
-                        log.accept("Maintenance lock release could not be verified; the cluster may remain locked until lease expiry.");
+                    } else {
+                        maintenanceLockReleased = false;
+                        if (log != null) {
+                            log.accept("Maintenance lock release skipped because cloud ownership could not be verified.");
+                        }
                     }
                 }
             }
@@ -257,6 +318,130 @@ public final class CloudLockManager {
         return catRes;
     }
 
+    public static CloudLockInspection inspectCloudLock(Path rootDir, String rclone, String b2Target) {
+        if (b2Target == null || b2Target.isBlank()) {
+            return new CloudLockInspection(CloudLockInspection.Status.TRANSIENT_ERROR,
+                    "", "", false, false, "", "", "No Backblaze B2 target configured.", null);
+        }
+        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
+        return parseCloudLockInspection(catRes);
+    }
+
+    public static CloudLockInspection parseCloudLockInspection(CommandResult catRes) {
+        if (catRes == null) {
+            return new CloudLockInspection(CloudLockInspection.Status.TRANSIENT_ERROR,
+                    "", "", false, false, "", "", "Null rclone result.", null);
+        }
+        if (catRes.exitCode() != 0) {
+            if (isExplicitNotFound(catRes)) {
+                return new CloudLockInspection(CloudLockInspection.Status.NOT_FOUND,
+                        "", "", true, false, "", "", "cluster.lock not found in bucket", catRes);
+            }
+            String err = catRes.stderr() != null && !catRes.stderr().isBlank()
+                    ? catRes.stderr().trim()
+                    : "Exit code " + catRes.exitCode();
+            return new CloudLockInspection(CloudLockInspection.Status.TRANSIENT_ERROR,
+                    "", "", false, false, "", "", err, catRes);
+        }
+
+        String out = catRes.stdout() != null ? catRes.stdout().trim() : "";
+        if (out.isEmpty()) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", "", false, false, "", "", "Cloud lock payload is empty or blank", catRes);
+        }
+
+        MiniJson.JsonObject obj;
+        try {
+            obj = MiniJson.parseObjectStrict(out);
+        } catch (Exception e) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", "", false, false, "", "", "Malformed JSON: " + e.getMessage(), catRes);
+        }
+
+        if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", "", false, false, "", "",
+                    "Cloud lock payload missing mandatory fields ('released', 'host', 'timestamp')", catRes);
+        }
+
+        boolean released;
+        try {
+            released = obj.getStrictBoolean("released");
+        } catch (MiniJson.ParseException pe) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", "", false, false, "", "", "Cloud lock 'released' field is not a strict boolean", catRes);
+        }
+
+        Object hostObj = obj.get("host");
+        Object tsObj = obj.get("timestamp");
+        if (!(hostObj instanceof String activeHost) || !(tsObj instanceof String timestampStr)) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", "", released, false, "", "", "Cloud lock 'host' and 'timestamp' must be strings", catRes);
+        }
+        try {
+            Instant.parse(timestampStr);
+        } catch (Exception e) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    activeHost, "", released, false, timestampStr, "",
+                    "Malformed timestamp in cloud lock: " + timestampStr, catRes);
+        }
+
+        String lockId = "";
+        if (obj.has("lock_id")) {
+            Object lockIdObj = obj.get("lock_id");
+            if (!(lockIdObj instanceof String lid)) {
+                return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                        activeHost, "", released, false, timestampStr, "",
+                        "Cloud lock 'lock_id' field must be a string", catRes);
+            }
+            lockId = lid;
+        }
+
+        boolean emergency = false;
+        String quotaResetAt = "";
+        if (obj.has("emergency")) {
+            try {
+                emergency = obj.getStrictBoolean("emergency");
+            } catch (MiniJson.ParseException pe) {
+                return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                        activeHost, lockId, released, false, timestampStr, "",
+                        "Cloud lock 'emergency' field is malformed", catRes);
+            }
+        }
+        if (obj.has("quota_reset_at")) {
+            Object resetObj = obj.get("quota_reset_at");
+            if (!(resetObj instanceof String q)) {
+                return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                        activeHost, lockId, released, emergency, timestampStr, "",
+                        "Cloud lock 'quota_reset_at' field must be a string", catRes);
+            }
+            quotaResetAt = q;
+        }
+
+        if (released) {
+            return new CloudLockInspection(CloudLockInspection.Status.RELEASED,
+                    activeHost, lockId, true, emergency, timestampStr, quotaResetAt,
+                    "Cluster lock tombstone (released=true)", catRes);
+        }
+
+        if (activeHost.trim().isEmpty()) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    "", lockId, false, emergency, timestampStr, quotaResetAt,
+                    "Active cloud lock lacks host identification", catRes);
+        }
+        if (emergency && quotaResetAt.trim().isEmpty()) {
+            return new CloudLockInspection(CloudLockInspection.Status.CORRUPT_OR_INVALID,
+                    activeHost, lockId, false, true, timestampStr, "",
+                    "Emergency reservation lacks quota_reset_at", catRes);
+        }
+
+        return new CloudLockInspection(
+                emergency ? CloudLockInspection.Status.ACTIVE_EMERGENCY : CloudLockInspection.Status.ACTIVE_NORMAL,
+                activeHost, lockId, false, emergency, timestampStr, quotaResetAt,
+                emergency ? "Persistent emergency reservation held by " + activeHost : "Persistent lock held by " + activeHost,
+                catRes);
+    }
+
     public static boolean isExplicitNotFound(CommandResult res) {
         if (res == null) return false;
         if (res.exitCode() == 3 || res.exitCode() == 4) return true;
@@ -278,134 +463,56 @@ public final class CloudLockManager {
     // PROVIDER LIMITATION (Recorded as UNRESOLVED):
     // Backblaze B2's S3-compatible API does not support conditional PutObject
     // (If-Match / If-None-Match headers). Atomic compare-and-swap at the storage
-    // layer is therefore unavailable on this provider. The current protocol narrows
-    // the race window using: (1) UUID candidate tokens with quiescence delay and
-    // read-back verification on acquisition, and (2) lease-expiry precondition
-    // and post-write read-back on release. These provide best-effort protection
-    // but cannot guarantee exclusion against adversarial or high-latency concurrent
-    // writes. Production-safe distributed locking on B2 would require a separate
-    // coordination service (e.g., a lock server, database, or a provider that
-    // implements conditional object writes).
+    // layer is therefore unavailable on this provider. The protocol narrows
+    // the race window using UUID candidate tokens with quiescence delay and
+    // read-back verification, and rejects any active lock regardless of timestamp age.
     // ---------------------------------------------------------------------------
     public static boolean isCloudLocked(Path rootDir, String rclone, String b2Target, int staleMin) {
         lastEmergencyReservationHost = null;
         lastEmergencyReservationResetAt = null;
         String inspectionId = UUID.randomUUID().toString().substring(0, 8);
-        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
-        if (catRes.exitCode() == 0) {
-            String out = catRes.stdout() != null ? catRes.stdout().trim() : "";
-            if (out.isEmpty()) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload is empty or blank. Failing closed: Treating cluster as locked.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true, "empty_payload", null);
-            }
-            MiniJson.JsonObject obj;
-            try {
-                obj = MiniJson.parseObjectStrict(out);
-            } catch (Exception e) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload is malformed or unparseable JSON: " + catRes.stdout());
-                System.err.println("  Failing closed: Treating cluster as locked to prevent world corruption.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true,
-                        "malformed_json", "parseError=" + e.getClass().getSimpleName());
-            }
-            if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload lacks mandatory schema fields ('released', 'host', 'timestamp'): " + catRes.stdout());
-                System.err.println("  Failing closed: Treating cluster as locked to prevent world corruption.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true, "missing_required_fields", null);
-            }
-            boolean released;
-            try {
-                released = obj.getStrictBoolean("released");
-            } catch (MiniJson.ParseException pe) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'released' field is not a strict JSON boolean. Failing closed.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true,
-                        "invalid_released_boolean", "parseError=" + pe.getMessage());
-            }
-            String activeHost = obj.getString("host");
-            if (released) {
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, false, "released_tombstone",
-                        "host=" + RuntimeLogger.quoteRuntimeLogField(activeHost));
-            }
-            if (obj.has("emergency")) {
-                try {
-                    if (obj.getStrictBoolean("emergency")) {
-                        lastEmergencyReservationHost = activeHost;
-                        lastEmergencyReservationResetAt = obj.getString("quota_reset_at");
-                        return reportCloudLockDecision(rootDir, inspectionId, catRes, true,
-                                "persistent_emergency_reservation",
-                                "host=" + RuntimeLogger.quoteRuntimeLogField(activeHost)
-                                        + ", quotaResetAt=" + RuntimeLogger.quoteRuntimeLogField(lastEmergencyReservationResetAt));
-                    }
-                } catch (MiniJson.ParseException pe) {
-                    System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'emergency' field is malformed. Failing closed.");
-                    return reportCloudLockDecision(rootDir, inspectionId, catRes, true,
-                            "invalid_emergency_boolean", "parseError=" + pe.getMessage());
-                }
-            }
-            if (activeHost == null || activeHost.trim().isEmpty()) {
-                System.err.println("[SPLIT-BRAIN GUARD] Active cloud lock payload lacks host identification: " + catRes.stdout());
-                System.err.println("  Failing closed: Treating cluster as locked to prevent world corruption.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true, "missing_active_host", null);
-            }
-            String timestampStr = obj.getString("timestamp");
-            try {
-                Instant lastBeat = Instant.parse(timestampStr);
-                long elapsedMinutes = Duration.between(lastBeat, Instant.now()).toMinutes();
-                if (elapsedMinutes < staleMin) {
-                    System.err.printf("[ABORT] Cannot sync: Server is actively hosted by '%s'!%n", activeHost);
-                    System.err.printf("Active heartbeat was pulsed %d minutes ago. Wait until they finish and exit.%n", elapsedMinutes);
-                    return reportCloudLockDecision(rootDir, inspectionId, catRes, true, "active_lease",
-                            "host=" + RuntimeLogger.quoteRuntimeLogField(activeHost)
-                                    + ", timestamp=" + RuntimeLogger.quoteRuntimeLogField(timestampStr)
-                                    + ", elapsedMinutes=" + elapsedMinutes
-                                    + ", staleTimeoutMinutes=" + staleMin);
-                } else {
-                    // Heartbeat expired, lock is stale and therefore eligible for reclamation
-                    return reportCloudLockDecision(rootDir, inspectionId, catRes, false, "stale_lease",
-                            "host=" + RuntimeLogger.quoteRuntimeLogField(activeHost)
-                                    + ", timestamp=" + RuntimeLogger.quoteRuntimeLogField(timestampStr)
-                                    + ", elapsedMinutes=" + elapsedMinutes
-                                    + ", staleTimeoutMinutes=" + staleMin);
-                }
-            } catch (Exception e) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock timestamp is malformed: " + timestampStr + ". Failing closed.");
-                return reportCloudLockDecision(rootDir, inspectionId, catRes, true, "invalid_timestamp",
-                        "host=" + RuntimeLogger.quoteRuntimeLogField(activeHost)
-                                + ", timestamp=" + RuntimeLogger.quoteRuntimeLogField(timestampStr)
-                                + ", parseError=" + e.getClass().getSimpleName());
-            }
-        }
+        CloudLockInspection insp = inspectCloudLock(rootDir, rclone, b2Target);
+        CommandResult catRes = insp.rawResult();
 
-        // Fail-Closed Guard: If reading the cloud lock failed due to network outage, quota exceeded,
-        // or auth error (anything OTHER than an authentic 404/not found), we MUST fail closed and
-        // treat the cluster as locked to prevent blind overwrites during cloud outages.
-        if (!isExplicitNotFound(catRes)) {
-            System.err.println("[SPLIT-BRAIN GUARD] Cannot verify cloud lock status due to network or quota error: "
-                    + (catRes.stderr() != null && !catRes.stderr().isEmpty() ? catRes.stderr() : "Exit code " + catRes.exitCode()));
-            System.err.println("  Failing closed: Treating cluster as locked to prevent world corruption.");
-            return reportCloudLockDecision(rootDir, inspectionId, catRes, true,
-                    "cloud_read_error", "staleTimeoutMinutes=" + staleMin);
-        }
-
-        return reportCloudLockDecision(rootDir, inspectionId, catRes, false, "lock_not_found", null);
+        return switch (insp.status()) {
+            case RELEASED -> reportCloudLockDecision(rootDir, inspectionId, catRes, false, "released_tombstone",
+                    "host=" + RuntimeLogger.quoteRuntimeLogField(insp.host()));
+            case NOT_FOUND -> reportCloudLockDecision(rootDir, inspectionId, catRes, false, "lock_not_found", null);
+            case ACTIVE_EMERGENCY -> {
+                lastEmergencyReservationHost = insp.host();
+                lastEmergencyReservationResetAt = insp.quotaResetAt();
+                yield reportCloudLockDecision(rootDir, inspectionId, catRes, true,
+                        "persistent_emergency_reservation",
+                        "host=" + RuntimeLogger.quoteRuntimeLogField(insp.host())
+                                + ", quotaResetAt=" + RuntimeLogger.quoteRuntimeLogField(insp.quotaResetAt()));
+            }
+            case ACTIVE_NORMAL -> {
+                System.err.printf("[ABORT] Cannot sync: Server lock is held by '%s' (persistent lock; Force Unlock required if orphaned).%n",
+                        insp.host());
+                yield reportCloudLockDecision(rootDir, inspectionId, catRes, true, "active_persistent_lock",
+                        "host=" + RuntimeLogger.quoteRuntimeLogField(insp.host())
+                                + ", timestamp=" + RuntimeLogger.quoteRuntimeLogField(insp.timestamp()));
+            }
+            case TRANSIENT_ERROR -> {
+                System.err.println("[SPLIT-BRAIN GUARD] Cannot verify cloud lock status due to network or quota error: "
+                        + insp.detailMessage());
+                System.err.println("  Failing closed: Treating cluster as locked to prevent world corruption.");
+                yield reportCloudLockDecision(rootDir, inspectionId, catRes, true,
+                        "cloud_read_error", "staleTimeoutMinutes=" + staleMin);
+            }
+            case CORRUPT_OR_INVALID -> {
+                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload is invalid (" + insp.detailMessage()
+                        + "). Failing closed: Treating cluster as locked.");
+                yield reportCloudLockDecision(rootDir, inspectionId, catRes, true,
+                        "invalid_payload", "detail=" + RuntimeLogger.quoteRuntimeLogField(insp.detailMessage()));
+            }
+        };
     }
 
     public static String readLockHost(Path rootDir, String rclone, String b2Target) {
-        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
-        if (catRes.exitCode() == 0 && !catRes.stdout().isEmpty()) {
-            MiniJson.JsonObject obj = MiniJson.parseObject(catRes.stdout());
-            if (obj != null) {
-                boolean released;
-                try {
-                    released = obj.getStrictBoolean("released");
-                } catch (MiniJson.ParseException pe) {
-                    System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'released' field is malformed. Sync blocked.");
-                    return "Active Peer";
-                }
-                String activeHost = obj.getString("host");
-                if (!released && activeHost != null && !activeHost.isEmpty()) {
-                    return activeHost;
-                }
-            }
+        CloudLockInspection insp = inspectCloudLock(rootDir, rclone, b2Target);
+        if (insp.isActiveLock() && !insp.host().isBlank()) {
+            return insp.host();
         }
         return "Active Peer";
     }
@@ -428,87 +535,36 @@ public final class CloudLockManager {
                                                     int staleMin, int heartbeatSeconds) {
         lastEmergencyReservationHost = null;
         lastEmergencyReservationResetAt = null;
-        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
-        if (catRes.exitCode() == 0) {
-            String out = catRes.stdout() != null ? catRes.stdout().trim() : "";
-            if (out.isEmpty()) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload is empty or blank. Acquisition aborted to prevent concurrent hosting.");
-                return reportLockAcquireRefusal(rootDir, "initial_read", "empty_payload", catRes);
-            }
-            MiniJson.JsonObject obj;
-            try {
-                obj = MiniJson.parseObjectStrict(out);
-            } catch (Exception e) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload is malformed or unparseable JSON: " + catRes.stdout());
-                System.err.println("Lock acquisition aborted to prevent duplicate concurrent hosting!");
+
+        CloudLockInspection existing = inspectCloudLock(rootDir, rclone, b2Target);
+        if (!existing.isReleasedOrMissing()) {
+            if (existing.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY) {
+                lastEmergencyReservationHost = existing.host();
+                lastEmergencyReservationResetAt = existing.quotaResetAt();
+                System.err.printf("[EMERGENCY RESERVATION] Cluster is persistently reserved by '%s'.%n", existing.host());
                 return reportLockAcquireRefusal(rootDir, "initial_read",
-                        "malformed_json:" + e.getClass().getSimpleName(), catRes);
+                        "persistent_emergency_reservation host=" + existing.host(), existing.rawResult());
             }
-            if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock payload lacks mandatory schema fields ('released', 'host', 'timestamp'): " + catRes.stdout());
-                System.err.println("Lock acquisition aborted to prevent duplicate concurrent hosting!");
-                return reportLockAcquireRefusal(rootDir, "initial_read", "missing_required_fields", catRes);
+            if (existing.status() == CloudLockInspection.Status.ACTIVE_NORMAL) {
+                System.err.printf("[ABORT] Cluster lock is currently held by '%s' (since %s).%n",
+                        existing.host(), existing.timestamp());
+                System.err.println("  Persistent locks never expire automatically. Wait for them to stop, or use Force Unlock if their machine crashed.");
+                return reportLockAcquireRefusal(rootDir, "initial_read",
+                        "active_persistent_lock host=" + existing.host() + " timestamp=" + existing.timestamp(),
+                        existing.rawResult());
             }
-            boolean released;
-            try {
-                released = obj.getStrictBoolean("released");
-            } catch (MiniJson.ParseException pe) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'released' field is malformed. Read-locked to avoid split-brain.");
-                return reportLockAcquireRefusal(rootDir, "initial_read", "invalid_released_boolean", catRes);
-            }
-            String activeHost = obj.getString("host");
-            if (!released) {
-                if (activeHost == null || activeHost.trim().isEmpty()) {
-                    System.err.println("[SPLIT-BRAIN GUARD] Active cloud lock payload lacks host identification. Acquisition aborted.");
-                    return reportLockAcquireRefusal(rootDir, "initial_read", "missing_active_host", catRes);
-                }
-                if (obj.has("emergency")) {
-                    try {
-                        if (obj.getStrictBoolean("emergency")) {
-                            lastEmergencyReservationHost = activeHost;
-                            lastEmergencyReservationResetAt = obj.getString("quota_reset_at");
-                            System.err.printf("[EMERGENCY RESERVATION] Cluster is persistently reserved by '%s'.%n", activeHost);
-                            return reportLockAcquireRefusal(rootDir, "initial_read",
-                                    "persistent_emergency_reservation", catRes);
-                        }
-                    } catch (MiniJson.ParseException pe) {
-                        System.err.println("[SPLIT-BRAIN GUARD] Cloud lock 'emergency' field is malformed. Acquisition aborted.");
-                        return reportLockAcquireRefusal(rootDir, "initial_read", "invalid_emergency_boolean", catRes);
-                    }
-                }
-                String timestampStr = obj.getString("timestamp");
-                try {
-                    Instant lastBeat = Instant.parse(timestampStr);
-                    long elapsedMinutes = Duration.between(lastBeat, Instant.now()).toMinutes();
-                    if (elapsedMinutes < staleMin) {
-                        System.err.printf("[ABORT] Server actively hosted by: %s%n", activeHost);
-                        System.err.printf("Active heartbeat was pulsed %d minutes ago.%n", elapsedMinutes);
-                        return reportLockAcquireRefusal(rootDir, "initial_read",
-                                "active_lease host=" + activeHost
-                                        + " timestamp=" + timestampStr
-                                        + " elapsedMinutes=" + elapsedMinutes
-                                        + " staleTimeoutMinutes=" + staleMin,
-                                catRes);
-                    } else {
-                        System.out.printf("[WARN] Host '%s' heartbeat expired (%d min elapsed). Reclaiming cloud lock...%n", activeHost, elapsedMinutes);
-                    }
-                } catch (Exception e) {
-                    System.err.println("[SPLIT-BRAIN GUARD] Unparseable lock timestamp: " + timestampStr + ". Acquisition aborted.");
-                    return reportLockAcquireRefusal(rootDir, "initial_read",
-                            "invalid_timestamp:" + timestampStr, catRes);
-                }
-            }
-        } else if (catRes.exitCode() != 0) {
-            if (!isExplicitNotFound(catRes)) {
-                System.err.println("[SPLIT-BRAIN GUARD] Cannot verify cloud lock status due to network or cloud error: " + (catRes.stderr().isEmpty() ? "Exit code " + catRes.exitCode() : catRes.stderr()));
-                System.err.println("Lock acquisition aborted to prevent duplicate concurrent hosting!");
-                return reportLockAcquireRefusal(rootDir, "initial_read", "cloud_read_error", catRes);
-            }
+            System.err.println("[SPLIT-BRAIN GUARD] Cannot safely acquire lock: " + existing.detailMessage());
+            return reportLockAcquireRefusal(rootDir, "initial_read",
+                    existing.status() == CloudLockInspection.Status.TRANSIENT_ERROR
+                            ? "cloud_read_error"
+                            : "invalid_payload:" + existing.detailMessage(),
+                    existing.rawResult());
         }
+
         // 2. Fenced Write: Generate unique cryptographic candidate token
         String candidateLockId = UUID.randomUUID().toString();
         System.out.println("[Split-Brain Guard] Publishing fenced lock candidate (ID: " + candidateLockId.substring(0, 8) + ")...");
-        CommandResult writeRes = writeCloudHeartbeat(rootDir, rclone, b2Target, host, candidateLockId);
+        CommandResult writeRes = writeCloudLockPayload(rootDir, rclone, b2Target, host, candidateLockId);
         if (writeRes.exitCode() != 0) {
             System.err.println("[SPLIT-BRAIN GUARD] Failed to publish cloud lock to B2 (Code: " + writeRes.exitCode() + "): " + writeRes.stderr());
             return reportLockAcquireRefusal(rootDir, "candidate_write", "cloud_write_error", writeRes);
@@ -523,67 +579,95 @@ public final class CloudLockManager {
         System.out.println("[Split-Brain Guard] Awaiting distributed quiescence (" + settleMs + "ms)...");
         try {
             Thread.sleep(settleMs);
-        } catch (InterruptedException ignored) {}
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return reportLockAcquireRefusal(rootDir, "quiescence", "interrupted", null);
+        }
 
         // 4. Authoritative Read-Back Verification
-        CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
-        if (verifyRes.exitCode() != 0 || verifyRes.stdout() == null || verifyRes.stdout().isEmpty()) {
-            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back failed. Standing down to prevent split-brain.");
-            return reportLockAcquireRefusal(rootDir, "readback", "verification_read_failed", verifyRes);
-        }
-
-        MiniJson.JsonObject vObj;
-        try {
-            vObj = MiniJson.parseObjectStrict(verifyRes.stdout());
-        } catch (Exception e) {
-            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back returned unparseable JSON: " + verifyRes.stdout());
+        CloudLockInspection verifyInsp = inspectCloudLock(rootDir, rclone, b2Target);
+        if (verifyInsp.status() != CloudLockInspection.Status.ACTIVE_NORMAL) {
+            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back failed (" + verifyInsp.detailMessage()
+                    + "). Standing down to prevent split-brain.");
             return reportLockAcquireRefusal(rootDir, "readback",
-                    "malformed_json:" + e.getClass().getSimpleName(), verifyRes);
+                    verifyInsp.status() == CloudLockInspection.Status.TRANSIENT_ERROR
+                            ? "verification_read_failed"
+                            : "invalid_or_released_readback:" + verifyInsp.detailMessage(),
+                    verifyInsp.rawResult());
         }
 
-        if (!vObj.has("released") || !vObj.has("host") || !vObj.has("lock_id") || !vObj.has("timestamp")) {
-            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back lacks mandatory lock fields.");
-            return reportLockAcquireRefusal(rootDir, "readback", "missing_required_fields", verifyRes);
-        }
-        boolean confirmedReleased;
-        try {
-            confirmedReleased = vObj.getStrictBoolean("released");
-            Instant.parse(vObj.getString("timestamp"));
-        } catch (Exception e) {
-            System.err.println("[SPLIT-BRAIN GUARD] Verification read-back contains malformed lock fields.");
-            return reportLockAcquireRefusal(rootDir, "readback",
-                    "invalid_lock_fields:" + e.getClass().getSimpleName(), verifyRes);
-        }
-
-        String confirmedHost = vObj.getString("host");
-        String confirmedLockId = vObj.getString("lock_id");
-
-        boolean won = !confirmedReleased
-                && candidateLockId.equals(confirmedLockId)
-                && host.equals(confirmedHost);
+        boolean won = candidateLockId.equals(verifyInsp.lockId()) && host.equals(verifyInsp.host());
         if (!won) {
             System.err.println("\n========================================================");
             System.err.println("[SPLIT-BRAIN GUARD] CONCURRENCY COLLISION DETECTED!");
             System.err.printf("  Our candidate lock (%s, ID: %s) was overwritten%n", host, candidateLockId.substring(0, 8));
-            System.err.printf("  Authoritative cloud lock belongs to: %s (ID: %s)%n", confirmedHost, confirmedLockId != null ? confirmedLockId : "legacy");
+            System.err.printf("  Authoritative cloud lock belongs to: %s (ID: %s)%n",
+                    verifyInsp.host(), !verifyInsp.lockId().isEmpty() ? verifyInsp.lockId() : "legacy");
             System.err.println("  Launch aborted cleanly to protect world integrity.");
             System.err.println("========================================================\n");
             return reportLockAcquireRefusal(rootDir, "readback",
                     "candidate_superseded expectedHost=" + host
                             + " expectedLockId=" + ClusterUtils.shortLockId(candidateLockId)
-                            + " actualHost=" + confirmedHost
-                            + " actualLockId=" + ClusterUtils.shortLockId(confirmedLockId)
-                            + " released=" + confirmedReleased,
-                    verifyRes);
+                            + " actualHost=" + verifyInsp.host()
+                            + " actualLockId=" + ClusterUtils.shortLockId(verifyInsp.lockId()),
+                    verifyInsp.rawResult());
         }
 
         activeLockId = candidateLockId;
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.acquire.quiescence.complete",
                 "lockId=" + ClusterUtils.shortLockId(candidateLockId));
-        // Instantiate and activate explicit hosting lease
         currentSession = new CloudLockLease(candidateLockId, host, staleMin, heartbeatSeconds);
         System.out.println("Cloud lock successfully acquired and verified by: " + host + " (ID: " + activeLockId.substring(0, 8) + ")");
         return true;
+    }
+
+    /**
+     * Authoritatively checks whether {@code expectedLockId} is still the active cloud lock holder.
+     * Used before cloud writes (incremental pushes, final pushes, maintenance releases) and during resume.
+     */
+    public static OwnershipVerification verifyOwnershipForCloudWrite(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String expectedLockId,
+            boolean allowEmergency
+    ) {
+        if (expectedLockId == null || expectedLockId.isBlank()) {
+            return OwnershipVerification.DEFINITIVE_LOSS;
+        }
+        CloudLockLease session = currentSession;
+        if (session != null && session.getState() == LeaseState.LOST) {
+            return OwnershipVerification.DEFINITIVE_LOSS;
+        }
+        if (rootDir != null && ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock()) {
+            if (session != null) {
+                session.transitionToLost("Session previously marked superseded_by_force_unlock.");
+            }
+            return OwnershipVerification.DEFINITIVE_LOSS;
+        }
+
+        CloudLockInspection insp = inspectCloudLock(rootDir, rclone, b2Target);
+        if (insp.status() == CloudLockInspection.Status.TRANSIENT_ERROR) {
+            if (session != null) {
+                session.markOwnershipUnverified(insp.detailMessage());
+            }
+            return OwnershipVerification.UNVERIFIED_TRANSIENT;
+        }
+
+        boolean expectedTypeOk = allowEmergency
+                ? insp.isActiveLock()
+                : insp.status() == CloudLockInspection.Status.ACTIVE_NORMAL;
+        if (!expectedTypeOk || !expectedLockId.equals(insp.lockId()) || insp.host().isBlank()) {
+            String reason = "Cloud lock ownership definitively lost (" + insp.status()
+                    + ": remoteHost=" + insp.host() + ", remoteLockId=" + insp.lockId() + ")";
+            triggerFailStop(rootDir, reason);
+            return OwnershipVerification.DEFINITIVE_LOSS;
+        }
+
+        if (session != null && expectedLockId.equals(session.getLockId())) {
+            session.updateVerifiedHeartbeat();
+        }
+        return OwnershipVerification.VERIFIED;
     }
 
     public static boolean releaseCloudLock(Path rootDir, String rclone, String b2Target) {
@@ -612,220 +696,195 @@ public final class CloudLockManager {
                                                     String expectedLockId, boolean allowEmergencyRelease) {
         CloudLockLease session = currentSession;
         if (session != null && session.getState() == LeaseState.LOST) {
-            System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Session is permanently LOST. The remote lock may belong to a successor host.");
+            System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Session is permanently LOST/superseded.");
             return reportLockReleaseRefusal(rootDir, "ownership_check", "hosting_session_lost", null);
+        }
+        if (rootDir != null && ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock()) {
+            System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Local session was superseded by Force Unlock.");
+            return reportLockReleaseRefusal(rootDir, "ownership_check", "superseded_by_force_unlock", null);
         }
 
         String currentHeldLock = activeLockId;
         String lockToCheck = (expectedLockId != null && !expectedLockId.isEmpty()) ? expectedLockId : currentHeldLock;
-
-        int staleMin = 12;
-        if (rootDir != null) {
-            Path cfg = rootDir.resolve("config.json");
-            if (Files.exists(cfg)) {
-                try {
-                    staleMin = ClusterUtils.extractJsonInt(Files.readString(cfg), "stale_timeout_minutes", 12);
-                } catch (Exception ignored) {}
-            }
+        if (lockToCheck == null || lockToCheck.isEmpty()) {
+            System.err.println("[SAFETY GUARD] Refusing to release active cloud lock without holding a valid lock ID.");
+            return reportLockReleaseRefusal(rootDir, "ownership_check", "no_local_lock_id", null);
         }
 
         CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
-        if (catRes.exitCode() == 0) {
-            String out = catRes.stdout() != null ? catRes.stdout().trim() : "";
-            if (out.isEmpty()) {
-                System.err.println("[SAFETY GUARD] Cloud lock payload is empty. Release aborted to prevent clobbering indeterminate state.");
-                return reportLockReleaseRefusal(rootDir, "initial_read", "empty_payload", catRes);
-            }
-
-            MiniJson.JsonObject obj;
-            try {
-                obj = MiniJson.parseObjectStrict(out);
-            } catch (Exception e) {
-                System.err.println("[SAFETY GUARD] Cloud lock payload is malformed or unparseable JSON: " + out);
-                return reportLockReleaseRefusal(rootDir, "initial_read",
-                        "malformed_json:" + e.getClass().getSimpleName(), catRes);
-            }
-
-            if (!obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
-                System.err.println("[SAFETY GUARD] Cloud lock payload lacks mandatory schema fields ('released', 'host', 'timestamp'): " + out);
-                return reportLockReleaseRefusal(rootDir, "initial_read", "missing_required_fields", catRes);
-            }
-
-            boolean released;
-            try {
-                released = obj.getStrictBoolean("released");
-            } catch (MiniJson.ParseException pe) {
-                System.err.println("[SAFETY GUARD] Cloud lock 'released' field is malformed. Release aborted.");
-                return reportLockReleaseRefusal(rootDir, "initial_read", "invalid_released_boolean", catRes);
-            }
-            if (released) {
-                String releasedLockId = obj.getString("lock_id");
-                String releasedHost = obj.getString("host");
-                String releasedTimestamp = obj.getString("timestamp");
-                boolean validReleasedTimestamp;
-                try {
-                    Instant.parse(releasedTimestamp);
-                    validReleasedTimestamp = true;
-                } catch (Exception e) {
-                    validReleasedTimestamp = false;
-                }
-                if (lockToCheck != null && lockToCheck.equals(releasedLockId)
-                        && "".equals(releasedHost) && validReleasedTimestamp) {
-                    activeLockId = null;
-                    clearCurrentSession();
-                    return true;
-                }
-                System.err.println("[SAFETY GUARD] Remote tombstone is malformed or its identity does not match the requested release.");
-                return reportLockReleaseRefusal(rootDir, "initial_read",
-                        "existing_tombstone_identity_mismatch", catRes);
-            }
-
-            String cloudLockId = obj.getString("lock_id");
-            String cloudHost = obj.getString("host");
-            String cloudTimestamp = obj.getString("timestamp");
-            boolean emergencyReservation = false;
-            if (obj.has("emergency")) {
-                try {
-                    emergencyReservation = obj.getStrictBoolean("emergency");
-                } catch (MiniJson.ParseException pe) {
-                    System.err.println("[SAFETY GUARD] Cloud lock 'emergency' field is malformed. Release aborted.");
-                    return reportLockReleaseRefusal(rootDir, "initial_read",
-                            "invalid_emergency_boolean", catRes);
-                }
-            }
-            if (emergencyReservation && !allowEmergencyRelease) {
-                System.err.println("[EMERGENCY RESERVATION] Refusing to release persistent reservation before a verified final push.");
-                return reportLockReleaseRefusal(rootDir, "ownership_check",
-                        "emergency_release_not_authorized", catRes);
-            }
-
-            if (lockToCheck != null && !lockToCheck.isEmpty()) {
-                if (cloudLockId != null && !cloudLockId.isEmpty()) {
-                    if (!cloudLockId.equals(lockToCheck)) {
-                        System.err.printf("[SAFETY GUARD] Refusing to release foreign cloud lock! (Our lock: %s, Cloud lock: %s)%n",
-                                lockToCheck.length() > 8 ? lockToCheck.substring(0, 8) : lockToCheck,
-                                cloudLockId.length() > 8 ? cloudLockId.substring(0, 8) : cloudLockId);
-                        return reportLockReleaseRefusal(rootDir, "ownership_check",
-                                "foreign_lock_id cloudHost=" + cloudHost
-                                        + " cloudLockId=" + ClusterUtils.shortLockId(cloudLockId),
-                                catRes);
-                    }
-                } else if (cloudHost != null && !cloudHost.trim().isEmpty()) {
-                    if (!cloudHost.equalsIgnoreCase(ClusterUtils.getHostName())) {
-                        System.err.printf("[SAFETY GUARD] Refusing to release legacy foreign cloud lock held by '%s'!%n", cloudHost);
-                        return reportLockReleaseRefusal(rootDir, "ownership_check",
-                                "foreign_legacy_host host=" + cloudHost, catRes);
-                    }
-                } else {
-                    System.err.println("[SAFETY GUARD] Active cloud lock lacks ownership identification. Release aborted.");
-                    return reportLockReleaseRefusal(rootDir, "ownership_check",
-                            "active_lock_missing_owner_identity", catRes);
-                }
-            } else {
-                System.err.println("[SAFETY GUARD] Refusing to release active cloud lock without holding a valid lock ID.");
-                return reportLockReleaseRefusal(rootDir, "ownership_check",
-                        "no_local_lock_id", catRes);
-            }
-
-            // Distributed Lease Expiration Precondition:
-            // If the remote lock has expired (>= staleMin), another host may have reclaimed the lease.
-            // Withhold tombstone write to prevent clobbering the successor host's lock.
-            if (!emergencyReservation && cloudTimestamp != null && !cloudTimestamp.isEmpty()) {
-                try {
-                    Instant lockTime = Instant.parse(cloudTimestamp);
-                    long elapsedMinutes = Duration.between(lockTime, Instant.now()).toMinutes();
-                    if (elapsedMinutes >= staleMin) {
-                        System.err.printf("[SAFETY GUARD] Local lease has expired (%d min >= %d min threshold). Withholding tombstone release to protect successor hosts.%n",
-                                elapsedMinutes, staleMin);
-                        return reportLockReleaseRefusal(rootDir, "lease_check",
-                                "lease_expired elapsedMinutes=" + elapsedMinutes
-                                        + " staleTimeoutMinutes=" + staleMin
-                                        + " timestamp=" + cloudTimestamp,
-                                catRes);
-                    }
-                } catch (Exception e) {
-                    System.err.println("[SAFETY GUARD] Cloud lock timestamp unparseable: " + cloudTimestamp + ". Release aborted.");
-                    return reportLockReleaseRefusal(rootDir, "lease_check",
-                            "invalid_timestamp:" + cloudTimestamp, catRes);
-                }
-            }
-        } else {
-            if (!isExplicitNotFound(catRes)) {
-                System.err.println("[SAFETY GUARD] Cannot verify cloud lock ownership due to cloud or network error: " +
-                        (catRes.stderr() != null && !catRes.stderr().isEmpty() ? catRes.stderr() : "Exit code " + catRes.exitCode()));
-                System.err.println("Lock release aborted to prevent overwriting an unknown remote state.");
-                return reportLockReleaseRefusal(rootDir, "initial_read", "cloud_read_error", catRes);
-            }
+        if (catRes.exitCode() != 0) {
+            System.err.println("[SAFETY GUARD] Cloud lock read failed; release aborted to avoid clobbering unknown remote state.");
+            return reportLockReleaseRefusal(rootDir, "initial_read", "cloud_read_error", catRes);
         }
 
-        String tombstoneId = lockToCheck != null ? lockToCheck : "";
-        String tombstone = String.format("{\"host\":\"\",\"lock_id\":\"%s\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}", tombstoneId);
-        // NOTE: Backblaze B2 does not support conditional PutObject (If-Match / If-None-Match).
-        // The tombstone is therefore written unconditionally. The race window is narrowed by the
-        // ownership check and lease-expiry precondition above, plus post-write read-back below,
-        // but cannot be fully closed at the storage layer. See PROVIDER LIMITATION comment above.
-        CommandResult res = ProcessRunner.runCommandWithInput(15, tombstone, rootDir, rclone, "rcat", b2Target + "/cluster.lock",
-                "--s3-no-head", "--s3-no-head-object");
+        CloudLockInspection insp = parseCloudLockInspection(catRes);
+        if (insp.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+            System.err.println("[SAFETY GUARD] Cloud lock payload is invalid (" + insp.detailMessage() + "). Release aborted.");
+            return reportLockReleaseRefusal(rootDir, "initial_read", "invalid_payload", catRes);
+        }
+
+        if (insp.status() == CloudLockInspection.Status.RELEASED) {
+            if (lockToCheck.equals(insp.lockId()) && insp.host().isEmpty()) {
+                activeLockId = null;
+                clearCurrentSession();
+                if (rootDir != null) {
+                    ClusterSessionState.clearCloudLockAndEmergencyFields(rootDir);
+                }
+                return true;
+            }
+            System.err.println("[SAFETY GUARD] Remote tombstone identity does not match the requested release.");
+            return reportLockReleaseRefusal(rootDir, "initial_read",
+                    "existing_tombstone_identity_mismatch", catRes);
+        }
+
+        if (insp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY && !allowEmergencyRelease) {
+            System.err.println("[EMERGENCY RESERVATION] Refusing to release persistent reservation before a verified final push.");
+            return reportLockReleaseRefusal(rootDir, "ownership_check", "emergency_release_not_authorized", catRes);
+        }
+
+        if (!insp.lockId().isEmpty()) {
+            if (!insp.lockId().equals(lockToCheck)) {
+                System.err.printf("[SAFETY GUARD] Refusing to release foreign cloud lock! (Our lock: %s, Cloud lock: %s)%n",
+                        ClusterUtils.shortLockId(lockToCheck), ClusterUtils.shortLockId(insp.lockId()));
+                return reportLockReleaseRefusal(rootDir, "ownership_check",
+                        "foreign_lock_id cloudHost=" + insp.host() + " cloudLockId=" + ClusterUtils.shortLockId(insp.lockId()),
+                        catRes);
+            }
+        } else if (!insp.host().equalsIgnoreCase(ClusterUtils.getHostName())) {
+            System.err.printf("[SAFETY GUARD] Refusing to release legacy foreign cloud lock held by '%s'!%n", insp.host());
+            return reportLockReleaseRefusal(rootDir, "ownership_check", "foreign_legacy_host host=" + insp.host(), catRes);
+        }
+
+        // Write Class A tombstone with this release's matching identity (persistent locks have no time expiry on release)
+        String tombstoneId = lockToCheck;
+        String tombstone = String.format("{\"host\":\"\",\"lock_id\":\"%s\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}",
+                ClusterUtils.escapeJsonString(tombstoneId));
+        CommandResult res = ProcessRunner.runCommandWithInput(15, tombstone, rootDir, rclone, "rcat",
+                b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
         if (res.exitCode() != 0) {
-            System.err.println("[SAFETY GUARD] Failed to write tombstone to Backblaze B2 (Exit code " + res.exitCode() + "): " + res.stderr());
+            System.err.println("[SAFETY GUARD] Failed to write release tombstone to cloud (Exit: " + res.exitCode() + "): " + res.stderr());
             return reportLockReleaseRefusal(rootDir, "tombstone_write", "cloud_write_error", res);
         }
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.release.tombstone.written",
                 "lockId=" + ClusterUtils.shortLockId(tombstoneId));
 
-        // Post-Release Read-Back Verification: ensure tombstone write was observed and not clobbered
         CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
-        if (verifyRes.exitCode() != 0) {
-            System.err.println("[SAFETY GUARD] Post-release verification failed due to remote read error: " +
-                    (verifyRes.stderr() != null && !verifyRes.stderr().isEmpty() ? verifyRes.stderr() : "Exit code " + verifyRes.exitCode()));
-            return reportLockReleaseRefusal(rootDir, "readback", "verification_read_error", verifyRes);
+        if (verifyRes.exitCode() != 0 || verifyRes.stdout() == null || verifyRes.stdout().trim().isEmpty()) {
+            System.err.println("[SAFETY GUARD] Post-release verification read-back failed. Lock state unconfirmed.");
+            return reportLockReleaseRefusal(rootDir, "readback", "verification_read_failed", verifyRes);
         }
-        if (verifyRes.stdout() == null || verifyRes.stdout().trim().isEmpty()) {
-            System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock payload is empty.");
-            return reportLockReleaseRefusal(rootDir, "readback", "empty_verification_payload", verifyRes);
-        }
-        MiniJson.JsonObject vObj;
-        try {
-            vObj = MiniJson.parseObjectStrict(verifyRes.stdout());
-        } catch (Exception e) {
-            System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock JSON is unparseable (" + e.getMessage() + ").");
-            return reportLockReleaseRefusal(rootDir, "readback",
-                    "malformed_json:" + e.getClass().getSimpleName(), verifyRes);
-        }
-        if (!vObj.has("released") || !vObj.has("host") || !vObj.has("lock_id") || !vObj.has("timestamp")) {
-            System.err.println("[SAFETY GUARD] Post-release verification failed: remote lock lacks mandatory tombstone fields.");
-            return reportLockReleaseRefusal(rootDir, "readback", "missing_required_fields", verifyRes);
-        }
-        boolean vReleased;
-        try {
-            vReleased = vObj.getStrictBoolean("released");
-            Instant.parse(vObj.getString("timestamp"));
-        } catch (MiniJson.ParseException pe) {
-            System.err.println("[SAFETY GUARD] Post-release verification found malformed 'released' field.");
-            return reportLockReleaseRefusal(rootDir, "readback", "invalid_released_boolean", verifyRes);
-        } catch (Exception e) {
-            System.err.println("[SAFETY GUARD] Post-release verification found malformed timestamp.");
-            return reportLockReleaseRefusal(rootDir, "readback", "invalid_timestamp", verifyRes);
-        }
-        String vLockId = vObj.getString("lock_id");
-        if (!vReleased || !"".equals(vObj.getString("host"))) {
-            System.err.printf("[SAFETY GUARD] Post-release verification failed: remote lock is not released (held by: %s, ID: %s).%n",
-                    vObj.getString("host"), vLockId);
+        CloudLockInspection vInsp = parseCloudLockInspection(verifyRes);
+        if (vInsp.status() != CloudLockInspection.Status.RELEASED) {
+            System.err.printf("[SAFETY GUARD] Post-release verification failed: remote lock is not released (status=%s, host=%s).%n",
+                    vInsp.status(), vInsp.host());
             return reportLockReleaseRefusal(rootDir, "readback", "remote_lock_still_active", verifyRes);
         }
-        if (!tombstoneId.equals(vLockId)) {
-            System.err.printf("[SAFETY GUARD] Post-release verification failed: tombstone lock ID '%s' was overwritten by competing ID '%s'.%n",
-                    tombstoneId, vLockId);
+        if (!vInsp.host().isEmpty() || !tombstoneId.equals(vInsp.lockId())) {
+            System.err.printf("[SAFETY GUARD] Post-release verification failed: tombstone lock ID '%s' mismatch (actual '%s', host '%s').%n",
+                    tombstoneId, vInsp.lockId(), vInsp.host());
             return reportLockReleaseRefusal(rootDir, "readback",
                     "tombstone_superseded expectedLockId=" + ClusterUtils.shortLockId(tombstoneId)
-                            + " actualLockId=" + ClusterUtils.shortLockId(vLockId),
+                            + " actualLockId=" + ClusterUtils.shortLockId(vInsp.lockId()),
                     verifyRes);
         }
+
         activeLockId = null;
         clearCurrentSession();
+        if (rootDir != null) {
+            ClusterSessionState.clearCloudLockAndEmergencyFields(rootDir);
+        }
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.release.readback.verified",
                 "lockId=" + ClusterUtils.shortLockId(tombstoneId) + ", released=true");
         return true;
+    }
+
+    /**
+     * Step 1 of Guarded Force Unlock: reads and strictly validates BOTH {@code cluster.lock} and {@code manifest.json}.
+     * Never writes any tombstone if either object fails to read or parse.
+     */
+    public static ForceUnlockPreflight prepareForceUnlock(Path rootDir, String rclone, String b2Target) {
+        CloudLockInspection lockInsp = inspectCloudLock(rootDir, rclone, b2Target);
+        if (lockInsp.status() == CloudLockInspection.Status.RELEASED
+                || lockInsp.status() == CloudLockInspection.Status.NOT_FOUND) {
+            return new ForceUnlockPreflight(ForceUnlockPreflight.Status.ALREADY_FREE,
+                    "Cluster lock is already free (" + lockInsp.detailMessage() + ").",
+                    lockInsp, null);
+        }
+        if (!lockInsp.isActiveLock()) {
+            return new ForceUnlockPreflight(ForceUnlockPreflight.Status.BLOCKED,
+                    "Cannot Force Unlock because cluster.lock could not be read or parsed safely: "
+                            + lockInsp.detailMessage(),
+                    lockInsp, null);
+        }
+
+        CloudGenerationResult manifest = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+        if (manifest.status() != CloudGenerationResult.Status.OK) {
+            return new ForceUnlockPreflight(ForceUnlockPreflight.Status.BLOCKED,
+                    "Cannot Force Unlock because manifest.json could not be read or parsed safely: "
+                            + manifest.detailMessage(),
+                    lockInsp, manifest);
+        }
+
+        return new ForceUnlockPreflight(ForceUnlockPreflight.Status.READY,
+                "Cloud lock and manifest verified for guarded Force Unlock.",
+                lockInsp, manifest);
+    }
+
+    /**
+     * Step 2 of Guarded Force Unlock (post-operator-confirmation): re-reads BOTH {@code cluster.lock}
+     * and {@code manifest.json}, aborts if either became unreadable or changed since preflight,
+     * and only then writes and read-back-verifies the tombstone.
+     */
+    public static ForceUnlockExecutionResult executeGuardedForceUnlock(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            ForceUnlockPreflight expected
+    ) {
+        if (expected == null || expected.status() != ForceUnlockPreflight.Status.READY) {
+            return new ForceUnlockExecutionResult(false, false, false,
+                    "Invalid Force Unlock preflight state.", expected);
+        }
+        ForceUnlockPreflight recheck = prepareForceUnlock(rootDir, rclone, b2Target);
+        if (recheck.status() == ForceUnlockPreflight.Status.ALREADY_FREE) {
+            return new ForceUnlockExecutionResult(false, true, false,
+                    recheck.detailMessage(), recheck);
+        }
+        if (recheck.status() != ForceUnlockPreflight.Status.READY) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.revalidation_failed",
+                    "reason=" + RuntimeLogger.quoteRuntimeLogField(recheck.detailMessage()));
+            return new ForceUnlockExecutionResult(false, false, true,
+                    "Revalidation before tombstone write failed: " + recheck.detailMessage(), recheck);
+        }
+
+        CloudLockInspection prevLock = expected.lockInspection();
+        CloudLockInspection nowLock = recheck.lockInspection();
+        CloudGenerationResult prevMan = expected.manifestResult();
+        CloudGenerationResult nowMan = recheck.manifestResult();
+
+        boolean lockSame = Objects.equals(prevLock.lockId(), nowLock.lockId())
+                && Objects.equals(prevLock.host(), nowLock.host())
+                && prevLock.emergency() == nowLock.emergency()
+                && Objects.equals(prevLock.quotaResetAt(), nowLock.quotaResetAt());
+        boolean manifestSame = prevMan.generation() == nowMan.generation()
+                && prevMan.incrementalGen() == nowMan.incrementalGen()
+                && Objects.equals(prevMan.lastSaveTimestamp(), nowMan.lastSaveTimestamp())
+                && Objects.equals(prevMan.timestamp(), nowMan.timestamp());
+        if (!lockSame || !manifestSame) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "lock.force_unlock.changed_during_confirm",
+                    "prevLockId=" + ClusterUtils.shortLockId(prevLock.lockId())
+                            + ", nowLockId=" + ClusterUtils.shortLockId(nowLock.lockId())
+                            + ", prevTuple=" + prevMan.worldTuple().format()
+                            + ", nowTuple=" + nowMan.worldTuple().format());
+            return new ForceUnlockExecutionResult(false, false, true,
+                    "Cloud lock or manifest changed while awaiting confirmation. Force Unlock aborted so you can inspect the updated state.",
+                    recheck);
+        }
+
+        boolean ok = forceReleaseCloudLock(rootDir, rclone, b2Target);
+        return new ForceUnlockExecutionResult(ok, false, false,
+                ok ? "Cloud lock forcefully released and verified." : "Failed to write or verify Force Unlock tombstone.",
+                recheck);
     }
 
     public static boolean forceReleaseCloudLock(Path rootDir, String rclone, String b2Target) {
@@ -882,21 +941,23 @@ public final class CloudLockManager {
             System.err.println("[STALE-HOST GUARD] Refusing unowned heartbeat write without valid lock ID.");
             return new CommandResult(1, "", "Unowned heartbeat write rejected.");
         }
-        String lockJson = String.format("{\"host\":\"%s\",\"lock_id\":\"%s\",\"released\":false,\"timestamp\":\"%s\"}",
-                host, lockId, DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
+        return writeCloudLockPayload(rootDir, rclone, b2Target, host, lockId);
+    }
+
+    private static CommandResult writeCloudLockPayload(Path rootDir, String rclone, String b2Target, String host, String lockId) {
+        String lockJson = String.format(
+                "{\"host\":\"%s\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                ClusterUtils.escapeJsonString(host != null ? host : "UnknownHost"),
+                ClusterUtils.escapeJsonString(lockId),
+                DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
         return ProcessRunner.runCommandWithInput(15, lockJson, rootDir, rclone, "rcat", b2Target + "/cluster.lock", "--s3-no-head", "--s3-no-head-object");
     }
 
     /**
-     * Executes a verified heartbeat cycle for the active hosting lease.
-     * Enforces that:
-     * 1. Lease is not already LOST.
-     * 2. Remote lock is read and strictly verified to still match our active lock ID.
-     * 3. An interleaved or foreign lock immediately transitions the lease to LOST and triggers fail-stop.
-     * 4. Heartbeat write is executed and then verified via read-back.
-     * 5. Only upon successful verification is the lease deadline refreshed.
-     * 6. Transient network/read errors do NOT immediately mark LOST if within the lease safety window,
-     *    but once the monotonic deadline elapses, fail-stop is triggered permanently.
+     * Lightweight liveness check & heartbeat refresh for an already-running hosting session.
+     * Tolerates transient network/quota errors without stopping PaperMC/Playit (marking cloud
+     * ownership unverified and pausing cloud pushes), while immediately fail-stopping on Force Unlock
+     * ({@code released: true} or foreign {@code lock_id}) or missing/malformed lock payloads.
      */
     public static boolean renewHostingLease(Path rootDir, String rclone, String b2Target, String host) {
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "heartbeat.verify.begin",
@@ -915,9 +976,12 @@ public final class CloudLockManager {
     private static boolean renewHostingLeaseInternal(Path rootDir, String rclone, String b2Target, String host) {
         CloudLockLease session = currentSession;
         if (session == null) {
-            // If no lease object, check legacy activeLockId fallback
             if (activeLockId == null || activeLockId.isEmpty()) {
                 System.err.println("[SAFETY GUARD] No active hosting session or lock ID to renew.");
+                return false;
+            }
+            OwnershipVerification check = verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, activeLockId, false);
+            if (check != OwnershipVerification.VERIFIED) {
                 return false;
             }
             CommandResult res = writeCloudHeartbeat(rootDir, rclone, b2Target, host, activeLockId);
@@ -925,134 +989,71 @@ public final class CloudLockManager {
         }
 
         if (session.getState() == LeaseState.LOST) {
-            System.err.println("[STALE-HOST GUARD] Cannot renew lease: Session is permanently LOST.");
-            return false;
-        }
-
-        // Check if deadline already elapsed locally
-        if (!session.isLeaseValid()) {
-            triggerFailStop(rootDir, "Local lease deadline elapsed prior to heartbeat cycle.");
+            System.err.println("[STALE-HOST GUARD] Cannot renew lock: Session was already superseded.");
             return false;
         }
 
         String ourLockId = session.getLockId();
 
-        // Step 1: Pre-renewal remote verification
-        CommandResult catRes = readCloudLock(rootDir, rclone, b2Target);
-        if (catRes.exitCode() == 0) {
-            String out = catRes.stdout() != null ? catRes.stdout().trim() : "";
-            if (out.isEmpty()) {
-                triggerFailStop(rootDir, "Cloud lock object is empty during heartbeat check.");
-                return false;
-            }
-            MiniJson.JsonObject obj;
-            try {
-                obj = MiniJson.parseObjectStrict(out);
-            } catch (Exception e) {
-                triggerFailStop(rootDir, "Cloud lock object is malformed JSON during heartbeat check.");
-                return false;
-            }
-
-            if (!obj.has("lock_id") || !obj.has("released") || !obj.has("host") || !obj.has("timestamp")) {
-                triggerFailStop(rootDir, "Cloud lock object missing mandatory schema fields during heartbeat check.");
-                return false;
-            }
-
-            boolean released;
-            try {
-                released = obj.getStrictBoolean("released");
-                Instant.parse(obj.getString("timestamp"));
-            } catch (Exception pe) {
-                triggerFailStop(rootDir, "Cloud lock 'released' or 'timestamp' field is malformed JSON.");
-                return false;
-            }
-            String remoteLockId = obj.getString("lock_id");
-            String remoteHost = obj.getString("host");
-
-            if (released) {
-                triggerFailStop(rootDir, "Cloud lock has been marked released by an external process.");
-                return false;
-            }
-
-            // Strict ownership check: lock ID must match our lease
-            if (remoteLockId == null || !ourLockId.equals(remoteLockId) || remoteHost == null || remoteHost.trim().isEmpty()) {
-                triggerFailStop(rootDir, String.format("Cloud lock owned by foreign lock ID '%s' (ours: '%s', host: '%s')",
-                        remoteLockId, ourLockId, remoteHost));
-                return false;
-            }
-        } else {
-            if (isExplicitNotFound(catRes)) {
-                triggerFailStop(rootDir, "Cloud lock object was deleted/missing from cloud storage.");
-                return false;
-            }
-            // Transient cloud/network error during read: do not renew deadline, check if deadline exceeded
-            System.err.println("[WARN] Heartbeat pre-check read failed: " + catRes.stderr());
-            if (!session.isLeaseValid()) {
-                triggerFailStop(rootDir, "Lease deadline elapsed during cloud read failure: " + catRes.stderr());
-                return false;
-            }
+        // Step 1: Liveness pre-check (1 Class C/B read)
+        CloudLockInspection preCheck = inspectCloudLock(rootDir, rclone, b2Target);
+        if (preCheck.status() == CloudLockInspection.Status.TRANSIENT_ERROR) {
+            session.markOwnershipUnverified(preCheck.detailMessage());
+            System.err.println("[Heartbeat] Cloud unreachable (holding local state): " + preCheck.detailMessage());
+            return false;
+        }
+        if (preCheck.status() == CloudLockInspection.Status.NOT_FOUND) {
+            triggerFailStop(rootDir, "Cloud lock object was deleted/missing from cloud storage.");
+            return false;
+        }
+        if (preCheck.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+            triggerFailStop(rootDir, "Cloud lock object invalid during liveness check: " + preCheck.detailMessage());
+            return false;
+        }
+        if (preCheck.status() == CloudLockInspection.Status.RELEASED) {
+            triggerFailStop(rootDir, "Cloud lock was Force-Unlocked (released=true) by an external process.");
+            return false;
+        }
+        if (preCheck.status() != CloudLockInspection.Status.ACTIVE_NORMAL
+                || !ourLockId.equals(preCheck.lockId()) || preCheck.host().trim().isEmpty()) {
+            triggerFailStop(rootDir, String.format("Cloud lock owned by foreign lock ID '%s' (ours: '%s', host: '%s')",
+                    preCheck.lockId(), ourLockId, preCheck.host()));
             return false;
         }
 
-        // Step 2: Write refreshed heartbeat
+        // Step 2: Refresh heartbeat timestamp
         CommandResult writeRes = writeCloudHeartbeat(rootDir, rclone, b2Target, host, ourLockId);
         if (writeRes.exitCode() != 0) {
-            System.err.println("[WARN] Heartbeat write failed (Code " + writeRes.exitCode() + "): " + writeRes.stderr());
-            if (!session.isLeaseValid()) {
-                triggerFailStop(rootDir, "Lease deadline elapsed following heartbeat write failure.");
-            }
+            session.markOwnershipUnverified("Heartbeat write failed: " + writeRes.stderr());
+            System.err.println("[Heartbeat] Cloud unreachable on write (holding local state, Code "
+                    + writeRes.exitCode() + "): " + writeRes.stderr());
             return false;
         }
 
         // Step 3: Authoritative read-back verification
-        CommandResult verifyRes = readCloudLock(rootDir, rclone, b2Target);
-        if (verifyRes.exitCode() != 0 || verifyRes.stdout() == null || verifyRes.stdout().trim().isEmpty()) {
-            System.err.println("[WARN] Heartbeat read-back verification failed: " + verifyRes.stderr());
-            if (!session.isLeaseValid()) {
-                triggerFailStop(rootDir, "Lease deadline elapsed during read-back verification failure.");
-            }
+        CloudLockInspection verifyInsp = inspectCloudLock(rootDir, rclone, b2Target);
+        if (verifyInsp.status() == CloudLockInspection.Status.TRANSIENT_ERROR) {
+            session.markOwnershipUnverified("Heartbeat read-back transient failure: " + verifyInsp.detailMessage());
+            System.err.println("[Heartbeat] Cloud unreachable during read-back (holding local state): "
+                    + verifyInsp.detailMessage());
+            return false;
+        }
+        if (verifyInsp.status() == CloudLockInspection.Status.NOT_FOUND
+                || verifyInsp.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+            triggerFailStop(rootDir, "Heartbeat read-back returned invalid/missing lock: " + verifyInsp.detailMessage());
+            return false;
+        }
+        if (verifyInsp.status() != CloudLockInspection.Status.ACTIVE_NORMAL
+                || !ourLockId.equals(verifyInsp.lockId()) || verifyInsp.host().trim().isEmpty()) {
+            triggerFailStop(rootDir, String.format("Heartbeat was superseded/clobbered (remote ID: '%s', host: '%s', released: %b)",
+                    verifyInsp.lockId(), verifyInsp.host(), verifyInsp.released()));
             return false;
         }
 
-        MiniJson.JsonObject vObj;
-        try {
-            vObj = MiniJson.parseObjectStrict(verifyRes.stdout());
-        } catch (Exception e) {
-            triggerFailStop(rootDir, "Heartbeat read-back returned corrupt JSON.");
-            return false;
-        }
-
-        if (!vObj.has("lock_id") || !vObj.has("host") || !vObj.has("timestamp") || !vObj.has("released")) {
-            triggerFailStop(rootDir, "Heartbeat read-back lacks mandatory lock fields.");
-            return false;
-        }
-
-        boolean vReleased;
-        try {
-            vReleased = vObj.getStrictBoolean("released");
-            Instant.parse(vObj.getString("timestamp"));
-        } catch (Exception pe) {
-            triggerFailStop(rootDir, "Heartbeat read-back has malformed lock fields.");
-            return false;
-        }
-
-        String vLockId = vObj.getString("lock_id");
-        String vHost = vObj.getString("host");
-        if (vReleased || !ourLockId.equals(vLockId) || vHost.trim().isEmpty()) {
-            triggerFailStop(rootDir, String.format("Heartbeat was clobbered by competing write (remote ID: '%s', host: '%s', released: %b)",
-                    vLockId, vHost, vReleased));
-            return false;
-        }
-
-        // Successfully verified ownership
-        boolean updated = session.updateVerifiedHeartbeat();
-        if (updated) {
-            System.out.println("[Heartbeat] Verified ownership & extended lease for lock ID: " + ourLockId.substring(0, Math.min(8, ourLockId.length())));
-            return true;
-        } else {
-            triggerFailStop(rootDir, "Lease deadline expired before verified heartbeat could be recorded.");
-            return false;
-        }
+        session.updateVerifiedHeartbeat();
+        System.out.println("[Heartbeat] Verified ownership for persistent lock ID: "
+                + ourLockId.substring(0, Math.min(8, ourLockId.length())));
+        return true;
     }
 
     private static boolean reportCloudLockDecision(Path rootDir, String inspectionId,
