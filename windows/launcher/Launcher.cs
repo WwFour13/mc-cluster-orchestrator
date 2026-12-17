@@ -169,31 +169,35 @@ namespace MinecraftCluster
             string preferredName = preferConsole ? "java.exe" : "javaw.exe";
             string fallbackName = preferConsole ? "javaw.exe" : "java.exe";
 
+            // Prefer Java 25+ across all locations so users with Java 21 earlier on PATH
+            // boot directly under Java 25 once installed; fall back to 21+ otherwise.
+            string java25 = FindJavaWithMinVersion(preferredName, fallbackName, 25);
+            if (!string.IsNullOrEmpty(java25)) return java25;
+
+            return FindJavaWithMinVersion(preferredName, fallbackName, 21);
+        }
+
+        private static string FindJavaWithMinVersion(string preferredName, string fallbackName, int minimumMajor)
+        {
+            string[] exeNames = new string[] { preferredName, fallbackName };
+
             // 1. Probe PATH
             string pathEnv = Environment.GetEnvironmentVariable("PATH");
             if (!string.IsNullOrEmpty(pathEnv))
             {
                 string[] dirs = pathEnv.Split(Path.PathSeparator);
-                foreach (string dir in dirs)
+                foreach (string exeName in exeNames)
                 {
-                    if (string.IsNullOrEmpty(dir)) continue;
-                    try
+                    foreach (string dir in dirs)
                     {
-                        string candidate = Path.Combine(dir.Trim(), preferredName);
-                        if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
+                        if (string.IsNullOrEmpty(dir)) continue;
+                        try
+                        {
+                            string candidate = Path.Combine(dir.Trim(), exeName);
+                            if (File.Exists(candidate) && IsJavaAtLeast(candidate, minimumMajor)) return candidate;
+                        }
+                        catch { }
                     }
-                    catch { }
-                }
-
-                foreach (string dir in dirs)
-                {
-                    if (string.IsNullOrEmpty(dir)) continue;
-                    try
-                    {
-                        string candidate = Path.Combine(dir.Trim(), fallbackName);
-                        if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
-                    }
-                    catch { }
                 }
             }
 
@@ -201,34 +205,37 @@ namespace MinecraftCluster
             string javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
             if (!string.IsNullOrEmpty(javaHome))
             {
-                string candidate = Path.Combine(javaHome, "bin", preferredName);
-                if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
-                candidate = Path.Combine(javaHome, "bin", fallbackName);
-                if (File.Exists(candidate) && IsJavaAtLeast(candidate, 21)) return candidate;
+                foreach (string exeName in exeNames)
+                {
+                    string candidate = Path.Combine(javaHome, "bin", exeName);
+                    if (File.Exists(candidate) && IsJavaAtLeast(candidate, minimumMajor)) return candidate;
+                }
             }
 
-            // 3. Probe common Windows JDK install locations
+            // 3. Probe common Windows JDK/JRE install locations
             string[] commonRoots = new string[]
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Adoptium"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft")
             };
 
             foreach (string root in commonRoots)
             {
-                if (Directory.Exists(root))
+                if (!Directory.Exists(root)) continue;
+                try
                 {
-                    try
+                    foreach (string subDir in Directory.GetDirectories(root))
                     {
-                        foreach (string subDir in Directory.GetDirectories(root))
+                        foreach (string exeName in exeNames)
                         {
-                            string binPath = Path.Combine(subDir, "bin", preferredName);
-                            if (File.Exists(binPath) && IsJavaAtLeast(binPath, 21)) return binPath;
+                            string binPath = Path.Combine(subDir, "bin", exeName);
+                            if (File.Exists(binPath) && IsJavaAtLeast(binPath, minimumMajor)) return binPath;
                         }
                     }
-                    catch { }
                 }
+                catch { }
             }
 
             return null;
