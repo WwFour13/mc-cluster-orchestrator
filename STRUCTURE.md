@@ -45,11 +45,13 @@ Default paths: `%LOCALAPPDATA%\MinecraftCluster\` (Windows installer), `~/minecr
 
 ---
 
-## 2. Global Cluster Registry (`~/.minecraft-cluster/`)
+## 2. Global Cluster Registry & Logs (`~/.minecraft-cluster/`)
 
-| File | Fallback Location | Exact Schema / Contents |
+| File | Fallback / Override | Exact Schema / Contents |
 | :--- | :--- | :--- |
 | `clusters.json` | `<workspace>/clusters.json` (only if `~/.minecraft-cluster/` cannot be created) | JSON containing `activeClusterId`, `storageRoot` (`~/MinecraftClusters`), and `clusters[]` (`id`, `name`, `path`, `bucket`, `domain`, `lastActive`) |
+| `logs/cluster-orchestrator.log[.1-.4]` | Override via `-Dcluster.logs.dir=<path>` | Global host-wide infrastructure event history (launch blocks, exact cloud lock payloads/decisions, lock transitions, heartbeats, pull/push, Playit telemetry, cluster switches tagged by `cluster=<name>`, fail-stop and shutdown outcomes); rotates at 2 MB; contains host names and full lock IDs, so share privately |
+| `logs/test-<yyyyMMdd_HHmmss>-<slug>.log` | Override via `-Dcluster.logs.dir=<path>` | Optional isolated break-testing transcript toggled from Cluster Admin **Start Test Log** / **Stop Test Log** (**Open Logs** opens this directory) |
 
 ---
 
@@ -91,8 +93,7 @@ Every file below matches `ALLOWED_FILTER_INCLUDES` in `SyncFilterValidator.java`
 | `.emergency_host.json` | Legacy pre-v2.2.0 marker | Migrated automatically into `.cluster_session` (`emergency_mode`, `quota_reset_at`, `active_lock_id`, `unpushed_changes`) |
 | `.lost_host_recovery.json` | Legacy pre-v2.2.0 divergent marker | Migrated/routed via Case C recovery (`superseded_by_force_unlock`, `unpushed_changes`), cleared only after chosen recovery completes |
 | `backups/recovery-world-<UTC_ts>-<8hex>/` | `preserveLocalWorldAsRecovery` | Quarantined local `world/` copy taken before recovery pull |
-| `logs/latest.log` | Minecraft/Paper process output | Excluded from B2 and Co-Host ZIPs |
-| `~/.minecraft-cluster/logs/cluster-orchestrator.log[.1-.4]` | Global host-wide infrastructure event history (launch blocks, exact cloud lock payloads/decisions, lock transitions, heartbeats, pull/push, Playit telemetry, cluster switches, fail-stop and shutdown outcomes tagged by `cluster=<name>`); rotates at 2 MB | Stored outside individual server directories alongside `clusters.json`; contains host names and full lock IDs, so share privately |
+| `logs/latest.log` | Minecraft/Paper process output | Excluded from B2 and Co-Host ZIPs (orchestrator logs live in `~/.minecraft-cluster/logs/`, not inside cluster workspaces) |
 | `cache/**`, `crash-reports/**`, `.paper/**`, `libraries/**`, `versions/**` | PaperMC / JVM runtime caches | Excluded from B2 and Co-Host ZIPs |
 | `*.tmp`, `*.log`, `*.update`, `.rclone-tmp*`, `*.zip`, `*.tar*`, `*.7z`, `*.rar`, `cohost-files*`, `*-cohost-files*`, `*.exe`, `*.lnk`, `*.bat`, `*.sh`, `*.command`, `*.ps1`, `/backups/**`, `/tools/**` | Transient files, archives, executables, wrappers | Hard-excluded by filters + `--exclude` CLI flags |
 | `/plugins/*playit*`, `/plugins/playit-gg/**` | Legacy Playit Bukkit plugin artifacts | Purged before launch (`purgeLegacyPlayitPlugin`) and excluded everywhere |
