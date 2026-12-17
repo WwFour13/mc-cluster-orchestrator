@@ -28,6 +28,8 @@ public class TestRuntimeLogging {
     public static void main(String[] args) throws Exception {
         Path tempRoot1 = Files.createTempDirectory("test-runtime-logging-1");
         Path tempRoot2 = Files.createTempDirectory("test-runtime-logging-2");
+        Path centralLogsDir = Files.createTempDirectory("test-runtime-central-logs");
+        RuntimeLogger.setLogDirectoryOverrideForTesting(centralLogsDir);
         try {
             // 1. Readable timestamp, Big startup banner deduplication, and Medium session divider
             RuntimeLogger.configureRuntimeLogging(tempRoot1);
@@ -35,7 +37,7 @@ public class TestRuntimeLogging {
             RuntimeLogger.logRuntimeEvent(tempRoot1, "INFO", "application.start.requested",
                     "source=gui, localServerRunning=false");
 
-            Path mainLog1 = tempRoot1.resolve("logs").resolve("cluster-orchestrator.log");
+            Path mainLog1 = RuntimeLogger.getMainLogFile();
             String initialContent = Files.readString(mainLog1);
             if (!READABLE_TS_PATTERN.matcher(initialContent).find()) {
                 throw new AssertionError("Expected readable local timestamp in cluster-orchestrator.log:\n" + initialContent);
@@ -44,16 +46,20 @@ public class TestRuntimeLogging {
                 throw new AssertionError("Duplicate configureRuntimeLogging() on same root should emit 1 startup banner:\n" + initialContent);
             }
             if (!initialContent.contains("--- [SESSION START] attempt=")
-                    || !initialContent.contains("[application.start.requested]")) {
-                throw new AssertionError("Expected compact [SESSION START] divider before application.start.requested:\n" + initialContent);
+                    || !initialContent.contains("[application.start.requested]")
+                    || !initialContent.contains("cluster=" + tempRoot1.getFileName())) {
+                throw new AssertionError("Expected compact [SESSION START] divider and cluster tag before application.start.requested:\n" + initialContent);
             }
-            System.out.println("  [PASS] Readable timestamp, deduplicated startup banner, and session divider verified.");
+            if (Files.exists(tempRoot1.resolve("logs"))) {
+                throw new AssertionError("Server workspace should not receive orchestrator logs/: " + tempRoot1.resolve("logs"));
+            }
+            System.out.println("  [PASS] Readable timestamp, centralized location, deduplicated startup banner, and session divider verified.");
 
             // 2. Start dedicated titled test log (including path-traversal/special character sanitization)
             Path testLog = RuntimeLogger.startTestLog(tempRoot1, "../../Race #1: Simultaneous Start?!");
-            Path logsDir1 = tempRoot1.resolve("logs").normalize();
+            Path logsDir1 = centralLogsDir.toAbsolutePath().normalize();
             if (testLog == null || !testLog.normalize().getParent().equals(logsDir1)) {
-                throw new AssertionError("Test log path must stay strictly inside logs/: " + testLog);
+                throw new AssertionError("Test log path must stay strictly inside central logs directory: " + testLog);
             }
             String testFileName = testLog.getFileName().toString();
             if (!testFileName.startsWith("test-") || !testFileName.endsWith(".log") || testFileName.contains("..")) {
@@ -93,22 +99,30 @@ public class TestRuntimeLogging {
             if (!mainAfterEnd.contains("[test.log.ended]") || !mainAfterEnd.contains("[post.test.event]")) {
                 throw new AssertionError("Regular log should record test.log.ended and resume normal events:\n" + mainAfterEnd);
             }
-            System.out.println("  [PASS] endTestLog() wrote closing banner and resumed regular cluster-orchestrator.log.");
+            System.out.println("  [PASS] endTestLog() wrote closing banner and resumed central cluster-orchestrator.log.");
 
-            // 4. Switching cluster root auto-ends active test log cleanly
+            // 4. Switching cluster keeps central log & active test log intact, logging [cluster.switched]
             Path secondTestLog = RuntimeLogger.startTestLog(tempRoot1, "Switch Cluster Test");
             RuntimeLogger.configureRuntimeLogging(tempRoot2);
-            if (RuntimeLogger.isTestLogActive()) {
-                throw new AssertionError("Switching cluster root should automatically end any active test log.");
+            if (!RuntimeLogger.isTestLogActive()) {
+                throw new AssertionError("Switching cluster workspace in central logging mode should preserve active test log.");
             }
-            String switchedOutTestContent = Files.readString(secondTestLog);
-            if (!switchedOutTestContent.contains("=== [TEST LOG ENDED]")) {
-                throw new AssertionError("Auto-ended test log on cluster switch should still receive footer banner.");
+            String switchedTestContent = Files.readString(secondTestLog);
+            if (!switchedTestContent.contains("[cluster.switched]")
+                    || !switchedTestContent.contains("cluster=" + tempRoot2.getFileName())) {
+                throw new AssertionError("Expected [cluster.switched] event with cluster tag in active test log:\n" + switchedTestContent);
             }
-            if (!Files.exists(tempRoot2.resolve("logs").resolve("cluster-orchestrator.log"))) {
-                throw new AssertionError("New cluster root should receive its own startup log.");
+            if (Files.exists(tempRoot2.resolve("logs"))) {
+                throw new AssertionError("Switched cluster workspace should not receive its own orchestrator log folder.");
             }
-            System.out.println("  [PASS] Switching cluster root cleanly ends prior test log and initializes new log.");
+            RuntimeLogger.endTestLog(tempRoot2);
+            RuntimeLogger.configureRuntimeLogging(tempRoot1);
+            String centralAfterSwitch = Files.readString(mainLog1);
+            if (countOccurrences(centralAfterSwitch, "=== [ORCHESTRATOR STARTUP]") != 1
+                    || !centralAfterSwitch.contains("[cluster.switched]")) {
+                throw new AssertionError("Central log should keep single startup banner and record cluster.switched:\n" + centralAfterSwitch);
+            }
+            System.out.println("  [PASS] Switching cluster workspace preserves unified test log and records [cluster.switched].");
 
             // 5. Verify test.log.context, manifest.read.*, lock.emergency.*, and emergency.mode.* telemetry
             MockRcloneHarness.setup();
@@ -231,7 +245,8 @@ public class TestRuntimeLogging {
 
             System.out.println("TestRuntimeLogging: ALL ASSERTIONS PASSED (100% SUCCESS)");
         } finally {
-            RuntimeLogger.endTestLog(null);
+            RuntimeLogger.setLogDirectoryOverrideForTesting(null);
+            deleteDirectoryRecursively(centralLogsDir);
             deleteDirectoryRecursively(tempRoot1);
             deleteDirectoryRecursively(tempRoot2);
         }

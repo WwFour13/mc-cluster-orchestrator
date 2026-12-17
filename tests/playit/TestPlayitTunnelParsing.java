@@ -4,6 +4,7 @@ import com.cluster.ui.ClusterStatusPoller;
 import com.cluster.ui.GuiContext;
 import com.cluster.ui.panel.DashboardPanel;
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.RuntimeLogger;
 
 import javax.swing.SwingUtilities;
 import java.awt.GraphicsEnvironment;
@@ -275,10 +276,12 @@ public class TestPlayitTunnelParsing {
                     "Actionable control/tunnel warnings must continue to be logged");
 
             Path playitLogCluster = Files.createDirectories(tempDir.resolve("playit-log-cluster"));
+            Path orchLogsDir = tempDir.resolve("orchestrator-logs");
+            RuntimeLogger.setLogDirectoryOverrideForTesting(orchLogsDir);
             for (String noisyLine : benignLines) {
                 PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter, noisyLine);
             }
-            Path orchLog = playitLogCluster.resolve("logs").resolve("cluster-orchestrator.log");
+            Path orchLog = orchLogsDir.resolve("cluster-orchestrator.log");
             assertTrue(!Files.exists(orchLog),
                     "Benign Playit telemetry must not pollute cluster-orchestrator.log");
             PlayitService.logPlayitOutputLine(playitLogCluster, sFlagFilter, "WARN agent token: super-secret-playit-token");
@@ -289,6 +292,8 @@ public class TestPlayitTunnelParsing {
                     "Sensitive Playit warnings must be redacted in cluster-orchestrator.log");
             assertTrue(orchContent.contains("control session expired, retrying"),
                     "Real Playit warnings must still be recorded in cluster-orchestrator.log");
+            assertTrue(!Files.exists(playitLogCluster.resolve("logs")),
+                    "Playit logs must stay in centralized orchestrator logs dir, not per-server workspace");
 
             System.out.println("TestPlayitTunnelParsing: ALL ASSERTIONS PASSED (100% SUCCESS)");
 
@@ -297,6 +302,7 @@ public class TestPlayitTunnelParsing {
             t.printStackTrace();
             System.exit(1);
         } finally {
+            RuntimeLogger.setLogDirectoryOverrideForTesting(null);
             safeDeleteDir(tempDir);
         }
     }

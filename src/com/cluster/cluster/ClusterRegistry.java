@@ -62,10 +62,16 @@ public class ClusterRegistry {
         }
     }
 
+    /** Returns the global orchestrator configuration directory ({@code ~/.minecraft-cluster}). */
+    public static Path resolveGlobalConfigDirectory() {
+        String userHome = System.getProperty("user.home", "");
+        return Paths.get(userHome, ".minecraft-cluster").toAbsolutePath().normalize();
+    }
+
     private ClusterRegistry(Path fallbackRoot) {
         // Resolve ~/.minecraft-cluster/clusters.json
         String userHome = System.getProperty("user.home", "");
-        Path configDir = Paths.get(userHome, ".minecraft-cluster");
+        Path configDir = resolveGlobalConfigDirectory();
         try {
             if (!Files.exists(configDir)) {
                 Files.createDirectories(configDir);
@@ -249,8 +255,7 @@ public class ClusterRegistry {
             return paths;
         }
         try {
-            String userHome = System.getProperty("user.home", "");
-            Path regFile = Paths.get(userHome, ".minecraft-cluster", "clusters.json");
+            Path regFile = resolveGlobalConfigDirectory().resolve("clusters.json");
             if (Files.isRegularFile(regFile)) {
                 String content = Files.readString(regFile);
                 for (ClusterProfile cp : parseClusterProfiles(content)) {

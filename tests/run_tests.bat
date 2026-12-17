@@ -33,6 +33,8 @@ echo.
 
 set PASSED_COUNT=0
 set FAILED_COUNT=0
+set "TEST_LOGS_DIR=%TEMP%\mc_cluster_test_logs_%RANDOM%"
+if not exist "%TEST_LOGS_DIR%" mkdir "%TEST_LOGS_DIR%"
 
 echo [DOMAIN 1] Local Offline, Packaging and Lifecycle Tests (tests/local/)
 echo --------------------------------------------------------------------------------
@@ -62,6 +64,8 @@ call :run_test TestFailClosedLockRetention "Fail-Closed Lock Retention and Teard
 call :run_test TestDirectQuotaProtection "Direct Quota Protection and Egress Guard"
 call :run_test TestDirectLockProtocol "Direct Lock Protocol and Distributed Quiescence"
 call :run_test TestStaleHostLifecycle "Stale-Host Fail-Stop and Lease Lifecycle Invariants"
+call :run_test TestPersistentRecoveryProtocol "Persistent Recovery, Migration, Force Unlock and Version Gate"
+call :run_test TestOutageAndFlushInvariants "Outage Resilience, Paper Flush Sync and Process Safety Guards"
 
 echo.
 echo [DOMAIN 3] Playit Anycast Tunnel Resolution Tests (tests/playit/)
@@ -72,13 +76,14 @@ echo.
 echo ================================================================================
 echo                            TEST SCOREBOARD
 echo ================================================================================
-echo Total Test Suites Executed : 23
+echo Total Test Suites Executed : 25
 echo Passed                     : !PASSED_COUNT!
 echo Failed                     : !FAILED_COUNT!
 echo.
 
+if exist "%TEST_LOGS_DIR%" rd /s /q "%TEST_LOGS_DIR%"
 if !FAILED_COUNT! equ 0 (
-    echo [STATUS] ALL 23 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
+    echo [STATUS] ALL 25 DOMAIN UNIT TESTS PASSED WITH 100%% SUCCESS.
     echo ================================================================================
     if "%DO_PAUSE%"=="1" pause
     exit /b 0
@@ -92,7 +97,7 @@ if !FAILED_COUNT! equ 0 (
 :run_test
 set TEST_CLASS=%1
 set TEST_NAME=%~2
-java -cp "tests\bin" %TEST_CLASS%
+java -Dcluster.logs.dir="%TEST_LOGS_DIR%" -cp "tests\bin" %TEST_CLASS%
 if !ERRORLEVEL! equ 0 (
     set /a PASSED_COUNT+=1
 ) else (
