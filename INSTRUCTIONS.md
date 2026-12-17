@@ -148,12 +148,13 @@ If another co-host is actively hosting the server and you need them to hand over
 
 ---
 
-### Releasing a Stuck Cloud Lock (Emergency)
-If a co-host suffers a power blackout, blue screen of death, or unexpected hard crash, the cloud lock might remain marked as active.
+### Releasing a Stuck Cloud Lock (Force Unlock) & Offline Recovery
+If a co-host suffers a power blackout, blue screen of death, unexpected hard crash, or loses internet during shutdown:
 
-1. The orchestrator will automatically auto-reclaim the lock after 10 minutes of stale heartbeat silence.
-2. To unlock immediately, go to **[ 🛡️ Cluster Admin ]** and click **`🔓 EMERGENCY FORCE UNLOCK`** (Amber Button).
-3. Confirm the prompt to safely clear both the local lock and the distributed cloud lock on Backblaze B2.
+1. **Offline / Outage Resilience**: An already-running host rides through temporary internet/B2 outages. If you stop while offline, your local progress stays safely marked unpushed in `.cluster_session` and your cloud lock remains held until you click **`Push & Unlock Cluster`** or **`Start / Resume Hosting`** once B2 is reachable again.
+2. **Persistent Locks (No Auto-Reclaim)**: Cloud locks never expire automatically on a timer. If a host crashed and left the cluster locked, confirm the previous host's PC/Playit process is completely closed, then go to **[ 🛡️ Cluster Admin ]** and click **`🔓 FORCE UNLOCK`** (or **`unlock`** in CLI).
+3. **Safety Preflight**: Force Unlock refuses to run if the server/Playit tunnel still responds to a live ping, and displays the lock holder's name and the age of the last confirmed cloud save (`manifest.json`) before asking you to confirm.
+4. **Recovering a Force-Unlocked Host**: When the old host later restarts and sees its local save was superseded, it will either quarantine `world/` and pull the newer cloud world (**`Stash Local Save & Pull Cloud`**) or, if no other host advanced the cloud `(generation, incremental_gen)` tuple, allow resuming the local save under a newly acquired lock (**`Resume This Local Save`**).
 
 ---
 
@@ -188,6 +189,7 @@ For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `M
 | `java -jar MinecraftCluster.jar pull` | Pulls the latest world generation from Backblaze B2 with anti-collision checks. |
 | `java -jar MinecraftCluster.jar push` | Flushes local world saves, increments the generation counter, and syncs to B2. |
 | `java -jar MinecraftCluster.jar publish-update` | Uploads plugins, runtime assets, configs, and the latest orchestrator to `/dist`. |
+| `java -jar MinecraftCluster.jar publish-version-gate` | Updates `min_orchestrator_version` in cloud `manifest.json` without bumping world generation. |
 | `java -jar MinecraftCluster.jar push-launcher` | Uploads the standalone `MinecraftCluster.jar` to B2 for co-host auto-updating. |
 | `java -jar MinecraftCluster.jar install-tools` | Downloads and SHA-256 verifies missing `rclone` (`v1.75.2`) and attempts `playit` (`v0.15.26`) in `bin/`. Rclone failure stops setup; Playit failure is non-fatal and prints manual installation instructions. |
 | `java -jar MinecraftCluster.jar cleanup` | Executes an immediate cloud storage sweep, purging dead historical chunk revisions. |
@@ -198,9 +200,9 @@ For advanced users, headless Linux VPS hosting, or automated CI/CD pipelines, `M
 
 ### Finding Orchestrator Runtime Logs
 
-The orchestrator writes its own infrastructure history to `logs/cluster-orchestrator.log` inside the active cluster workspace. It records launch requests and abort reasons, lock reads and decisions, exact escaped cloud lock payloads, candidate publication/quiescence/read-back, lock release verification, heartbeat checks, world pull/push results, incremental checkpoints, fail-stop reasons, and shutdown outcomes. Minecraft/Paper output remains in `logs/latest.log`; these are separate files. The orchestrator log rotates at 2 MB and keeps four older files (`cluster-orchestrator.log.1` through `.4`).
+The orchestrator writes its infrastructure history centrally to `~/.minecraft-cluster/logs/cluster-orchestrator.log` (on Windows: `%USERPROFILE%\.minecraft-cluster\logs\cluster-orchestrator.log`), alongside `clusters.json`. It records launch requests and abort reasons, cluster switches, lock reads and decisions, exact escaped cloud lock payloads, candidate publication/quiescence/read-back, lock release verification, heartbeat checks, world pull/push results, incremental checkpoints, fail-stop reasons, and shutdown outcomes (each tagged with `cluster=<workspace>`). Minecraft/Paper server console output remains per-cluster in `<clusterRoot>/logs/latest.log`; these are separate files. The orchestrator log rotates at 2 MB and keeps four older files (`cluster-orchestrator.log.1` through `.4`).
 
-When diagnosing a host that stopped unexpectedly or a launch blocked by an existing host, ask the host to send `cluster-orchestrator.log` and any rotated copies from that machine's active cluster folder. The log is local-only and excluded from cloud synchronization and co-host packs. Lock diagnostics include the full cloud lock payload (including host names and lock IDs), so share logs privately and review/redact them before posting publicly.
+When diagnosing a host that stopped unexpectedly or a launch blocked by an existing host, ask the host to send `cluster-orchestrator.log` (or click **Open Logs** in Cluster Admin) and any rotated copies from `~/.minecraft-cluster/logs/`, plus `<clusterRoot>/logs/latest.log` if Paper itself failed. Lock diagnostics include the full cloud lock payload (including host names and lock IDs), so share logs privately and review/redact them before posting publicly.
 
 ---
 

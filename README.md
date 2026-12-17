@@ -1,6 +1,6 @@
-# Minecraft Cluster Orchestrator (v2.1.17)
+# Minecraft Cluster Orchestrator (v2.2.0)
 
-[![Version](https://img.shields.io/badge/Version-v2.1.17-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
+[![Version](https://img.shields.io/badge/Version-v2.2.0-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
 [![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps-blue.svg)](pom.xml)
 [![Runtime](https://img.shields.io/badge/Server%20Runtime-Java%2025%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
 [![Tests](https://img.shields.io/badge/Test%20Suites-23%2F23%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
@@ -26,9 +26,9 @@ Designing reliable distributed state synchronization on Backblaze B2 presents ha
 * **Non-Technical Operator Base**: Friends connecting as players or co-hosts must never manually edit JSON locks, manage SSH/VPN tunnels, or risk silently corrupting world chunks after a crash.
 
 To solve these constraints without external cloud databases or third-party Java libraries, the orchestrator adheres to five core design principles:
-1. **Fail-Closed by Default**: Any indeterminate state (network timeout, blank payload, malformed JSON, missing schema key, expired lease) aborts acquisition or triggers fail-stop rather than guessing.
-2. **Monotonic Leases Over Wall-Clock Assumptions**: Active host ownership uses `System.nanoTime()` monotonic deadlines (`CloudLockLease`) and irreversible `ACTIVE -> LOST` transitions.
-3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads.
+1. **Fail-Closed by Default**: Any indeterminate state on lock acquisition, fresh start/resume, or Force Unlock preflight aborts safely rather than guessing; an already-running host treats transient network/quota outages as unverified ownership (pausing all cloud writes while keeping gameplay alive) and fail-stops immediately on definitive supersession or malformed lock payloads.
+2. **Persistent Locks & Outage Resilience**: Hosting claims a non-expiring `cluster.lock` (`released: false`) rather than an auto-expiring lease, preventing split-brain after temporary outages while requiring guarded operator Force Unlock for truly crashed peers.
+3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads, and Zero-Egress bypass checks the full `(generation, incremental_gen)` tuple.
 4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
 5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool/ClusterGuard SHA-256 sync, and leak checks execute deterministically in memory across **23 automated test suites** with zero external network calls.
 
@@ -98,9 +98,9 @@ sequenceDiagram
     participant B as Competing Peer B
 
     A->>B2: Class-C pre-check (rclone lsf cluster.lock)
-    alt Active & Fresh Lease or Emergency Reservation
-        A-->>A: Fail closed -> Abort launch
-    else Released Tombstone / 404 Missing / Expired (>= staleMin)
+    alt Active Lock (released=false) or Emergency Reservation
+        A-->>A: Fail closed -> Abort launch (Direct to Force Unlock if orphaned)
+    else Released Tombstone / 404 Missing
         Note over A: Generate candidate UUID (lock_id)
         A->>B2: rcat cluster.lock (candidate lock_id, released=false)
         Note over A: Observe randomized quiescence window (2500-3500ms)
@@ -117,31 +117,28 @@ sequenceDiagram
 
 ---
 
-### 2. Clock-Skew-Immune Monotonic Leases & Stale-Host Fail-Stop
+### 2. Persistent Locks, Outage Resilience & Guarded Recovery
 
-Long-running sessions are protected by `CloudLockLease`, which decouples internal lease expiration from system wall-clock shifts using `System.nanoTime()`:
+Active sessions hold a persistent `cluster.lock` (`released: false`) backed by unified `.cluster_session` dirty tracking rather than time-expiring leases:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ACTIVE : Lock Verified (deadline = nanoTime() + 75% staleTimeout)
-    ACTIVE --> ACTIVE : Pre-Check + Write + Read-Back Match -> Extend Deadline
+    [*] --> ACTIVE : Lock Verified (unpushed_changes = true before Paper boot)
+    ACTIVE --> ACTIVE : Liveness Check Match -> Refresh Timestamp + Read-Back
+    ACTIVE --> UNVERIFIED : Transient Network/Quota Error -> Keep Server Alive, Pause Cloud Writes
+    UNVERIFIED --> ACTIVE : Connectivity Restored & Same lock_id Verified
     ACTIVE --> STOPPING : Normal User / Remote Stop
-    STOPPING --> STOPPED : Push Verified -> Tombstone Released & Confirmed
+    STOPPING --> STOPPED : Push Verified -> Tombstone Released & Dirty State Cleared
+    STOPPING --> DIRTY_HOLD : Offline/Quota Push Failure -> Keep Lock & Dirty .cluster_session
 
-    ACTIVE --> LOST : Lease Expired / Missing or Foreign lock_id / Released externally
-    LOST --> LOST : Permanent Lockout (Zero pushes, zero tombstones, quarantine only)
+    ACTIVE --> SUPERSEDED : Force-Unlocked (released=true or Foreign lock_id) or Corrupt Lock
+    UNVERIFIED --> SUPERSEDED : Force-Unlocked on Reconnect
+    SUPERSEDED --> SUPERSEDED : Immediate Fail-Stop (Zero pushes, zero tombstones)
 ```
 
-* **Bounded Lease & Heartbeat Math**: Local lease duration is computed as `max(10s, min(staleSeconds * 0.75, staleSeconds - 1))`, providing a 25% safety margin before remote co-hosts consider a lease stale (`stale_timeout_minutes`, default `10`–`12` min). Configured heartbeats are clamped to at most half the local lease duration via `getEffectiveHeartbeatSeconds()`.
-* **Three-Phase Verified Heartbeat (`renewHostingLease`)**:
-  1. **Pre-Renewal Check**: Fetches `cluster.lock` and rejects immediately if `lock_id`, `host`, `timestamp`, or `released` are absent/malformed, if `released == true`, or if `remoteLockId != ourLockId`.
-  2. **Heartbeat Write**: Publishes refreshed timestamp via `rclone rcat` with our `lock_id`.
-  3. **Authoritative Read-Back**: Re-reads `cluster.lock` and verifies our exact `lock_id`, valid `Instant` timestamp, non-empty `host`, and `released == false` before updating `leaseDeadlineNanos`.
-* **Transient Fault Resilience vs. Permanent Timeout**: Transient cloud read/write errors during a beat do not advance `leaseDeadlineNanos`, but avoid abrupt kills within the safety margin; once `System.nanoTime() >= leaseDeadlineNanos`, `CloudLockLease` transitions irreversibly to `LOST`.
-* **Immediate Fail-Stop & Local Quarantine**:
-  - Upon transition to `LOST`, `failStopActiveHosting()` immediately calls `destroyForcibly()` on `activePlayitProcess` to sever inbound player connections, dispatches `kick @a` and `stop` over Paper stdin (escalating to `destroyForcibly()` after 15s), permanently cancels `heartbeatScheduler`, and writes `.lost_host_recovery.json`.
-  - Any subsequent `triggerIncrementalPush()`, `pushToB2()`, or `releaseCloudLock()` call is rejected with zero remote side-effects so a successor host is never clobbered.
-  - Divergent local progress is never lost: `cleanup()` and recovery pulls preserve the local `/world` inside `backups/recovery-world-<timestamp>-<hash>` before clearing `.lost_host_recovery.json` (and recovery explicitly bypasses the zero-egress generation shortcut even when local and cloud generations coincide).
+* **Outage Resilience for Running Hosts**: Transient read/write/quota errors during liveness checks (`renewHostingLease`) pause heartbeats and incremental pushes while letting Playit + PaperMC continue running seamlessly. When connectivity returns, normal **Stop** pushes and releases; an offline **Stop** retains `cluster.lock` and keeps `.cluster_session.unpushed_changes = true` so the dashboard offers **Push & Unlock Cluster** or **Start / Resume Hosting** once B2 is reachable (normal sessions never resume without positive cloud verification).
+* **Immediate Fail-Stop on Force Unlock**: If a liveness check or pre-upload check observes `released: true` or a foreign `lock_id` (or a missing/malformed lock payload), `.cluster_session` records `superseded_by_force_unlock = true` (preserving `unpushed_changes = true`), immediately calls `destroyForcibly()` on `activePlayitProcess`, sends `kick @a` + `stop` to PaperMC (escalating to `destroyForcibly()` after 15s), and blocks all further cloud writes or releases under the old lock ID.
+* **Guarded Force Unlock & Recovery**: Force Unlock refuses execution if `pingMinecraftServer()` reports the server/Playit tunnel live, reads and validates both `cluster.lock` and `manifest.json` before displaying the last confirmed `last_save_timestamp` age and Zombie Playit warning, and revalidates both objects before writing a tombstone. On the next start of an unowned/superseded dirty host (including legacy `.lost_host_recovery.json`), Case C offers **`Resume This Local Save`** only after acquiring a fresh lock and verifying exact `(generation, incremental_gen)` equality with B2; otherwise **`Stash Local Save & Pull Cloud`** quarantines `world/` into `backups/recovery-world-*` before pulling cloud state.
 
 ---
 
@@ -154,24 +151,26 @@ Deleting `cluster.lock` would force polling clients into Backblaze Class B `404 
 ```
 
 Before writing a tombstone, `releaseCloudLock()` enforces:
-1. Session state is not `LOST`.
-2. Remote lock still holds our matching `lock_id` (foreign locks are never released unless an admin invokes `forceReleaseCloudLock()`).
-3. Remote timestamp has **not** already crossed `staleMin` (withholds release if the host exceeded its lease window, protecting potential successors).
+1. Session is not marked `superseded_by_force_unlock` or `LOST`.
+2. Remote lock still holds our matching `lock_id` (foreign locks are never released unless an operator invokes `forceReleaseCloudLock()`).
+3. Emergency reservations require `allowEmergencyRelease` (granted only after a verified final push).
 4. Post-write read-back verifies `released: true` with empty `host` and `lock_id`, returning `false` if a competing write interleaved.
 
 ---
 
-### 4. Dual-Persistence Generation Lineage & Conflict Guard
+### 4. Dual-Persistence Tuple Lineage & Conflict Guard
 
 World versioning separates **public cluster state** from **private node ancestry**:
 
 | File | Scope & Replication | Purpose |
 | :--- | :--- | :--- |
-| **`manifest.json`** | **Cloud & Local Synced** | Authoritative cluster state: `generation`, `last_host`, `timestamp`, `orchestrator_version`, `min_orchestrator_version`, plus core pinning (`core_source`, `mc_version`, `paper_build`, `core_sha256`). |
-| **`.cluster_session`** | **Node-Private (Never Synced)** | Tracks local `base_generation` pulled or saved by *this* machine, strictly excluded from cloud sync and Git. |
+| **`manifest.json`** | **Cloud & Local Synced** | Authoritative cluster state: `generation`, `incremental_gen`, `last_save_timestamp`, `last_host`, `timestamp`, `orchestrator_version`, `min_orchestrator_version`, plus core pinning (`core_source`, `mc_version`, `paper_build`, `core_sha256`). |
+| **`.cluster_session`** | **Node-Private (Never Synced)** | Unified local state tracking `base_generation`, `base_incremental_gen`, `unpushed_changes`, `active_lock_id`, `dirty_since`, `superseded_by_force_unlock`, `emergency_mode`, `quota_reset_at`, `playit_pid`, and `playit_started_at` (migrating legacy `.emergency_host.json` and `.lost_host_recovery.json`). |
 
-* **Conflict Guard**: Before `pushToB2()` uploads chunks, it checks `cloudGen` against `localGen`. If `localGen < cloudGen`, upload aborts immediately to prevent rolling back newer peer progress.
-* **Verified Atomic Advancement**: `nextGen = max(cloudGen, localGen) + 1`. `CloudSyncService` re-verifies session state before writing `manifest.json`, performs read-back verification after `writeCloudGeneration()`, and refuses to advance `.cluster_session` or release `cluster.lock` if the manifest commit fails.
+* **Conflict Guard**: Before `pushToB2()` uploads chunks, it verifies `min_orchestrator_version`, remote `active_lock_id` ownership, and `(generation, incremental_gen)` alignment. If local base is behind cloud, upload aborts immediately to prevent rolling back newer peer progress.
+* **Confirmed-Flush Checkpoints & Honest Shutdown Timestamps**: `triggerIncrementalPush()` issues `save-off` + `save-all flush`, waits for Paper's `Saved the game` acknowledgment before capturing `last_save_timestamp`, resumes `save-on` in `finally`, uploads dimensions, re-verifies lock ownership, and bumps only `incremental_gen` in `manifest.json` + `.cluster_session.base_incremental_gen`. A normal shutdown also requests a flush and waits for confirmation before `stop`; if Paper does not confirm, the final push uses an offline-world timestamp instead of claiming a confirmed flush. Final `pushToB2()` advances `nextGen = max(cloudGen, localGen) + 1`, resets `incremental_gen = 0`, and clears `unpushed_changes` only after read-back verification. Zero-Egress bypass activates only when BOTH `generation` and `incremental_gen` match cleanly.
+* **Safe Recovery Pulls & Admin Publishing**: `pull --force` can replace this machine's local world only while the cloud lock is verified free (or held by this process); it never overrides another active host. Recovery pulls stop for a fresh confirmation if the cloud save number changes after the initial check. Admin runtime/configuration publishing is blocked while the local hosting lock file exists, because publishing advances the shared world generation.
+* **Playit Orphan Safety**: Before starting a tunnel, the launcher must identify any saved Playit process by PID, command, and matching OS start time. If that identity cannot be verified, it leaves the process untouched and blocks the new launch for manual resolution.
 * **Mandatory Server Core Pinning & Forced Co-Host Sync (`ensureCoreBinarySynchronized`)**: Whenever `manifest.json` pins `core_sha256` / `mc_version` / `paper_build`, every launching node checks local `bin/core.dat` SHA-256 before booting Paper (even during zero-egress world bypasses). Missing or mismatched JARs are forcibly replaced atomically via PaperMC Fill v3 API (when `core_source == "paper"`, costing zero B2 bandwidth) or pulled/verified from `b2Target/dist/bin/core.dat` (for adopted/custom cores), failing closed if SHA-256 verification fails. Fresh Paper setups explicitly initialize `white-list=false` and `enforce-whitelist=false` in `server.properties` so friends can join without extra whitelist steps unless an admin enables them.
 * **Release-Distributed Fail-Safe Plugin (`ClusterGuardUpdater`)**: `plugins/ClusterGuard.jar` is excluded from Backblaze B2 `/dist` (`admin-dist-filter.txt`) and Co-Host Sync ZIPs (`StarterPackArchive`), matching `MinecraftCluster.jar` delivery. On server start and orchestrator updates (including cross-cluster startup lag checks), `ClusterGuardUpdater` resolves `ClusterGuard.jar` from GitHub Releases—walking backward through prior non-draft releases if omitted from the target release—verifies `PK` archive headers and SHA-256 digests, writes `bin/.cluster_guard_state.json`, and updates every registered cluster workspace (`ClusterRegistry`), falling back to `<installDir>/plugins/ClusterGuard.jar` only when offline.
 
@@ -181,10 +180,11 @@ World versioning separates **public cluster state** from **private node ancestry
 
 When Backblaze B2's daily transaction/egress quota (`QUOTA_EXCEEDED`) blocks normal synchronization during shutdown recovery or startup, operators can enter **Persistent Emergency Mode**:
 
-* **Verified Persistent Reservation (`acquireEmergencyCloudLock`)**: Before hosting locally, the node publishes and read-back-verifies `cluster.lock` with `"emergency": true`, `"quota_reset_at"` (next `00:00 GMT`), and sentinel timestamp `"9999-12-31T23:59:59Z"` (ensuring legacy clients that ignore the `emergency` flag calculate a future timestamp and never treat the lock as stale).
-* **No Heartbeats & Local-Only Saves**: Normal heartbeats, stop-signal polling, cloud pulls, and incremental autosaves are suppressed while `.emergency_host.json` is active.
+* **Verified Persistent Reservation (`acquireEmergencyCloudLock`)**: Before hosting locally, the node publishes and read-back-verifies `cluster.lock` with `"emergency": true`, `"quota_reset_at"` (next `00:00 GMT`), and sentinel timestamp `"9999-12-31T23:59:59Z"`.
+* **No Heartbeats & Local-Only Saves**: Normal heartbeats, stop-signal polling, cloud pulls, and incremental autosaves are suppressed while emergency mode is active in `.cluster_session`.
+* **Pre-Reset Restart Exception**: If an emergency host stops while B2 quota is still exhausted and `.cluster_session` holds the previously verified reservation ID, host, and a future `quota_reset_at`, it may resume emergency hosting locally before reset without cloud reads/writes. Once `quota_reset_at` arrives, fresh cloud verification is required.
 * **Deterministic GMT + Local-Time Reset Guidance**: `getEmergencyQuotaResetInstructions()` calculates both `00:00 GMT` and the host's local timezone equivalent; reaching reset time restores sync opportunity without releasing the lock automatically.
-* **GUI Recovery Banner & Quarantine Path**: A background timer (`emergencyReachabilityTimer`, 300s cadence) probes B2 reachability when emergency mode is active and reveals an interactive amber banner (`STOP, PUSH & RELEASE` / `PUSH & RELEASE`) calling `retryEmergencyFinalPush()`. If an administrator must use **Emergency Force Unlock** before final push, the local world is quarantined to `backups/` and flagged divergent via `.lost_host_recovery.json`.
+* **Unified Recovery Banner & Quarantine Path**: Dashboard polling surfaces **`Push & Unlock`** / **`Start / Resume Hosting`** when dirty or emergency state is active. If an operator must **Force Unlock** an emergency reservation before final push, the local world is quarantined to `backups/` and marked superseded.
 
 ---
 
@@ -204,7 +204,7 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 
 ### Cloud Radar Caching, Single-Pass Cleanup & Playit Filtering
 * **60s Metadata Cache & 15s Cooldown**: `ClusterGUI` caches cloud lock/manifest checks for `CLOUD_STATUS_TTL_MS = 60_000L` and applies a 15-second cooldown timer on manual refreshes under single-flight `AtomicBoolean` locks (`isPollingCloud`, `isPollingEmergencyReservation`).
-* **Playit Isolation & Output Noise Filtering (`PlayitService` / `PlayitOutputFilter`)**: Runs the standalone `playit --secret_path <clusterRoot>/playit.toml -s start` daemon per cluster (migrating an existing OS-global `playit.toml` non-destructively only for single-server legacy installs and purging legacy insecure in-JVM Playit plugins), suppresses benign `ReqPingGet TooManyRequests`, `error running ping monitor`, and routine `udp_session`/`KeepAlive` telemetry in both the GUI console and runtime log, deduplicates epoch-stamped `tunnel running` repeats, and always surfaces errors/disconnects.
+* **Playit Isolation, Orphan Reaping & Conflict Detection (`PlayitService` / `PlayitOutputFilter`)**: Runs the standalone `playit --secret_path <clusterRoot>/playit.toml -s start` daemon per cluster, persists `playit_pid` and `playit_started_at` in `.cluster_session` to reap orphaned Playit processes across startups/crashes (verifying executable and start instant to avoid OS PID-reuse collisions), suppresses benign `ReqPingGet TooManyRequests` and routine `udp_session` telemetry, and detects duplicate-agent session stealing (`control session expired`, `SessionNotSetup`) in real time.
 * **Single-Pass `CleanupResult` Reporting**: An `AtomicBoolean cleanupExecuted` barrier prevents CLI `main()` cleanup and JVM `shutdownHookThread` from running twice (fixing lockless double-push hazards). `cleanup()` deregisters the shutdown hook, stops Playit gracefully (falling back to `destroyForcibly()` after 5s), and returns `LOCAL_ONLY`, `CLOUD_SYNCED`, `CLOUD_RELEASED_WITHOUT_PUSH`, or `FAILED` so the UI never prints false cloud-save confirmations.
 
 ---
@@ -215,7 +215,7 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 | :--- | :--- | :--- |
 | **Class-C Pre-Checks (`lsf`)** | Reading missing `cluster.lock` or `remote_stop.signal` via `cat` generates B2 Class B `404` charges | `readCloudLock()` and `checkRemoteStopSignal()` issue `--files-only --include` `lsf` listings first (exit code `4` synthesized cleanly on absence) |
 | **Headerless S3 Transfer Flags** | Default S3 `HEAD` and bucket checks burn extra Class B calls per file | Sets `RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET=true` & `NO_HEAD=true` (preserving single-object `cat`), plus CLI `--fast-list`, `--use-server-modtime`, `--update`, `--s3-no-head`, `--s3-no-head-object` |
-| **Generation Short-Circuit** | Re-scanning unchanged worlds on startup wastes read transactions & time | If `!recoveryPull && localGen == cloudGen && !isWorldEmpty()`, `pullFromB2()` skips cloud transfer with `0 MB` egress |
+| **Tuple Short-Circuit** | Re-scanning unchanged worlds on startup wastes read transactions & time | If clean (`!recoveryPull && !unpushed && localGen == cloudGen && localInc == cloudInc && !isWorldEmpty()`), `pullFromB2()` skips cloud transfer with `0 MB` egress |
 | **Pre-Flight Egress Estimator** | New co-hosts or outdated worlds can wipe out the 1 GB/day bucket quota | `estimateEgressMb()` runs `--dry-run`; blocks full pulls into empty worlds, warns interactively at `>= 350 MB`, hard-blocks `> 600 MB` (GUI) / `> 800 MB` (CLI) |
 | **Rate-Limited Remote Stop Poller** | High-frequency stop-signal polling drains daily Class C calls | `AtomicLong lastStopSignalCheckMs` enforces a strict 60-second cadence (disabled completely in Emergency Mode) |
 | **Upload Bandwidth Shaping** | Unthrottled mid-game `.mca` uploads spike in-game player ping | Enforces `--bwlimit 10M` (configurable) strictly on mid-game incremental pushes; uncapped on final shutdown pushes (`isNormalTeardown`) to minimize exit duration and lease-expiry risk |
