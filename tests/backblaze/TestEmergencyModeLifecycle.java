@@ -33,35 +33,39 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            // Assertion 2: Activate Emergency Mode and verify disk state
+            // Assertion 2: Activate Emergency Mode and verify unified .cluster_session disk state
             EmergencyHosting.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-1");
+            Path sessionFile = tempDir.resolve(".cluster_session");
             Path flagFile = tempDir.resolve(".emergency_host.json");
 
-            if (Files.exists(flagFile)) {
-                System.out.println("  ✓ PASS: .emergency_host.json created on disk");
+            if (Files.exists(sessionFile) && !Files.exists(flagFile)) {
+                System.out.println("  ✓ PASS: Emergency state persisted cleanly in .cluster_session without duplicate .emergency_host.json");
             } else {
-                System.err.println("  ✗ FAIL: .emergency_host.json was not created on disk!");
+                System.err.println("  ✗ FAIL: Unexpected emergency file layout on disk! (sessionExists="
+                        + Files.exists(sessionFile) + ", legacyExists=" + Files.exists(flagFile) + ")");
                 failures++;
             }
 
-            String content = Files.readString(flagFile);
-            String host = ClusterUtils.extractJsonString(content, "host");
-            int gen = ClusterUtils.extractJsonInt(content, "local_generation", -1);
-            String lockId = ClusterUtils.extractJsonString(content, "lock_id");
+            com.cluster.cloud.sync.ClusterSessionState.RecoveryInspection insp =
+                    com.cluster.cloud.sync.ClusterSessionState.inspect(tempDir);
+            com.cluster.cloud.sync.ClusterSessionState st = insp.session();
 
-            if ("TesterHost".equals(host) && gen == 26 && "emergency-lock-1".equals(lockId)) {
-                System.out.println("  ✓ PASS: Flag payload records host, generation, and persistent cloud lock ID");
+            if (st.emergencyMode() && "TesterHost".equals(st.emergencyHost())
+                    && st.baseGeneration() == 26 && "emergency-lock-1".equals(st.activeLockId())
+                    && st.unpushedChanges() && !st.quotaResetAt().isBlank()) {
+                System.out.println("  ✓ PASS: Unified .cluster_session records host, generation, dirty flag, quota_reset_at, and lock ID");
             } else {
-                System.err.println("  ✗ FAIL: Flag payload contains invalid properties: " + content);
+                System.err.println("  ✗ FAIL: .cluster_session missing required emergency properties: " + Files.readString(sessionFile));
                 failures++;
             }
 
-            if (!ClusterUtils.extractJsonString(content, "expires_at").isEmpty()) {
-                System.err.println("  ✗ FAIL: Persistent emergency marker must not expire automatically");
-                failures++;
+            if (EmergencyHosting.canResumeEmergencyOfflineBeforeReset(tempDir)) {
+                System.out.println("  ✓ PASS: Pre-reset Emergency offline resume is permitted before quota_reset_at");
             } else {
-                System.out.println("  ✓ PASS: Emergency marker has no automatic expiry");
+                System.err.println("  ✗ FAIL: Expected canResumeEmergencyOfflineBeforeReset() to return true for fresh reservation");
+                failures++;
             }
+
             String resetInstructions = EmergencyHosting.getEmergencyQuotaResetInstructions(tempDir);
             if (resetInstructions.contains("00:00 GMT") && resetInstructions.contains("your local time:")) {
                 System.out.println("  ✓ PASS: Emergency instructions show GMT quota reset and its local-time conversion");
@@ -72,13 +76,13 @@ public class TestEmergencyModeLifecycle {
 
             // Assertion 3: Active state verified via isEmergencyModeActive()
             if (EmergencyModeFileState.isMarkerActive(tempDir)) {
-                System.out.println("  ✓ PASS: isEmergencyModeActive() evaluates to TRUE when valid flag is present");
+                System.out.println("  ✓ PASS: isEmergencyModeActive() evaluates to TRUE when .cluster_session emergency mode is active");
             } else {
-                System.err.println("  ✗ FAIL: isEmergencyModeActive() returned false with valid flag");
+                System.err.println("  ✗ FAIL: isEmergencyModeActive() returned false with active session marker");
                 failures++;
             }
 
-            // Assertion 4: Legacy expiry metadata must not release a persistent reservation
+            // Assertion 4: Legacy .emergency_host.json expiry metadata must not release a persistent reservation
             EmergencyHosting.clearEmergencyMode(tempDir);
             String expiredJson = "{\"host\":\"OldHost\",\"local_generation\":25,\"lock_id\":\"old-lock\",\"expires_at\":\"2020-01-01T00:00:00Z\"}";
             Files.writeString(flagFile, expiredJson);
@@ -99,32 +103,32 @@ public class TestEmergencyModeLifecycle {
                 failures++;
             }
 
-            // Assertion 5: Manual clearing
+            // Assertion 5: Manual clearing removes both .cluster_session emergency flags and legacy file
             EmergencyHosting.activateEmergencyMode(tempDir, "TesterHost", 26, "QUOTA_EXCEEDED", "emergency-lock-2");
             EmergencyHosting.clearEmergencyMode(tempDir);
             if (!Files.exists(flagFile) && !EmergencyModeFileState.isMarkerActive(tempDir)) {
-                System.out.println("  ✓ PASS: clearEmergencyMode() cleanly deletes the workspace marker");
+                System.out.println("  ✓ PASS: clearEmergencyMode() cleanly removes emergency mode and legacy file");
             } else {
                 System.err.println("  ✗ FAIL: clearEmergencyMode() did not clean up properly");
                 failures++;
             }
 
-            // String fields containing quotes, slashes, and control characters must remain valid JSON.
+            // Special characters in host remain valid JSON inside .cluster_session
             EmergencyHosting.activateEmergencyMode(tempDir, "Tester\"Host", 26, "quota\\limit\n\"reason\"", "emergency-lock-3");
-            MiniJson.JsonObject escapedFlag = MiniJson.parseObjectStrict(Files.readString(flagFile));
-            if ("Tester\"Host".equals(escapedFlag.getString("host"))
-                    && "quota\\limit\n\"reason\"".equals(escapedFlag.getString("reason"))) {
-                System.out.println("  ✓ PASS: Emergency marker correctly escapes JSON string values");
+            MiniJson.JsonObject escapedSession = MiniJson.parseObjectStrict(Files.readString(sessionFile));
+            if ("Tester\"Host".equals(escapedSession.getString("emergency_host"))
+                    && "emergency-lock-3".equals(escapedSession.getString("active_lock_id"))) {
+                System.out.println("  ✓ PASS: .cluster_session correctly escapes JSON string values");
             } else {
-                System.err.println("  ✗ FAIL: Emergency marker did not preserve escaped string values");
+                System.err.println("  ✗ FAIL: .cluster_session did not preserve escaped string values");
                 failures++;
             }
 
             EmergencyHosting.activateEmergencyMode(tempDir, "  ", 26, "QUOTA_EXCEEDED", "emergency-lock-4");
-            MiniJson.JsonObject fallbackHostMarker = MiniJson.parseObjectStrict(Files.readString(flagFile));
+            MiniJson.JsonObject fallbackHostMarker = MiniJson.parseObjectStrict(Files.readString(sessionFile));
             String expectedHost = ClusterUtils.getHostName();
             if (expectedHost == null || expectedHost.trim().isEmpty()) expectedHost = "UnknownHost";
-            if (expectedHost.equals(fallbackHostMarker.getString("host"))
+            if (expectedHost.equals(fallbackHostMarker.getString("emergency_host"))
                     && EmergencyModeFileState.isMarkerActive(tempDir)) {
                 System.out.println("  ✓ PASS: Empty host uses a valid local-host fallback");
             } else {

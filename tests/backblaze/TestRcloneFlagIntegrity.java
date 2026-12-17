@@ -69,7 +69,7 @@ public class TestRcloneFlagIntegrity {
         }
 
         // 3. Inspect estimateEgressMb block
-        String estimateMethod = extractMethodBody(code, "public static double estimateEgressMb(Path rootDir, String rclone, String b2Target, int knownCloudGen)");
+        String estimateMethod = extractMethodBody(code, "public static double estimateEgressMb(Path rootDir, String rclone, String b2Target, int knownCloudGen, int knownCloudIncGen)");
         if (estimateMethod != null) {
             if (!estimateMethod.contains("\"--update\"")) {
                 System.out.println("  ✓ PASS: estimateEgressMb strictly excludes '--update'");

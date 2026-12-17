@@ -54,16 +54,19 @@ public class TestStaleHostLifecycle {
                 failures++;
             }
 
-            // Case 1b: Successful lock acquisition must not clear stale-host recovery state.
+            // Case 1b: Persistent lock blocks stale-age takeover; after release, acquisition preserves divergent recovery state.
             MockRcloneHarness.reset();
             ServerKiller.markLocalWorldDivergent(tempServerDir, "Recovery marker test", "lock-session-1");
             String staleIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now().minus(java.time.Duration.ofHours(1)));
             MockRcloneHarness.setLockJson("{\"host\":\"OldHost\",\"lock_id\":\"stale-lock\",\"released\":false,\"timestamp\":\"" + staleIso + "\"}");
+            boolean agedForeignLockBlocked = !CloudLockManager.acquireCloudLock(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, 300);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"stale-lock\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
             boolean recoveredMarkerLockAcquired = CloudLockManager.acquireCloudLock(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, 300);
-            if (recoveredMarkerLockAcquired && ServerKiller.hasDivergentMarker(tempServerDir)) {
-                System.out.println("  ✓ PASS: Lock acquisition preserved the divergent recovery marker until a successful pull");
+            if (agedForeignLockBlocked && recoveredMarkerLockAcquired && ServerKiller.hasDivergentMarker(tempServerDir)) {
+                System.out.println("  ✓ PASS: Persistent lock blocked 1-hour-old foreign holder, and released acquisition preserved divergent marker");
             } else {
-                System.err.println("  ✗ FAIL: Lock acquisition cleared or failed to preserve divergent recovery marker!");
+                System.err.println("  ✗ FAIL: Persistent lock takeover guard or divergent marker preservation failed!");
                 failures++;
             }
             CloudLockManager.clearCurrentSession();
@@ -385,12 +388,19 @@ public class TestStaleHostLifecycle {
             MockRcloneHarness.reset();
             CloudLockLease bwSession = new CloudLockLease("lock-bw-check", "HostAlpha", 12, 300);
             CloudLockManager.setCurrentSession(bwSession);
+            CloudLockManager.setActiveLockId("lock-bw-check");
+            MockRcloneHarness.setLockJson("{\"host\":\"HostAlpha\",\"lock_id\":\"lock-bw-check\",\"released\":false,\"emergency\":false,\"timestamp\":\""
+                    + DateTimeFormatter.ISO_INSTANT.format(Instant.now()) + "\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":27}", StandardCharsets.UTF_8);
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":27,\"last_host\":\"HostAlpha\",\"min_orchestrator_version\":\"2.1.13\"}");
             boolean finalTeardownOk = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, "10M", true);
             String finalCopyCmd = MockRcloneHarness.getRecordedInvocations().stream()
                     .filter(inv -> inv.startsWith("copy")).findFirst().orElse("");
             MockRcloneHarness.reset();
+            CloudLockManager.setCurrentSession(bwSession);
+            CloudLockManager.setActiveLockId("lock-bw-check");
+            MockRcloneHarness.setLockJson("{\"host\":\"HostAlpha\",\"lock_id\":\"lock-bw-check\",\"released\":false,\"emergency\":false,\"timestamp\":\""
+                    + DateTimeFormatter.ISO_INSTANT.format(Instant.now()) + "\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":27}", StandardCharsets.UTF_8);
             boolean nonTeardownOk = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "HostAlpha", 12, "10M", false);
             String nonTeardownCmd = MockRcloneHarness.getRecordedInvocations().stream()

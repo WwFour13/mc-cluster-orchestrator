@@ -4,6 +4,7 @@ import com.cluster.cloud.lock.EmergencyModeFileState;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.ClusterManifest;
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.RuntimeLogger;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -46,9 +47,9 @@ public class TestDirectLockProtocol {
                 failures++;
             }
 
-            // Case 2: Direct releaseCloudLock() Execution via Class A Tombstone
-            MockRcloneHarness.reset();
-            CloudLockManager.releaseCloudLock(null, mockRclone, b2Target);
+            // Case 2: Direct releaseCloudLock() Execution via Class A Tombstone (preserving active lock on mock store)
+            String heldIdAfterAcquire = CloudLockManager.getActiveLockId();
+            boolean releasedOk = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, heldIdAfterAcquire);
 
             List<String> releaseInvocations = MockRcloneHarness.getRecordedInvocations();
             boolean hasReleaseRcat = false;
@@ -58,10 +59,10 @@ public class TestDirectLockProtocol {
                     break;
                 }
             }
-            if (hasReleaseRcat) {
+            if (releasedOk && hasReleaseRcat) {
                 System.out.println("  ✓ PASS: releaseCloudLock() DIRECTLY executed 'rcat' (Class A Tombstone)");
             } else {
-                System.err.println("  ✗ FAIL: releaseCloudLock() did not use rcat! (invocations=" + releaseInvocations + ")");
+                System.err.println("  ✗ FAIL: releaseCloudLock() did not use rcat! (releasedOk=" + releasedOk + ", invocations=" + releaseInvocations + ")");
                 failures++;
             }
 
@@ -99,13 +100,16 @@ public class TestDirectLockProtocol {
             MockRcloneHarness.setLockJson(activeLockJson);
 
             Path diagnosticRoot = Files.createTempDirectory("test-cloud-lock-diagnostics");
+            Path diagLogsDir = diagnosticRoot.resolve("orchestrator-logs");
+            RuntimeLogger.setLogDirectoryOverrideForTesting(diagLogsDir);
             boolean lockedOnActive;
             String lockDiagnostics;
             try {
                 lockedOnActive = CloudLockManager.isCloudLocked(diagnosticRoot, mockRclone, b2Target, 12);
                 lockDiagnostics = Files.readString(
-                        diagnosticRoot.resolve("logs").resolve("cluster-orchestrator.log"));
+                        diagLogsDir.resolve("cluster-orchestrator.log"));
             } finally {
+                RuntimeLogger.setLogDirectoryOverrideForTesting(null);
                 try (var paths = Files.walk(diagnosticRoot)) {
                     for (Path path : paths.sorted((left, right) -> right.compareTo(left)).toList()) {
                         Files.deleteIfExists(path);
@@ -117,7 +121,7 @@ public class TestDirectLockProtocol {
             String escapedPayload = activeLockJson.replace("\\", "\\\\").replace("\"", "\\\"");
             if (lockedOnActive && "ActiveHost".equals(lockHost)
                     && lockDiagnostics.contains("[lock.inspect.decision]")
-                    && lockDiagnostics.contains("decision=LOCKED, reason=active_lease")
+                    && lockDiagnostics.contains("decision=LOCKED, reason=active_persistent_lock")
                     && lockDiagnostics.contains("rawPayload=\"" + escapedPayload + "\"")) {
                 System.out.println("  ✓ PASS: isCloudLocked() DIRECTLY evaluates fresh heartbeat as LOCKED by 'ActiveHost'");
                 System.out.println("  ✓ PASS: Runtime diagnostics record the active-lock decision and exact cloud payload");
@@ -128,16 +132,17 @@ public class TestDirectLockProtocol {
                 failures++;
             }
 
-            // Case 5: Direct isCloudLocked() Evaluation of Stale Lock (15 min elapsed > 12 min threshold)
+            // Case 5: Persistent Non-Expiring Lock (15+ min elapsed remains LOCKED and refuses takeover)
             MockRcloneHarness.reset();
             String staleIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(15 * 60));
             MockRcloneHarness.setLockJson(String.format("{\"host\":\"StaleHost\",\"lock_id\":\"uuid-456\",\"released\":false,\"timestamp\":\"%s\"}", staleIso));
 
             boolean lockedOnStale = CloudLockManager.isCloudLocked(null, mockRclone, b2Target, 12);
-            if (!lockedOnStale) {
-                System.out.println("  ✓ PASS: isCloudLocked() DIRECTLY evaluates 15-minute lock as STALE (Auto-Unlocked)");
+            boolean takeoverRefusedOnOldLock = !CloudLockManager.acquireCloudLock(null, mockRclone, b2Target, "TakeoverHost", 12);
+            if (lockedOnStale && takeoverRefusedOnOldLock) {
+                System.out.println("  ✓ PASS: Persistent non-expiring lock remains LOCKED regardless of timestamp age");
             } else {
-                System.err.println("  ✗ FAIL: isCloudLocked() treated stale lock as active!");
+                System.err.println("  ✗ FAIL: Old persistent lock auto-expired or allowed takeover!");
                 failures++;
             }
 
@@ -217,18 +222,17 @@ public class TestDirectLockProtocol {
                 failures++;
             }
 
-            // Case 12: Distributed Lease Expiration Guard
-            // Holding our own matching lock ID, but lease expired (> 12 min elapsed)
-            // releaseCloudLock() MUST fail closed and withhold tombstone write to prevent clobbering successor hosts
+            // Case 12: Persistent Lock Release Even After >12 Min Elapsed
+            // Persistent locks never expire on timestamp; holding our matching lock_id cleanly authorizes release.
             MockRcloneHarness.reset();
-            MockRcloneHarness.setLockJson(String.format("{\"host\":\"TestHost\",\"lock_id\":\"our-expired-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", staleIso));
-            boolean releaseOnExpiredLease = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-expired-lock-id");
-            List<String> expiredInvocations = MockRcloneHarness.getRecordedInvocations();
-            boolean wroteTombstoneOnExpired = expiredInvocations.stream().anyMatch(inv -> inv.startsWith("rcat"));
-            if (!releaseOnExpiredLease && !wroteTombstoneOnExpired) {
-                System.out.println("  ✓ PASS: releaseCloudLock() WITHHELD tombstone on expired lease (>12 min) to protect successor hosts");
+            MockRcloneHarness.setLockJson(String.format("{\"host\":\"TestHost\",\"lock_id\":\"our-aged-lock-id\",\"released\":false,\"timestamp\":\"%s\"}", staleIso));
+            boolean releaseOnAgedOwnedLock = CloudLockManager.releaseCloudLock(null, mockRclone, b2Target, "our-aged-lock-id");
+            List<String> agedInvocations = MockRcloneHarness.getRecordedInvocations();
+            boolean wroteTombstoneOnAged = agedInvocations.stream().anyMatch(inv -> inv.startsWith("rcat"));
+            if (releaseOnAgedOwnedLock && wroteTombstoneOnAged) {
+                System.out.println("  ✓ PASS: releaseCloudLock() released our matching aged persistent lock and wrote tombstone");
             } else {
-                System.err.println("  ✗ FAIL: releaseCloudLock() wrote tombstone despite expired lease!");
+                System.err.println("  ✗ FAIL: releaseCloudLock() failed to release matching aged persistent lock!");
                 failures++;
             }
 

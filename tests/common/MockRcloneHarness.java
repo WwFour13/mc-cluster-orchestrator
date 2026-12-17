@@ -70,6 +70,10 @@ public class MockRcloneHarness {
     }
 
     public static void setRule(String key, String value) throws IOException {
+        if ("manifestJson".equals(key)) {
+            setManifestJson(value);
+            return;
+        }
         Properties p = new Properties();
         if (Files.exists(RULES_FILE)) {
             try (InputStream in = Files.newInputStream(RULES_FILE)) {
@@ -189,11 +193,24 @@ public class MockRcloneHarness {
                     if (fullInvocation.contains("cluster.lock")) {
                         if (rules.containsKey("lockReadExitCode")) {
                             int lrCode = Integer.parseInt(rules.getProperty("lockReadExitCode"));
-                            System.err.println("Mock rclone: simulated cluster.lock read failure (lsf exit " + lrCode + ")");
+                            String lrErr = rules.getProperty("lockReadStderr",
+                                    "Mock rclone: simulated cluster.lock read failure (lsf exit " + lrCode + ")");
+                            System.err.println(lrErr);
                             System.exit(lrCode);
                         }
                         if (Files.exists(LOCK_FILE)) {
                             System.out.println("cluster.lock");
+                        }
+                    } else if (fullInvocation.contains("manifest.json")) {
+                        if (rules.containsKey("manifestReadExitCode")) {
+                            int mrCode = Integer.parseInt(rules.getProperty("manifestReadExitCode"));
+                            String mrErr = rules.getProperty("manifestReadStderr",
+                                    "Mock rclone: simulated manifest.json read failure (lsf exit " + mrCode + ")");
+                            System.err.println(mrErr);
+                            System.exit(mrCode);
+                        }
+                        if (!"true".equalsIgnoreCase(rules.getProperty("manifestMissing")) || Files.exists(MANIFEST_FILE)) {
+                            System.out.println("manifest.json");
                         }
                     } else if (fullInvocation.contains("/dist/bin") && fullInvocation.contains("core.dat")) {
                         if (Files.exists(DIST_CORE_FILE)) {
@@ -220,6 +237,13 @@ public class MockRcloneHarness {
                 } else if ("cat".equals(cmd)) {
                     String target = args.length > 1 ? args[1] : "";
                     if (target.contains("manifest.json")) {
+                        if (rules.containsKey("manifestReadExitCode")) {
+                            int mrCode = Integer.parseInt(rules.getProperty("manifestReadExitCode"));
+                            String mrErr = rules.getProperty("manifestReadStderr",
+                                    "Mock rclone: simulated manifest.json read failure (cat exit " + mrCode + ")");
+                            System.err.println(mrErr);
+                            System.exit(mrCode);
+                        }
                         if ("true".equalsIgnoreCase(rules.getProperty("manifestMissing")) && !Files.exists(MANIFEST_FILE)) {
                             System.err.println("Object not found");
                             System.exit(3);
@@ -232,7 +256,9 @@ public class MockRcloneHarness {
                     } else if (target.contains("cluster.lock")) {
                         if (rules.containsKey("lockReadExitCode")) {
                             int lrCode = Integer.parseInt(rules.getProperty("lockReadExitCode"));
-                            System.err.println("Mock rclone: simulated cluster.lock read failure (cat exit " + lrCode + ")");
+                            String lrErr = rules.getProperty("lockReadStderr",
+                                    "Mock rclone: simulated cluster.lock read failure (cat exit " + lrCode + ")");
+                            System.err.println(lrErr);
                             System.exit(lrCode);
                         }
                         if (Files.exists(LOCK_FILE)) {
@@ -245,6 +271,14 @@ public class MockRcloneHarness {
                         } else {
                             System.exit(1);
                         }
+                    }
+                } else if ("copy".equals(cmd)) {
+                    if (rules.containsKey("copyExitCode")) {
+                        int cCode = Integer.parseInt(rules.getProperty("copyExitCode"));
+                        String cErr = rules.getProperty("copyStderr",
+                                "Mock rclone: simulated copy failure (exit " + cCode + ")");
+                        System.err.println(cErr);
+                        System.exit(cCode);
                     }
                 }
             }

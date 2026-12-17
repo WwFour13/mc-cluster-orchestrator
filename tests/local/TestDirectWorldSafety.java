@@ -26,8 +26,28 @@ public class TestDirectWorldSafety {
         Files.writeString(tempServerDir.resolve("world").resolve("level.dat"), "test_level_data", StandardCharsets.UTF_8);
 
         try {
+            // Case 0: Unowned / Missing Cloud Lock blocks pushToB2 with zero side effects
+            MockRcloneHarness.reset();
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"TestHost\",\"min_orchestrator_version\":\"2.1.10\"}");
+            Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
+            boolean pushWithoutLock = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
+            List<String> calls0 = MockRcloneHarness.getRecordedInvocations();
+            boolean copyWithoutLock = calls0.stream().anyMatch(c -> c.startsWith("copy"));
+            if (!pushWithoutLock && !copyWithoutLock) {
+                System.out.println("  ✓ PASS: pushToB2() fails closed without verified cloud lock ownership");
+            } else {
+                System.err.println("  ✗ FAIL: pushToB2() allowed push without cloud lock ownership!");
+                failures++;
+            }
+
             // Case 1: Split-Brain Conflict Guard (Local Gen #25 behind Cloud Gen #26)
             MockRcloneHarness.reset();
+            String ownedLockJson1 = String.format("{\"host\":\"TestHost\",\"lock_id\":\"world-safety-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now()));
+            CloudLockManager.setActiveLockId("world-safety-lock");
+            MockRcloneHarness.setLockJson(ownedLockJson1);
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"PeerNode\",\"min_orchestrator_version\":\"2.1.10\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":25}", StandardCharsets.UTF_8);
 
@@ -52,6 +72,10 @@ public class TestDirectWorldSafety {
 
             // Case 2: Synchronized Push Execution (Local Gen #26, Cloud Gen #26 -> Advance to #27)
             MockRcloneHarness.reset();
+            String ownedLockJson2 = String.format("{\"host\":\"TestHost\",\"lock_id\":\"world-safety-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now()));
+            CloudLockManager.setActiveLockId("world-safety-lock");
+            MockRcloneHarness.setLockJson(ownedLockJson2);
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"OtherNode\",\"min_orchestrator_version\":\"2.1.10\"}");
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
@@ -77,14 +101,21 @@ public class TestDirectWorldSafety {
 
             // Case 3: Outbound Push Failure triggers Fail-Closed Lock Retention contract
             MockRcloneHarness.reset();
-            MockRcloneHarness.setRule("exitCode", "1"); // Force copy to fail
+            String ownedLockJson3 = String.format("{\"host\":\"TestHost\",\"lock_id\":\"world-safety-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now()));
+            CloudLockManager.setActiveLockId("world-safety-lock");
+            MockRcloneHarness.setLockJson(ownedLockJson3);
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"OtherNode\",\"min_orchestrator_version\":\"2.1.10\"}");
+            MockRcloneHarness.setRule("copyExitCode", "1"); // Force copy to fail after passing ownership + conflict checks
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
             boolean pushResult3 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
-            if (!pushResult3) {
+            List<String> calls3 = MockRcloneHarness.getRecordedInvocations();
+            boolean copyAttempted3 = calls3.stream().anyMatch(c -> c.startsWith("copy"));
+            if (!pushResult3 && copyAttempted3) {
                 System.out.println("  ✓ PASS: pushToB2() cleanly returned false upon transfer failure");
             } else {
-                System.err.println("  ✗ FAIL: pushToB2() reported success despite transfer failure");
+                System.err.println("  ✗ FAIL: pushToB2() did not fail cleanly on copy error (pushResult3=" + pushResult3 + ", copyAttempted3=" + copyAttempted3 + ")");
                 failures++;
             }
 
@@ -104,15 +135,21 @@ public class TestDirectWorldSafety {
 
             // Case 4: World Chunk Copy Succeeds, but manifest.json Write Fails -> pushToB2 fails closed
             MockRcloneHarness.reset();
+            String ownedLockJson4 = String.format("{\"host\":\"TestHost\",\"lock_id\":\"world-safety-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now()));
+            CloudLockManager.setActiveLockId("world-safety-lock");
+            MockRcloneHarness.setLockJson(ownedLockJson4);
             MockRcloneHarness.setRule("manifestJson", "{\"generation\":26,\"last_host\":\"OtherNode\",\"min_orchestrator_version\":\"2.1.10\"}");
             MockRcloneHarness.setRule("manifestWriteExitCode", "1"); // Force manifest write to fail
             Files.writeString(tempServerDir.resolve(".cluster_session"), "{\"base_generation\":26}", StandardCharsets.UTF_8);
 
             boolean pushResult4 = CloudSyncService.pushToB2(tempServerDir, mockRclone, b2Target, "TestHost", 12, "10M", true);
-            if (!pushResult4) {
+            boolean manifestRcatAttempted4 = MockRcloneHarness.getRecordedInvocations().stream()
+                    .anyMatch(c -> c.startsWith("rcat") && c.contains("manifest.json"));
+            if (!pushResult4 && manifestRcatAttempted4) {
                 System.out.println("  ✓ PASS: pushToB2() DIRECTLY returned false when manifest.json write failed");
             } else {
-                System.err.println("  ✗ FAIL: pushToB2() reported success despite manifest write failure!");
+                System.err.println("  ✗ FAIL: pushToB2() failed before manifest write or reported success! (pushResult4=" + pushResult4 + ", manifestRcatAttempted=" + manifestRcatAttempted4 + ")");
                 failures++;
             }
 
@@ -125,6 +162,8 @@ public class TestDirectWorldSafety {
             }
 
         } finally {
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
             MockRcloneHarness.teardown();
             if (Files.exists(tempServerDir)) {
                 Files.walk(tempServerDir)
