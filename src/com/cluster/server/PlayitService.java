@@ -1,5 +1,6 @@
 package com.cluster.server;
 
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cluster.ClusterRegistry;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.CommandResult;
@@ -16,14 +17,25 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Manages Playit sidecar binary discovery, tunnel address resolution, telemetry filtering, and legacy plugin cleanup. */
 public final class PlayitService {
+
+    public enum ReapResult {
+        NO_RECORDED_PROCESS,
+        PROCESS_NOT_RUNNING,
+        REAPED,
+        BLOCKED_UNVERIFIED
+    }
 
     public static final Pattern PLAYIT_TUNNEL_ADDRESS_PATTERN =
             Pattern.compile("\\b[a-zA-Z0-9.-]+\\.(?:play\\.gg|playit\\.gg|ply\\.gg|duckdns\\.org)\\b",
@@ -414,6 +426,98 @@ public final class PlayitService {
                 });
                 System.out.println("[Migration] Purged legacy PlayIt plugin configuration directory.");
             } catch (Exception ignored) {}
+        }
+    }
+
+    public static void recordStartedPlayitProcess(Path rootDir, Process process) {
+        if (rootDir == null || process == null) return;
+        try {
+            long pid = process.pid();
+            String startedAt = process.toHandle().info().startInstant()
+                    .map(DateTimeFormatter.ISO_INSTANT::format)
+                    .orElse("");
+            ClusterSessionState.updatePlayitProcessInfo(
+                    rootDir, pid, startedAt);
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean isMatchingPlayitProcessHandle(
+            long expectedPid,
+            String expectedStartIso,
+            long actualPid,
+            String commandOrCmdLine,
+            Optional<Instant> actualStart
+    ) {
+        if (expectedPid <= 0 || actualPid != expectedPid) return false;
+        String cmdLower = commandOrCmdLine != null ? commandOrCmdLine.toLowerCase(Locale.ROOT) : "";
+        if (!cmdLower.contains("playit")) {
+            return false;
+        }
+        if (expectedStartIso == null || expectedStartIso.isBlank()
+                || actualStart == null || actualStart.isEmpty()) {
+            return false;
+        }
+        try {
+            Instant expectedStart = Instant.parse(expectedStartIso);
+            long diffMs = Math.abs(Duration.between(expectedStart, actualStart.get()).toMillis());
+            if (diffMs > 5000L) {
+                return false;
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+        return true;
+    }
+
+    public static ReapResult reapOrphanedPlayitProcess(Path rootDir) {
+        if (rootDir == null) return ReapResult.NO_RECORDED_PROCESS;
+        ClusterSessionState.RecoveryInspection inspection = ClusterSessionState.inspect(rootDir);
+        if (inspection.sessionCorrupt()) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "playit.orphan.reap_blocked",
+                    "reason=corrupt_cluster_session");
+            return ReapResult.BLOCKED_UNVERIFIED;
+        }
+        ClusterSessionState session = inspection.session();
+        long pid = session.playitPid();
+        if (pid <= 0) {
+            return ReapResult.NO_RECORDED_PROCESS;
+        }
+        String recordedStart = session.playitStartedAt();
+        try {
+            Optional<ProcessHandle> match = ProcessHandle.allProcesses()
+                    .filter(ph -> ph.pid() == pid)
+                    .findFirst();
+            if (match.isEmpty() || !match.get().isAlive()) {
+                ClusterSessionState.clearPlayitProcessInfo(rootDir);
+                return ReapResult.PROCESS_NOT_RUNNING;
+            }
+
+            ProcessHandle ph = match.get();
+            String cmd = ph.info().command().orElse("") + " " + ph.info().commandLine().orElse("");
+            if (!isMatchingPlayitProcessHandle(pid, recordedStart, ph.pid(), cmd, ph.info().startInstant())) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "playit.orphan.reap_blocked",
+                        "pid=" + pid + ", reason=process_identity_unverified");
+                System.err.println("[Playit Reaper] Cannot safely verify the recorded Playit process (PID "
+                        + pid + "). Close it or resolve the stale process record before starting another tunnel.");
+                return ReapResult.BLOCKED_UNVERIFIED;
+            }
+
+            ph.destroyForcibly();
+            ph.onExit().get(5, TimeUnit.SECONDS);
+            if (ph.isAlive()) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "playit.orphan.reap_blocked",
+                        "pid=" + pid + ", reason=process_did_not_exit");
+                return ReapResult.BLOCKED_UNVERIFIED;
+            }
+            ClusterSessionState.clearPlayitProcessInfo(rootDir);
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "playit.orphan.reaped",
+                    "pid=" + pid + ", destroyed=true");
+            System.out.println("[Playit Reaper] Cleaned up orphaned Playit process (PID " + pid + ").");
+            return ReapResult.REAPED;
+        } catch (Exception e) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "playit.orphan.reap_error",
+                    "pid=" + pid + ", reason=" + RuntimeLogger.quoteRuntimeLogField(e.getMessage()));
+            return ReapResult.BLOCKED_UNVERIFIED;
         }
     }
 }

@@ -8,7 +8,10 @@ import com.cluster.cloud.lock.LeaseState;
 import com.cluster.cloud.lock.RemoteStopService;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.server.HostMotd;
+import com.cluster.server.PaperFlushMonitor;
+import com.cluster.server.PlayitService;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.ProcessRunner;
 import com.cluster.util.RuntimeLogger;
@@ -43,10 +46,12 @@ public final class ServerKiller {
     private static volatile boolean isShuttingDown = false;
     private static final AtomicBoolean cleanupExecuted = new AtomicBoolean(false);
     private static final AtomicBoolean failStopDispatched = new AtomicBoolean(false);
+    private static final AtomicBoolean gracefulStopRequested = new AtomicBoolean(false);
     private static Thread shutdownHookThread = null;
     private static Process activeMcProcess = null;
     private static Process activePlayitProcess = null;
     private static BufferedWriter activeMcStdin = null;
+    private static volatile Instant finalFlushConfirmedAt = null;
     private static volatile Consumer<String> activeFailStopListener = null;
 
     static {
@@ -59,11 +64,20 @@ public final class ServerKiller {
     public static void prepareNewLaunchSession() {
         CloudLockManager.registerFailStopHandler(ServerKiller::failStopActiveHosting);
         CloudLockManager.registerDivergentMarkerChecker(ServerKiller::hasDivergentMarker);
+        CloudLockManager.clearCurrentSession();
+        CloudLockManager.setActiveLockId(null);
         cleanupExecuted.set(false);
         isShuttingDown = false;
         CloudSyncService.setShuttingDown(false);
         failStopDispatched.set(false);
+        gracefulStopRequested.set(false);
+        finalFlushConfirmedAt = null;
         clearActiveRuntimeProcesses();
+    }
+
+    public static void prepareNewLaunchSession(Path rootDir) {
+        prepareNewLaunchSession();
+        PaperFlushMonitor.clearForWorkspace(rootDir);
     }
 
     public static boolean isShuttingDown() {
@@ -89,6 +103,64 @@ public final class ServerKiller {
         return activeMcStdin;
     }
 
+    public static boolean requestGracefulStop(Path rootDir, Process mcProcess, BufferedWriter mcStdin) {
+        if (mcProcess == null || !mcProcess.isAlive() || mcStdin == null
+                || !gracefulStopRequested.compareAndSet(false, true)) {
+            return false;
+        }
+
+        PaperFlushMonitor monitor = PaperFlushMonitor.getForWorkspace(rootDir);
+        try {
+            if (monitor != null && !monitor.isServerReady()) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "shutdown.flush.skipped",
+                        "reason=server_still_booting");
+                System.out.println("[Shutdown] PaperMC is still booting; issuing stop directly without save-all flush.");
+                return true;
+            }
+            if (monitor != null) {
+                monitor.beginFlushAttempt();
+            }
+            synchronized (mcStdin) {
+                mcStdin.write("save-all flush\n");
+                mcStdin.flush();
+            }
+
+            if (monitor != null) {
+                PaperFlushMonitor.FlushResult result = monitor.awaitCompletion(PaperFlushMonitor.DEFAULT_FLUSH_TIMEOUT_MS);
+                if (result.confirmed() && result.confirmedAt() != null) {
+                    finalFlushConfirmedAt = result.confirmedAt();
+                    RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "shutdown.flush.confirmed",
+                            "timestamp=" + DateTimeFormatter.ISO_INSTANT.format(result.confirmedAt()));
+                } else {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "shutdown.flush.unconfirmed",
+                            "detail=" + RuntimeLogger.quoteRuntimeLogField(result.detail()));
+                    System.err.println("[Shutdown] Paper did not confirm the final save; the upload will use an unconfirmed/offline timestamp.");
+                }
+            } else {
+                RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "shutdown.flush.unconfirmed",
+                        "reason=no_flush_monitor");
+            }
+        } catch (Exception e) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "shutdown.flush.exception",
+                    "detail=" + RuntimeLogger.quoteRuntimeLogField(e.getMessage()));
+            System.err.println("[Shutdown] Could not confirm the final Paper save: " + e.getMessage());
+        } finally {
+            if (monitor != null) {
+                monitor.clearPending();
+            }
+            try {
+                synchronized (mcStdin) {
+                    mcStdin.write("stop\n");
+                    mcStdin.flush();
+                }
+            } catch (IOException e) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "shutdown.stop.command_failed",
+                        "detail=" + RuntimeLogger.quoteRuntimeLogField(e.getMessage()));
+            }
+        }
+        return true;
+    }
+
     public static void registerActivePlayitProcess(Process playitProcess) {
         activePlayitProcess = playitProcess;
     }
@@ -112,7 +184,8 @@ public final class ServerKiller {
 
     public static boolean hasDivergentMarker(Path rootDir) {
         if (rootDir == null) return false;
-        return Files.exists(rootDir.resolve(DIVERGENT_MARKER_FILE));
+        if (Files.exists(rootDir.resolve(DIVERGENT_MARKER_FILE))) return true;
+        return ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock();
     }
 
     public static void markLocalWorldDivergent(Path rootDir, String reason, String lockId) {
@@ -181,7 +254,9 @@ public final class ServerKiller {
         if (session != null) {
             session.transitionToLost(reason);
         }
-        markLocalWorldDivergent(rootDir, reason, lockId);
+        if (rootDir != null) {
+            ClusterSessionState.markSupersededByForceUnlock(rootDir);
+        }
 
         // Terminate external rclone processes as well as canceling the Java futures.
         // A cancelled future does not stop an already-running child process.
@@ -200,6 +275,7 @@ public final class ServerKiller {
                 activePlayitProcess.destroyForcibly();
             } catch (Exception ignored) {}
         }
+        PlayitService.reapOrphanedPlayitProcess(rootDir);
 
         // Stop Minecraft server cleanly if possible, otherwise forcibly
         BufferedWriter mcWriter = activeMcStdin;
@@ -287,21 +363,24 @@ public final class ServerKiller {
                 }
             } catch (Exception ignored) {}
         }
+        if (rootDir != null) {
+            ClusterSessionState.clearPlayitProcessInfo(rootDir);
+        }
 
+        boolean paperExitUnclean = false;
         if (mcProcess != null && mcProcess.isAlive()) {
             System.out.println("[Shutdown] Gracefully stopping Minecraft server...");
+            requestGracefulStop(rootDir, mcProcess, mcStdin);
             try {
-                if (mcStdin != null) {
-                    synchronized (mcStdin) {
-                        mcStdin.write("stop\n");
-                        mcStdin.flush();
-                    }
-                }
                 boolean finished = mcProcess.waitFor(60, TimeUnit.SECONDS);
                 if (!finished) {
                     mcProcess.destroyForcibly();
+                    mcProcess.waitFor(2, TimeUnit.SECONDS);
                 }
             } catch (Exception ignored) {}
+        }
+        if (mcProcess != null) {
+            paperExitUnclean = mcProcess.isAlive() || mcProcess.exitValue() != 0;
         }
 
         // Concurrency Guard: Await any in-flight cloud autosave before commencing final shutdown push
@@ -330,12 +409,22 @@ public final class ServerKiller {
                 cleanupResult = recoverySaved
                         ? CleanupResult.FAILED
                         : CleanupResult.FAILED_RECOVERY_BACKUP;
+            } else if (shouldPushWorld && paperExitUnclean) {
+                System.err.println("[Shutdown] Paper did not exit cleanly; final cloud push and lock release are withheld.");
+                cleanupResult = CleanupResult.FAILED;
             } else if (shouldPushWorld && !hosterMotdRestored) {
                 System.err.println("[HOSTER MOTD GUARD] Final cloud push skipped; lock retained because server.properties could not be restored.");
                 cleanupResult = CleanupResult.FAILED;
             } else if (shouldPushWorld) {
                 System.out.println("[B2 Sync] Pushing final world and server state to Backblaze B2...");
-                boolean pushed = CloudSyncService.pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, true);
+                Instant confirmedFlushAt = finalFlushConfirmedAt;
+                String saveTs = confirmedFlushAt != null
+                        ? DateTimeFormatter.ISO_INSTANT.format(confirmedFlushAt)
+                        : null;
+                String saveSrc = confirmedFlushAt != null
+                        ? ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED
+                        : null;
+                boolean pushed = CloudSyncService.pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, true, saveTs, saveSrc);
                 if (pushed) {
                     boolean emergencyReservation = EmergencyModeFileState.isMarkerActive(rootDir);
                     boolean stopSignalCleared = !emergencyReservation || RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
@@ -354,11 +443,17 @@ public final class ServerKiller {
                         System.err.println("\n========================================================");
                         System.err.println("[WARN] World pushed, but cloud lock release could not be verified (or emergency stop-signal cleanup failed).");
                         System.err.println(emergencyReservation
-                                ? "  Persistent emergency reservation remains; retry release or use Emergency Force Unlock."
-                                : "  Cloud lock may remain active until lease timeout.");
+                                ? "  Persistent emergency reservation remains; retry Push & Unlock or use Force Unlock."
+                                : "  Persistent cloud lock remains active; retry Push & Unlock or use Force Unlock.");
                         System.err.println("========================================================\n");
                         cleanupResult = CleanupResult.FAILED;
                     }
+                } else if ((session != null && session.getState() == LeaseState.LOST) || hasDivergentMarker(rootDir)) {
+                    System.err.println("\n========================================================");
+                    System.err.println("[LOCK SUPERSEDED] Cloud lock was Force-Unlocked or lost during final push.");
+                    System.err.println("  Local unpushed world remains preserved for Case C recovery.");
+                    System.err.println("========================================================\n");
+                    cleanupResult = CleanupResult.FAILED;
                 } else {
                     System.err.println("\n========================================================");
                     System.err.println("[SAFETY GUARD] Outbound push failed or could not be verified.");
@@ -389,6 +484,7 @@ public final class ServerKiller {
             Files.deleteIfExists(lockPath);
         } catch (IOException ignored) {}
 
+        PaperFlushMonitor.clearForWorkspace(rootDir);
         clearActiveRuntimeProcesses();
         RuntimeLogger.logRuntimeEvent(rootDir,
                 cleanupResult == CleanupResult.CLOUD_SYNCED || cleanupResult == CleanupResult.LOCAL_ONLY

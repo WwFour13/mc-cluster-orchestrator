@@ -1,5 +1,6 @@
 package com.cluster.cloud.lock;
 
+import com.cluster.app.ServerKiller;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.CommandResult;
 import com.cluster.util.ProcessRunner;
@@ -91,10 +92,18 @@ public final class RemoteStopService {
                             }
                             Thread.sleep(5000); // 5s
                             synchronized (mcStdin) {
-                                mcStdin.write("say [CLUSTER] Stopping now. All progress is saved!\n");
-                                mcStdin.write("save-all flush\n");
-                                mcStdin.write("stop\n");
+                                mcStdin.write("say [CLUSTER] Stopping now. Saving the final world...\n");
                                 mcStdin.flush();
+                            }
+                            if (ServerKiller.getActiveMcProcess() != null) {
+                                ServerKiller.requestGracefulStop(
+                                        rootDir, ServerKiller.getActiveMcProcess(), mcStdin);
+                            } else {
+                                synchronized (mcStdin) {
+                                    mcStdin.write("save-all flush\n");
+                                    mcStdin.write("stop\n");
+                                    mcStdin.flush();
+                                }
                             }
                             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "remote_stop.countdown.complete",
                                     "action=stop_issued");

@@ -1,6 +1,7 @@
 package com.cluster.cloud.sync;
 
 import com.cluster.app.ServerKiller;
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockLease;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
@@ -8,6 +9,7 @@ import com.cluster.cloud.lock.EmergencyModeFileState;
 import com.cluster.cloud.lock.LeaseState;
 import com.cluster.server.HostMotd;
 import com.cluster.server.PaperDownloader;
+import com.cluster.server.PaperFlushMonitor;
 import com.cluster.util.ClusterUtils;
 import com.cluster.util.CommandResult;
 import com.cluster.util.ProcessRunner;
@@ -20,6 +22,7 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -92,10 +95,6 @@ public final class CloudSyncService {
         }
     }
 
-    public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force) {
-        return pullFromB2(rootDir, rclone, b2Target, staleMin, force, -1, -1.0);
-    }
-
     public static final double EMPTY_WORLD_EGRESS_BLOCK_THRESHOLD_MB = 50.0;
     public static final double HARD_EGRESS_BLOCK_THRESHOLD_MB = 600.0;
 
@@ -123,61 +122,122 @@ public final class CloudSyncService {
         return null;
     }
 
+    public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force) {
+        return pullFromB2(rootDir, rclone, b2Target, staleMin, force, -1, -1.0);
+    }
+
     public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force, int knownCloudGen, double knownEstMb) {
+        return pullFromB2(rootDir, rclone, b2Target, staleMin, force, knownCloudGen, -1, knownEstMb, false, false);
+    }
+
+    public static boolean pullFromB2(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            int staleMin,
+            boolean force,
+            int knownCloudGen,
+            int knownCloudIncGen,
+            double knownEstMb,
+            boolean bypassNewerLocalGuard,
+            boolean cleanReplaceWorld
+    ) {
         return HostMotd.withTransferLock(() -> {
             long startedNanos = System.nanoTime();
             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.pull.begin",
-                    "force=" + force + ", knownCloudGeneration=" + knownCloudGen);
+                    "force=" + force + ", knownCloudGeneration=" + knownCloudGen
+                            + ", knownCloudIncrementalGen=" + knownCloudIncGen
+                            + ", cleanReplace=" + cleanReplaceWorld);
             boolean pulled = HostMotd.ensureHosterMotdSafeForTransfer(rootDir, "cloud pull")
-                    && pullFromB2Locked(rootDir, rclone, b2Target, staleMin, force, knownCloudGen, knownEstMb);
+                    && pullFromB2Locked(rootDir, rclone, b2Target, staleMin, force,
+                            knownCloudGen, knownCloudIncGen, knownEstMb, bypassNewerLocalGuard, cleanReplaceWorld);
             RuntimeLogger.logRuntimeEvent(rootDir, pulled ? "INFO" : "WARN",
                     pulled ? "sync.pull.complete" : "sync.pull.failed",
                     "force=" + force + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
+                            + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir)
                             + ", elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
             return pulled;
         });
     }
 
     private static boolean pullFromB2Locked(Path rootDir, String rclone, String b2Target, int staleMin,
-                                            boolean force, int knownCloudGen, double knownEstMb) {
+                                            boolean force, int knownCloudGen, int knownCloudIncGen,
+                                            double knownEstMb, boolean bypassNewerLocalGuard,
+                                            boolean cleanReplaceWorld) {
         if (!SyncFilterValidator.ensureFilterIntegrity(rootDir)) return false;
-        if (!force && CloudLockManager.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
+        CloudLockInspection lockInspection = CloudLockManager.inspectCloudLock(rootDir, rclone, b2Target);
+        if (lockInspection.isActiveLock()) {
+            String ownedLockId = CloudLockManager.getActiveLockId();
+            boolean ownsNormalLock = force
+                    && lockInspection.status() == CloudLockInspection.Status.ACTIVE_NORMAL
+                    && ownedLockId != null
+                    && !ownedLockId.isBlank()
+                    && ownedLockId.equals(lockInspection.lockId());
+            if (!ownsNormalLock) {
+                System.err.println("[SAFETY GUARD] Pull aborted: a remote host holds the persistent cloud lock.");
+                return false;
+            }
+        } else if (lockInspection.status() != CloudLockInspection.Status.RELEASED
+                && lockInspection.status() != CloudLockInspection.Status.NOT_FOUND) {
+            System.err.println("[SAFETY GUARD] Pull aborted: cloud lock status could not be verified ("
+                    + lockInspection.detailMessage() + ").");
             return false;
         }
 
-        // Recovery Guard: If previous session was lost and marked divergent, preserve local world before pulling
-        boolean recoveryPull = ServerKiller.hasDivergentMarker(rootDir);
-        if (recoveryPull) {
-            System.err.println("\n========================================================");
-            System.err.println("[STALE-HOST RECOVERY] Local world was marked divergent from a lost session.");
-            System.err.println("  Preserving local world into backups/ before syncing fresh cloud world.");
-            System.err.println("========================================================\n");
-            ServerKiller.preserveLocalWorldAsRecovery(rootDir);
+        ClusterSessionState.RecoveryInspection localInspection = ClusterSessionState.inspect(rootDir);
+        boolean recoveryPull = ServerKiller.hasDivergentMarker(rootDir)
+                || localInspection.legacyDivergentMarkerPresent()
+                || localInspection.session().supersededByForceUnlock()
+                || cleanReplaceWorld;
+
+        CloudGenerationResult cloudCheck = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+        if (cloudCheck.status() != CloudGenerationResult.Status.OK
+                && cloudCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.pull.aborted",
+                    "reason=cloud_manifest_unavailable, status=" + cloudCheck.status());
+            System.err.println("[B2 Sync] Cannot verify cloud manifest before pull: " + cloudCheck.detailMessage());
+            return false;
+        }
+        if (!ClusterManifest.isVersionCompatible(cloudCheck.minOrchestratorVersion())) {
+            System.err.println("[VERSION GATE] Cluster requires orchestrator v" + cloudCheck.minOrchestratorVersion()
+                    + " (Local is v" + ClusterUtils.APP_VERSION + "). Pull aborted.");
+            return false;
         }
 
-        int cloudGen = knownCloudGen > 0 ? knownCloudGen : ClusterManifest.readCloudGeneration(rootDir, rclone, b2Target);
-        int localGen = ClusterManifest.readLocalGeneration(rootDir);
+        if ((knownCloudGen > 0 && knownCloudGen != cloudCheck.generation())
+                || (knownCloudIncGen >= 0 && knownCloudIncGen != cloudCheck.incrementalGen())) {
+            System.err.printf("[SAFETY GUARD] Cloud world changed after confirmation (confirmed #%d.%d, current #%d.%d). "
+                            + "Pull aborted; refresh the cloud status and confirm again.%n",
+                    knownCloudGen, knownCloudIncGen, cloudCheck.generation(), cloudCheck.incrementalGen());
+            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.pull.aborted",
+                    "reason=cloud_tuple_changed_after_confirmation, confirmed=" + knownCloudGen + "." + knownCloudIncGen
+                            + ", current=" + cloudCheck.worldTuple().format());
+            return false;
+        }
 
-        // Zero-Egress Generation Short-Circuit:
-        // If local generation matches cloud generation and local world exists, skip downloading
-        if (!recoveryPull && localGen > 0 && cloudGen > 0 && localGen == cloudGen && !ClusterUtils.isWorldEmpty(rootDir)) {
+        int cloudGen = cloudCheck.generation();
+        int cloudInc = cloudCheck.incrementalGen();
+        int localGen = localInspection.session().baseGeneration();
+        int localInc = localInspection.session().baseIncrementalGen();
+        boolean dirtyOrUnverified = recoveryPull
+                || localInspection.sessionCorrupt()
+                || localInspection.session().unpushedChanges()
+                || localInspection.session().emergencyMode();
+
+        // Zero-Egress Tuple Short-Circuit:
+        // Skip only when clean AND BOTH generation and incremental_gen match.
+        if (!dirtyOrUnverified && localGen > 0 && cloudGen > 0
+                && localGen == cloudGen && localInc == cloudInc
+                && !ClusterUtils.isWorldEmpty(rootDir)) {
             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.pull.skipped",
-                    "reason=generation_match, generation=" + cloudGen);
-            System.out.printf("[B2 Sync] Local base matches Cloud Generation #%d. Zero-egress bypass active (0 MB cloud download).%n", cloudGen);
-            return true;
-        }
-
-        // Quota Cap Resilience: If cloud is quota-capped but local world exists, allow local run
-        if (cloudGen == -1 && !ClusterUtils.isWorldEmpty(rootDir)) {
-            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.pull.skipped",
-                    "reason=cloud_quota_or_generation_unavailable, localGeneration=" + localGen);
-            System.out.println("[B2 Sync] Backblaze B2 daily download quota is active, but local world is intact.");
-            System.out.printf("[B2 Sync] Launching existing local world (Generation #%d). Progress will push upon shutdown.%n", localGen);
+                    "reason=tuple_match, generation=" + cloudGen + ", incrementalGen=" + cloudInc);
+            System.out.printf("[B2 Sync] Local base matches Cloud Generation #%d.%d. Zero-egress bypass active (0 MB cloud download).%n",
+                    cloudGen, cloudInc);
             return true;
         }
 
         // Pre-Flight Egress Guard Calculation (use knownEstMb if already calculated by caller)
-        double estMb = knownEstMb >= 0 ? knownEstMb : estimateEgressMb(rootDir, rclone, b2Target, cloudGen);
+        double estMb = knownEstMb >= 0 ? knownEstMb : estimateEgressMb(rootDir, rclone, b2Target, cloudGen, cloudInc);
         if (knownEstMb < 0) {
             System.out.printf("[B2 Sync] Cloud sync volume: %.1f MB estimated.%n", estMb);
         }
@@ -209,23 +269,20 @@ public final class CloudSyncService {
             }
         }
 
-        // Newer-Local-File Guard: If local world exists and was modified AFTER the cloud generation timestamp,
-        // do not blindly overwrite local files!
-        if (rootDir != null && !ClusterUtils.isWorldEmpty(rootDir)) {
+        // Newer-Local-File Guard: Unless user explicitly confirmed Stash & Pull, do not overwrite newer local files.
+        if (!bypassNewerLocalGuard && rootDir != null && !ClusterUtils.isWorldEmpty(rootDir)) {
             Path localLevel = rootDir.resolve("world").resolve("level.dat");
             if (Files.exists(localLevel)) {
                 try {
                     Instant localMod = Files.getLastModifiedTime(localLevel).toInstant();
-                    CloudGenerationResult cGen = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
-                    if (cGen.timestamp() != null && !cGen.timestamp().isEmpty()) {
-                        Instant cloudInstant = Instant.parse(cGen.timestamp());
+                    if (cloudCheck.timestamp() != null && !cloudCheck.timestamp().isEmpty()) {
+                        Instant cloudInstant = Instant.parse(cloudCheck.timestamp());
                         if (localMod.isAfter(cloudInstant.plus(Duration.ofMinutes(10)))) {
                             System.err.println("\n========================================================");
                             System.err.println("[CONFLICT DETECTED] Local world files are NEWER than cloud generation!");
                             System.err.printf("  Local world modified : %s%n", localMod);
                             System.err.printf("  Cloud manifest time  : %s%n", cloudInstant);
                             System.err.println("  Inbound pull halted to prevent overwriting newer unpushed progress.");
-                            System.err.println("  Tip: If this machine holds the active progress, verify base generation.");
                             System.err.println("========================================================\n");
                             return false;
                         }
@@ -234,9 +291,44 @@ public final class CloudSyncService {
             }
         }
 
-        System.out.printf("[B2 Sync] Pulling latest state from Backblaze B2 (Cloud Gen #%d vs Local Gen #%d)...%n", cloudGen, localGen);
+        if (recoveryPull && rootDir != null && !ClusterUtils.isWorldEmpty(rootDir)) {
+            System.err.println("\n========================================================");
+            System.err.println("[RECOVERY BACKUP] Preserving existing local world into backups/ before pulling cloud state.");
+            System.err.println("========================================================\n");
+            if (ServerKiller.preserveLocalWorldAsRecovery(rootDir) == null) {
+                System.err.println("[SAFETY GUARD] Recovery backup failed; aborting pull to protect local world files.");
+                return false;
+            }
+        }
+
+        Path stagedWorldsDir = null;
+        List<String> stagedWorldNames = new ArrayList<>();
+        if (cleanReplaceWorld && rootDir != null) {
+            try {
+                List<String> existingWorldDirs = resolveSyncableWorldDirectories(rootDir);
+                if (!existingWorldDirs.isEmpty()) {
+                    stagedWorldsDir = rootDir.resolve("backups").resolve(".staging-world-" + UUID.randomUUID().toString().substring(0, 8));
+                    Files.createDirectories(stagedWorldsDir);
+                    for (String dirName : existingWorldDirs) {
+                        Path srcDir = rootDir.resolve(dirName);
+                        if (Files.exists(srcDir)) {
+                            Files.move(srcDir, stagedWorldsDir.resolve(dirName), StandardCopyOption.REPLACE_EXISTING);
+                            stagedWorldNames.add(dirName);
+                        }
+                    }
+                }
+            } catch (IOException stageEx) {
+                System.err.println("[SAFETY GUARD] Could not cleanly stage divergent world directories: " + stageEx.getMessage());
+                restoreStagedWorlds(rootDir, stagedWorldsDir, stagedWorldNames);
+                return false;
+            }
+        }
+
+        System.out.printf("[B2 Sync] Pulling latest state from Backblaze B2 (Cloud Gen #%d.%d vs Local Gen #%d.%d)...%n",
+                cloudGen, cloudInc, localGen, localInc);
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.pull.transfer.begin",
-                "cloudGeneration=" + cloudGen + ", localGeneration=" + localGen
+                "cloudGeneration=" + cloudGen + ", cloudIncrementalGen=" + cloudInc
+                        + ", localGeneration=" + localGen + ", localIncrementalGen=" + localInc
                         + ", estimatedMb=" + String.format(Locale.ROOT, "%.1f", estMb));
         Path filterPath = rootDir.resolve("rclone-filter.txt");
         List<String> cmd = new ArrayList<>();
@@ -283,13 +375,17 @@ public final class CloudSyncService {
 
         CommandResult res = ProcessRunner.runCommand(rootDir, cmd.toArray(new String[0]));
         if (res.exitCode() == 0) {
-            ClusterManifest.writeLocalGeneration(rootDir, cloudGen);
+            deleteDirectoryRecursivelyQuietly(stagedWorldsDir);
+            ClusterSessionState.completeCleanCloudSync(rootDir, cloudGen, cloudInc);
+            ClusterManifest.writeLocalManifestFile(rootDir, cloudGen, cloudInc,
+                    cloudCheck.lastSaveTimestamp(), cloudCheck.lastSaveSource());
             ServerKiller.clearDivergentMarker(rootDir);
             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.pull.transfer.success",
-                    "generation=" + cloudGen);
-            System.out.printf("[B2 Sync] Inbound synchronization complete (World Generation #%d).%n", cloudGen);
+                    "generation=" + cloudGen + ", incrementalGen=" + cloudInc);
+            System.out.printf("[B2 Sync] Inbound synchronization complete (World Generation #%d.%d).%n", cloudGen, cloudInc);
             return true;
         } else {
+            restoreStagedWorlds(rootDir, stagedWorldsDir, stagedWorldNames);
             RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.pull.transfer.failed",
                     "exitCode=" + res.exitCode()
                             + ", quotaExceeded=" + isQuotaExceeded(res)
@@ -309,66 +405,142 @@ public final class CloudSyncService {
         }
     }
 
+    private static void restoreStagedWorlds(Path rootDir, Path stagedWorldsDir, List<String> stagedWorldNames) {
+        if (rootDir == null || stagedWorldsDir == null || !Files.exists(stagedWorldsDir)) return;
+        for (String dirName : stagedWorldNames) {
+            Path staged = stagedWorldsDir.resolve(dirName);
+            Path target = rootDir.resolve(dirName);
+            if (Files.exists(staged)) {
+                try {
+                    deleteDirectoryRecursivelyQuietly(target);
+                    Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ignored) {}
+            }
+        }
+        deleteDirectoryRecursivelyQuietly(stagedWorldsDir);
+    }
+
+    private static void deleteDirectoryRecursivelyQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (var walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
+
     public static boolean pushToB2(Path rootDir, String rclone, String b2Target, String host, int staleMin, String bwLimit, boolean isNormalTeardown) {
+        return pushToB2(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown, null, null);
+    }
+
+    public static boolean pushToB2(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String host,
+            int staleMin,
+            String bwLimit,
+            boolean isNormalTeardown,
+            String confirmedSaveTimestamp,
+            String confirmedSaveSource
+    ) {
         return HostMotd.withTransferLock(() -> {
             long startedNanos = System.nanoTime();
             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.push.begin",
                     "host=" + host + ", finalTeardown=" + isNormalTeardown
-                            + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir));
+                            + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
+                            + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir));
             boolean pushed = HostMotd.ensureHosterMotdSafeForTransfer(rootDir, "cloud push")
-                    && pushToB2Locked(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown);
+                    && pushToB2Locked(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown,
+                            confirmedSaveTimestamp, confirmedSaveSource);
             RuntimeLogger.logRuntimeEvent(rootDir, pushed ? "INFO" : "ERROR",
                     pushed ? "sync.push.complete" : "sync.push.failed",
                     "host=" + host + ", finalTeardown=" + isNormalTeardown
                             + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
+                            + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir)
                             + ", elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
             return pushed;
         });
     }
 
-    private static boolean pushToB2Locked(Path rootDir, String rclone, String b2Target, String host,
-                                          int staleMin, String bwLimit, boolean isNormalTeardown) {
+    private static boolean pushToB2Locked(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String host,
+            int staleMin,
+            String bwLimit,
+            boolean isNormalTeardown,
+            String confirmedSaveTimestamp,
+            String confirmedSaveSource
+    ) {
         if (!SyncFilterValidator.ensureFilterIntegrity(rootDir)) return false;
-        if (EmergencyModeFileState.isMarkerActive(rootDir)) {
-            if (!isNormalTeardown) {
-                System.err.println("[EMERGENCY MODE] Incremental cloud push blocked; the final push will release the persistent reservation.");
-                return false;
-            }
-            if (!EmergencyHosting.verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
-                System.err.println("[EMERGENCY RESERVATION] Final push refused because this host cannot verify its persistent cloud reservation.");
-                return false;
-            }
+
+        ClusterSessionState.RecoveryInspection localInspection = ClusterSessionState.inspect(rootDir);
+        if (localInspection.sessionCorrupt()) {
+            System.err.println("[SAFETY GUARD] Outbound cloud push rejected: " + localInspection.detailMessage());
+            return false;
         }
-        // Stale-host fail-stop validation: session must not be LOST and must have valid lease
+        boolean emergencyActive = EmergencyModeFileState.isMarkerActive(rootDir);
+        if (emergencyActive && !isNormalTeardown) {
+            System.err.println("[EMERGENCY MODE] Incremental cloud push blocked; the final push will release the persistent reservation.");
+            return false;
+        }
+
         CloudLockLease session = CloudLockManager.getCurrentSession();
-        if (session != null) {
-            if (session.getState() == LeaseState.LOST) {
-                System.err.println("[STALE-HOST GUARD] Outbound cloud push rejected: Hosting session is permanently LOST.");
-                return false;
-            }
-            if (!session.isLeaseValid()) {
-                CloudLockManager.triggerFailStop(rootDir, "Lease expired prior to outbound push.");
-                return false;
-            }
+        if (session != null && session.getState() == LeaseState.LOST) {
+            System.err.println("[STALE-HOST GUARD] Outbound cloud push rejected: Session was permanently superseded.");
+            return false;
         }
-        if (ServerKiller.hasDivergentMarker(rootDir)) {
-            System.err.println("[STALE-HOST GUARD] Outbound cloud push rejected: Local world is marked divergent from a previously lost session.");
+        if (localInspection.session().supersededByForceUnlock()
+                || localInspection.legacyDivergentMarkerPresent()
+                || ServerKiller.hasDivergentMarker(rootDir)) {
+            System.err.println("[STALE-HOST GUARD] Outbound cloud push rejected: Local world is marked divergent or superseded.");
             return false;
         }
 
-        if (!isNormalTeardown && CloudLockManager.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
+        String expectedLockId = session != null && !session.getLockId().isBlank()
+                ? session.getLockId()
+                : (CloudLockManager.getActiveLockId() != null && !CloudLockManager.getActiveLockId().isBlank()
+                        ? CloudLockManager.getActiveLockId()
+                        : localInspection.session().activeLockId());
+
+        if (emergencyActive && !EmergencyHosting.verifyEmergencyCloudLock(rootDir, rclone, b2Target)) {
+            System.err.println("[EMERGENCY RESERVATION] Final push refused because this host cannot verify its persistent cloud reservation.");
             return false;
         }
 
-        // Optimistic Concurrency Control: verify generation alignment
-        int cloudGen = ClusterManifest.readCloudGeneration(rootDir, rclone, b2Target);
-        int localGen = ClusterManifest.readLocalGeneration(rootDir);
+        CloudLockManager.OwnershipVerification preOwnership =
+                CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, emergencyActive);
+        if (preOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
+            System.err.println("[SAFETY GUARD] Outbound push rejected (" + preOwnership
+                    + "): Cloud lock ownership could not be positively verified.");
+            return false;
+        }
 
-        if (cloudGen > 0 && localGen > 0 && localGen < cloudGen) {
+        // Optimistic Concurrency Control & Version Gate: verify tuple alignment and minimum orchestrator version
+        CloudGenerationResult cloudCheck = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+        if (cloudCheck.status() != CloudGenerationResult.Status.OK
+                && cloudCheck.status() != CloudGenerationResult.Status.FRESH_BUCKET) {
+            System.err.println("[SAFETY GUARD] Outbound push aborted: cloud manifest unavailable (" + cloudCheck.detailMessage() + ").");
+            return false;
+        }
+        if (!ClusterManifest.isVersionCompatible(cloudCheck.minOrchestratorVersion())) {
+            System.err.println("[VERSION GATE] Outbound push blocked: cluster requires orchestrator v"
+                    + cloudCheck.minOrchestratorVersion() + " (Local is v" + ClusterUtils.APP_VERSION + ").");
+            return false;
+        }
+
+        ClusterManifest.WorldTuple localTuple = localInspection.session().baseTuple();
+        ClusterManifest.WorldTuple cloudTuple = cloudCheck.worldTuple();
+        int cloudGen = cloudCheck.generation();
+        int localGen = localTuple.generation();
+
+        if (cloudGen > 0 && localGen > 0 && localTuple.compareTo(cloudTuple) < 0) {
             System.err.println("\n========================================================");
-            System.err.printf("[CONFLICT DETECTED] Cloud is on Generation #%d, but your local base is Generation #%d.%n", cloudGen, localGen);
+            System.err.printf("[CONFLICT DETECTED] Cloud is on Generation #%s, but your local base is Generation #%s.%n",
+                    cloudTuple.format(), localTuple.format());
             System.err.println("[REJECTED] Push aborted to prevent overwriting newer progress!");
-            System.err.println("You must run 'sync_pull' first to update your local files.");
             System.err.println("========================================================\n");
             return false;
         }
@@ -436,19 +608,25 @@ public final class CloudSyncService {
 
         CommandResult res = ProcessRunner.runCommand(rootDir, cmd.toArray(new String[0]));
         if (res.exitCode() == 0) {
-            // Re-verify session state before writing manifest to prevent committing if lease was lost during upload
-            if (session != null) {
-                if (session.getState() == LeaseState.LOST) {
-                    System.err.println("[STALE-HOST GUARD] World uploaded, but session became LOST during upload. Aborting manifest write.");
-                    return false;
-                }
-                if (!session.isLeaseValid()) {
-                    CloudLockManager.triggerFailStop(rootDir, "Lease expired during world copy upload.");
-                    return false;
-                }
+            // Re-verify cloud lock ownership immediately before committing manifest.json
+            CloudLockManager.OwnershipVerification postOwnership =
+                    CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, emergencyActive);
+            if (postOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
+                System.err.println("[STALE-HOST GUARD] World files uploaded, but lock ownership verification failed ("
+                        + postOwnership + "). Aborting manifest commit.");
+                return false;
             }
             int nextGen = Math.max(cloudGen, localGen) + 1;
-            boolean genWritten = ClusterManifest.writeCloudGeneration(rootDir, rclone, b2Target, nextGen, host);
+            String saveTs = confirmedSaveTimestamp;
+            String saveSource = confirmedSaveSource;
+            if (saveTs == null || saveTs.isBlank()) {
+                saveTs = resolveLocalWorldSaveTimestampFallback(rootDir);
+                saveSource = ClusterManifest.SAVE_SOURCE_OFFLINE_PUSH;
+            } else if (saveSource == null || saveSource.isBlank()) {
+                saveSource = ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED;
+            }
+            boolean genWritten = ClusterManifest.writeCloudGeneration(
+                    rootDir, rclone, b2Target, nextGen, 0, host, saveTs, saveSource);
             if (!genWritten) {
                 System.err.println("\n========================================================");
                 System.err.println("[SAFETY GUARD] World files uploaded, but writing cloud manifest.json failed or timed out.");
@@ -456,7 +634,8 @@ public final class CloudSyncService {
                 System.err.println("========================================================\n");
                 return false;
             }
-            ClusterManifest.writeLocalGeneration(rootDir, nextGen);
+            ClusterSessionState.updateAfterFinalPush(rootDir, nextGen);
+            ClusterManifest.writeLocalManifestFile(rootDir, nextGen, 0, saveTs, saveSource);
             System.out.printf("[B2 Sync] Outbound synchronization complete (Advanced to Generation #%d).%n", nextGen);
             return true;
         } else {
@@ -655,7 +834,31 @@ public final class CloudSyncService {
         return dirs;
     }
 
+    private static String resolveLocalWorldSaveTimestampFallback(Path rootDir) {
+        if (rootDir != null) {
+            Path levelDat = rootDir.resolve("world").resolve("level.dat");
+            if (Files.exists(levelDat)) {
+                try {
+                    return DateTimeFormatter.ISO_INSTANT.format(Files.getLastModifiedTime(levelDat).toInstant());
+                } catch (IOException ignored) {}
+            }
+        }
+        return DateTimeFormatter.ISO_INSTANT.format(Instant.now());
+    }
+
     public static void triggerIncrementalPush(Path rootDir, String rclone, String b2Target, String bwLimit, BufferedWriter mcStdin) {
+        triggerIncrementalPush(rootDir, rclone, b2Target, bwLimit, mcStdin, null, PaperFlushMonitor.DEFAULT_FLUSH_TIMEOUT_MS);
+    }
+
+    public static void triggerIncrementalPush(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String bwLimit,
+            BufferedWriter mcStdin,
+            PaperFlushMonitor explicitMonitor,
+            long flushTimeoutMs
+    ) {
         if (shuttingDown) {
             RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.skipped", "reason=shutdown_in_progress");
             return;
@@ -670,20 +873,14 @@ public final class CloudSyncService {
             return;
         }
         CloudLockLease session = CloudLockManager.getCurrentSession();
-        if (session != null) {
-            if (session.getState() == LeaseState.LOST) {
-                RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=session_lost");
-                System.err.println("[STALE-HOST GUARD] Autosave cloud push skipped: Session is permanently LOST.");
-                return;
-            }
-            if (!session.isLeaseValid()) {
-                CloudLockManager.triggerFailStop(rootDir, "Lease expired prior to autosave cloud push.");
-                return;
-            }
+        if (session != null && session.getState() == LeaseState.LOST) {
+            RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=session_lost");
+            System.err.println("[STALE-HOST GUARD] Autosave cloud push skipped: Session was superseded.");
+            return;
         }
         if (ServerKiller.hasDivergentMarker(rootDir)) {
             RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=divergent_world_marker");
-            System.err.println("[STALE-HOST GUARD] Autosave cloud push skipped: World is marked divergent.");
+            System.err.println("[STALE-HOST GUARD] Autosave cloud push skipped: World is marked divergent/superseded.");
             return;
         }
 
@@ -694,38 +891,104 @@ public final class CloudSyncService {
         }
 
         RuntimeLogger.logBlankLine(rootDir);
+        ClusterSessionState.RecoveryInspection initialInsp = ClusterSessionState.inspect(rootDir);
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.begin",
-                "localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
+                "localGeneration=" + initialInsp.session().baseGeneration()
+                        + ", localIncrementalGen=" + initialInsp.session().baseIncrementalGen()
                         + ", bandwidthLimit=" + ((bwLimit != null && !bwLimit.isEmpty()) ? bwLimit : "10M"));
         activeIncrementalPush = CompletableFuture.runAsync(() -> {
+            boolean saveOffIssued = false;
             try {
-                if (mcStdin != null) {
-                    try {
-                        synchronized (mcStdin) {
-                            mcStdin.write("say [Cluster] Performing cloud checkpoint... A momentary micro-stutter may occur.\n");
-                            mcStdin.write("save-off\n");
-                            mcStdin.write("save-all flush\n");
-                            mcStdin.flush();
-                        }
-                        System.out.println("[Autosave] Initiated atomic chunk save & disk flush. Settling disk cache...");
-                        Thread.sleep(3000);
-                    } catch (Exception ignored) {}
+                ClusterSessionState.RecoveryInspection preInsp = ClusterSessionState.inspect(rootDir);
+                if (preInsp.sessionCorrupt() || preInsp.session().supersededByForceUnlock() || preInsp.legacyDivergentMarkerPresent()) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=superseded_or_corrupt_session");
+                    return;
+                }
+                CloudLockLease curSession = CloudLockManager.getCurrentSession();
+                String expectedLockId = curSession != null && !curSession.getLockId().isBlank()
+                        ? curSession.getLockId()
+                        : (CloudLockManager.getActiveLockId() != null && !CloudLockManager.getActiveLockId().isBlank()
+                                ? CloudLockManager.getActiveLockId()
+                                : preInsp.session().activeLockId());
+
+                CloudLockManager.OwnershipVerification preOwnership =
+                        CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, false);
+                if (preOwnership == CloudLockManager.OwnershipVerification.UNVERIFIED_TRANSIENT) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.skipped", "reason=cloud_unreachable_holding_local");
+                    System.out.println("[Autosave] Cloud unreachable; skipping incremental checkpoint (holding local state).");
+                    return;
+                }
+                if (preOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=lock_ownership_lost");
+                    return;
                 }
 
-                CloudLockLease pushSession = CloudLockManager.getCurrentSession();
-                if (pushSession != null) {
-                    if (pushSession.getState() == LeaseState.LOST) {
-                        CloudLockManager.triggerFailStop(rootDir, "Session became LOST immediately before incremental upload.");
-                        return;
-                    }
-                    if (!pushSession.isLeaseValid()) {
-                        CloudLockManager.triggerFailStop(rootDir, "Lease expired immediately before incremental upload.");
-                        return;
-                    }
-                }
-                if (ServerKiller.hasDivergentMarker(rootDir)) {
-                    CloudLockManager.triggerFailStop(rootDir, "Divergent marker detected immediately before incremental upload.");
+                CloudGenerationResult preManifest = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+                if (preManifest.status() != CloudGenerationResult.Status.OK) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.skipped",
+                            "reason=manifest_unavailable, status=" + preManifest.status());
                     return;
+                }
+                if (!ClusterManifest.isVersionCompatible(preManifest.minOrchestratorVersion())) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=version_gate_blocked");
+                    System.err.println("[VERSION GATE] Incremental upload skipped: cluster requires newer orchestrator v"
+                            + preManifest.minOrchestratorVersion());
+                    return;
+                }
+                if (preInsp.session().baseTuple().compareTo(preManifest.worldTuple()) < 0) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=tuple_behind_cloud");
+                    System.err.println("[CONFLICT GUARD] Incremental push skipped: local tuple is behind cloud manifest.");
+                    return;
+                }
+
+                PaperFlushMonitor monitor = explicitMonitor != null ? explicitMonitor : PaperFlushMonitor.getForWorkspace(rootDir);
+                if (mcStdin == null || monitor == null) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.skipped", "reason=no_flush_monitor_or_stdin");
+                    System.err.println("[Autosave] Skipping incremental push: cannot confirm save-all flush completion.");
+                    return;
+                }
+                if (explicitMonitor == null && !monitor.isServerReady()) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.skipped", "reason=server_still_booting");
+                    System.out.println("[Autosave] Skipping incremental push: PaperMC is still booting.");
+                    return;
+                }
+
+                Instant confirmedFlushAt;
+                try {
+                    monitor.beginFlushAttempt();
+                    synchronized (mcStdin) {
+                        mcStdin.write("say [Cluster] Performing cloud checkpoint... A momentary micro-stutter may occur.\n");
+                        mcStdin.write("save-off\n");
+                        saveOffIssued = true;
+                        mcStdin.write("save-all flush\n");
+                        mcStdin.flush();
+                    }
+                    System.out.println("[Autosave] Waiting for PaperMC save-all flush acknowledgment...");
+                    PaperFlushMonitor.FlushResult flushRes = monitor.awaitCompletion(flushTimeoutMs);
+                    if (!flushRes.confirmed() || flushRes.confirmedAt() == null) {
+                        RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.flush_failed",
+                                "detail=" + RuntimeLogger.quoteRuntimeLogField(flushRes.detail()));
+                        System.err.println("[Autosave] Incremental push skipped: " + flushRes.detail());
+                        return;
+                    }
+                    confirmedFlushAt = flushRes.confirmedAt();
+                } catch (Exception flushEx) {
+                    monitor.clearPending();
+                    RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.flush_exception",
+                            "detail=" + RuntimeLogger.quoteRuntimeLogField(flushEx.getMessage()));
+                    System.err.println("[Autosave] Failed to dispatch save-all flush: " + flushEx.getMessage());
+                    return;
+                }
+
+                // Resume normal PaperMC autosaving immediately after confirmed flush and before throttled upload
+                if (saveOffIssued) {
+                    try {
+                        synchronized (mcStdin) {
+                            mcStdin.write("save-on\n");
+                            mcStdin.flush();
+                        }
+                        saveOffIssued = false;
+                    } catch (Exception ignored) {}
                 }
 
                 String limit = (bwLimit != null && !bwLimit.isEmpty()) ? bwLimit : "10M";
@@ -757,9 +1020,40 @@ public final class CloudSyncService {
                     }
                 }
                 if (allOk && !syncedDims.isEmpty()) {
-                    RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.complete",
-                            "dimensions=" + String.join(",", syncedDims));
-                    System.out.println("[Autosave] Incremental world snapshot synced to Backblaze B2 (" + String.join(", ", syncedDims) + ").");
+                    // Re-verify lock ownership before committing manifest.json incremental_gen + 1
+                    CloudLockManager.OwnershipVerification postOwnership =
+                            CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, false);
+                    if (postOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
+                        RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.manifest_skipped",
+                                "reason=post_upload_ownership_" + postOwnership);
+                        System.err.println("[Autosave] Dimension upload completed, but lock ownership could not be verified ("
+                                + postOwnership + "); manifest not updated.");
+                        return;
+                    }
+                    int nextInc = preManifest.incrementalGen() + 1;
+                    String snapIso = DateTimeFormatter.ISO_INSTANT.format(confirmedFlushAt);
+                    boolean manifestOk = ClusterManifest.writeCloudGeneration(
+                            rootDir, rclone, b2Target,
+                            preManifest.generation(), nextInc,
+                            ClusterUtils.getHostName(),
+                            snapIso, ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED);
+                    if (manifestOk) {
+                        ClusterSessionState.updateAfterIncrementalPush(rootDir, preManifest.generation(), nextInc);
+                        ClusterManifest.writeLocalManifestFile(
+                                rootDir, preManifest.generation(), nextInc,
+                                snapIso, ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED);
+                        RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.complete",
+                                "dimensions=" + String.join(",", syncedDims)
+                                        + ", generation=" + preManifest.generation()
+                                        + ", incrementalGen=" + nextInc
+                                        + ", lastSaveTimestamp=" + snapIso);
+                        System.out.printf("[Autosave] Incremental world snapshot #%d.%d synced to Backblaze B2 (%s).%n",
+                                preManifest.generation(), nextInc, String.join(", ", syncedDims));
+                    } else {
+                        RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.manifest_failed",
+                                "expectedIncrementalGen=" + nextInc);
+                        System.err.println("[Autosave] World files uploaded, but updating manifest.json incremental_gen failed.");
+                    }
                 } else if (syncedDims.isEmpty() && allOk) {
                     RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.empty",
                             "reason=no_syncable_world_directories");
@@ -777,7 +1071,9 @@ public final class CloudSyncService {
                 if (mcStdin != null) {
                     try {
                         synchronized (mcStdin) {
-                            mcStdin.write("save-on\n");
+                            if (saveOffIssued) {
+                                mcStdin.write("save-on\n");
+                            }
                             mcStdin.write("say [Cluster] Cloud checkpoint complete! Normal autosaving resumed.\n");
                             mcStdin.flush();
                         }
@@ -788,7 +1084,35 @@ public final class CloudSyncService {
         });
     }
 
+    public static boolean publishVersionGateOnly(Path rootDir, String rclone, String b2Target) {
+        return HostMotd.withSafeTransferLock(rootDir, "version-gate manifest publish", () -> {
+            int staleMin = 12;
+            Path configPath = rootDir != null ? rootDir.resolve("config.json") : null;
+            if (configPath != null && Files.exists(configPath)) {
+                try {
+                    staleMin = ClusterUtils.extractJsonInt(Files.readString(configPath), "stale_timeout_minutes", 12);
+                } catch (IOException ignored) {}
+            }
+            try {
+                CloudLockManager.MaintenanceResult<Boolean> result = CloudLockManager.withMaintenanceLock(
+                        rootDir, rclone, b2Target, ClusterUtils.getHostName(), Math.max(1, staleMin),
+                        "version-gate-heartbeat", msg -> System.err.println("[VERSION GATE] " + msg),
+                        null, ServerKiller::clearActiveRuntimeProcesses,
+                        context -> ClusterManifest.publishVersionGateOnly(rootDir, rclone, b2Target, ClusterUtils.getHostName()));
+                return Boolean.TRUE.equals(result.value()) && result.lockReleased();
+            } catch (Exception e) {
+                System.err.println("[VERSION GATE] " + e.getMessage());
+                return false;
+            }
+        });
+    }
+
     public static boolean publishAdminUpdate(Path rootDir, String rclone, String b2Target) {
+        if ((rootDir != null && Files.exists(rootDir.resolve(".server_active.lock")))
+                || (CloudLockManager.getCurrentSession() != null && !CloudLockManager.isMaintenanceTaskActive())) {
+            System.err.println("[ADMIN PUBLISH] Refusing to publish while this cluster has an active hosting session.");
+            return false;
+        }
         return HostMotd.withSafeTransferLock(rootDir, "administrative cloud publish", () -> {
             int staleMin = 12;
             Path configPath = rootDir != null ? rootDir.resolve("config.json") : null;
@@ -848,6 +1172,11 @@ public final class CloudSyncService {
             System.err.println("[ERROR] Cannot publish: failed to verify cloud generation: " + cCheck.detailMessage());
             return false;
         }
+        if (!ClusterManifest.isVersionCompatible(cCheck.minOrchestratorVersion())) {
+            System.err.println("[VERSION GATE] Cannot publish: cluster requires orchestrator v"
+                    + cCheck.minOrchestratorVersion() + " (Local is v" + ClusterUtils.APP_VERSION + ").");
+            return false;
+        }
         int currentGen = cCheck.generation();
         if (currentGen < 0) {
             System.err.println("[ERROR] Cannot publish: invalid cloud generation (" + currentGen + ") detected. Aborting.");
@@ -890,11 +1219,14 @@ public final class CloudSyncService {
         }
 
         if (session != null && session.getState() == LeaseState.LOST) {
-            System.err.println("[STALE-HOST GUARD] Administrative update copy completed but the session became LOST.");
+            System.err.println("[STALE-HOST GUARD] Administrative update copy completed but the session was superseded.");
             return false;
         }
-        if (session != null && !session.isLeaseValid()) {
-            CloudLockManager.triggerFailStop(rootDir, "Lease expired during administrative update copy.");
+        CloudLockLease postSession = CloudLockManager.getCurrentSession();
+        String expectedLockId = postSession != null ? postSession.getLockId() : CloudLockManager.getActiveLockId();
+        if (CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, false)
+                != CloudLockManager.OwnershipVerification.VERIFIED) {
+            System.err.println("[STALE-HOST GUARD] Administrative update copy completed, but lock ownership could not be verified.");
             return false;
         }
 
@@ -904,15 +1236,17 @@ public final class CloudSyncService {
             System.err.println("[ERROR] Cannot publish: cloud manifest changed to an invalid state during copy.");
             return false;
         }
-        if (postCopyCheck.generation() != currentGen) {
-            System.err.printf("[ERROR] Cannot publish: cloud generation changed during copy (was #%d, now #%d). Retry safely.%n",
-                    currentGen, postCopyCheck.generation());
+        if (postCopyCheck.generation() != currentGen || postCopyCheck.incrementalGen() != cCheck.incrementalGen()) {
+            System.err.printf("[ERROR] Cannot publish: cloud tuple changed during copy (was #%s, now #%s). Retry safely.%n",
+                    cCheck.worldTuple().format(), postCopyCheck.worldTuple().format());
             return false;
         }
 
-        // Step 3: Increment and write manifest generation.
+        // Step 3: Increment and write manifest generation (preserving last_save_timestamp).
         int nextGen = currentGen + 1;
-        boolean manifestOk = ClusterManifest.writeCloudGeneration(rootDir, rclone, b2Target, nextGen, ClusterUtils.getHostName());
+        boolean manifestOk = ClusterManifest.writeCloudGeneration(
+                rootDir, rclone, b2Target, nextGen, 0, ClusterUtils.getHostName(),
+                postCopyCheck.lastSaveTimestamp(), postCopyCheck.lastSaveSource());
         if (!manifestOk) {
             System.err.println("[ERROR] Administrative update copied, but updating cloud manifest.json failed or timed out.");
             System.err.println("[WARN] Distribution was updated but generation counter was not incremented. Retry the publish to fix.");
@@ -1238,13 +1572,32 @@ public final class CloudSyncService {
     }
 
     public static double estimateEgressMb(Path rootDir, String rclone, String b2Target, int knownCloudGen) {
+        return estimateEgressMb(rootDir, rclone, b2Target, knownCloudGen, -1);
+    }
+
+    public static double estimateEgressMb(Path rootDir, String rclone, String b2Target, int knownCloudGen, int knownCloudIncGen) {
         if (b2Target == null || b2Target.isEmpty()) return 0.0;
         if (!SyncFilterValidator.ensureFilterIntegrity(rootDir)) return Double.POSITIVE_INFINITY;
 
-        // In-memory zero-egress short-circuit: If local generation matches cloud generation and world exists, egress is 0 MB
-        int localGen = ClusterManifest.readLocalGeneration(rootDir);
-        int cloudGen = knownCloudGen > 0 ? knownCloudGen : ClusterManifest.readCloudGeneration(rootDir, rclone, b2Target);
-        if (localGen > 0 && cloudGen > 0 && localGen == cloudGen && !ClusterUtils.isWorldEmpty(rootDir)) {
+        // In-memory zero-egress short-circuit: only when clean AND both generation and incremental_gen match
+        ClusterSessionState.RecoveryInspection insp = ClusterSessionState.inspect(rootDir);
+        int localGen = insp.session().baseGeneration();
+        int localInc = insp.session().baseIncrementalGen();
+        int cloudGen = knownCloudGen;
+        int cloudInc = knownCloudIncGen;
+        if (cloudGen <= 0 || cloudInc < 0) {
+            CloudGenerationResult cRes = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+            if (cloudGen <= 0) cloudGen = cRes.generation();
+            if (cloudInc < 0) cloudInc = cRes.incrementalGen();
+        }
+        boolean dirtyOrSuperseded = insp.sessionCorrupt()
+                || insp.session().unpushedChanges()
+                || insp.session().supersededByForceUnlock()
+                || insp.legacyDivergentMarkerPresent()
+                || ServerKiller.hasDivergentMarker(rootDir);
+        if (!dirtyOrSuperseded && localGen > 0 && cloudGen > 0
+                && localGen == cloudGen && localInc == cloudInc
+                && !ClusterUtils.isWorldEmpty(rootDir)) {
             return 0.0;
         }
 

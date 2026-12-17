@@ -1,11 +1,14 @@
 package com.cluster.app;
 
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
 import com.cluster.cloud.lock.EmergencyModeFileState;
 import com.cluster.cloud.lock.RemoteStopService;
+import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cloud.sync.SyncFilterValidator;
 import com.cluster.cluster.ClusterRegistry;
 import com.cluster.cluster.StarterPackArchive;
@@ -22,10 +25,15 @@ import com.cluster.util.ToolDownloader;
 
 import java.awt.GraphicsEnvironment;
 import javax.swing.JOptionPane;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -110,6 +118,7 @@ public class LauncherApp {
         ClusterRegistry registry = ClusterRegistry.getInstance(baseDir);
         Path activeRoot = registry.getActiveClusterPath(baseDir);
         RuntimeLogger.configureRuntimeLogging(activeRoot);
+        PlayitService.reapOrphanedPlayitProcess(activeRoot);
 
         boolean forceCli = false;
         String initialTestLogTitle = null;
@@ -153,7 +162,7 @@ public class LauncherApp {
                 return;
             }
             isSubcommand = switch (cmd) {
-                case "pull", "push", "publish-update", "publish", "push-update", "push-launcher",
+                case "pull", "push", "publish-update", "publish", "push-update", "publish-version-gate", "push-launcher",
                      "update", "unlock", "remote-stop", "cancel-stop", "status", "export-starterpack", "import-starterpack", "cleanup" -> true;
                 default -> false;
             };
@@ -278,7 +287,18 @@ public class LauncherApp {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
                     return;
                 }
-                CloudSyncService.pullFromB2(rootDir, rclone, b2Target, staleMin, force);
+                ClusterSessionState.RecoveryInspection pullInsp = ClusterSessionState.inspect(rootDir);
+                if (pullInsp.requiresRecoveryOrDirtyPrompt() && !force) {
+                    System.err.println("[RECOVERY GUARD] Local unpushed, emergency, or divergent state is active.");
+                    System.err.println("  Use the GUI or CLI hosting flow to choose Resume Local Save vs. Stash & Pull, or pass --force to stash and pull.");
+                    System.exit(1);
+                    return;
+                }
+                boolean pullOk = CloudSyncService.pullFromB2(
+                        rootDir, rclone, b2Target, staleMin, force, -1, -1, -1.0, force, force);
+                if (!pullOk) {
+                    System.exit(1);
+                }
                 return;
 
             case "push":
@@ -286,7 +306,22 @@ public class LauncherApp {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
                     return;
                 }
-                CloudSyncService.pushToB2(rootDir, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, false);
+                boolean pushOk = CloudSyncService.pushToB2(rootDir, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, false);
+                if (!pushOk) {
+                    System.exit(1);
+                }
+                return;
+
+            case "publish-version-gate":
+                if (!hasB2) {
+                    System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    return;
+                }
+                boolean gateOk = CloudSyncService.publishVersionGateOnly(rootDir, rclone, b2Target);
+                if (!gateOk) {
+                    System.exit(1);
+                }
+                System.out.println("[SUCCESS] Published version-gate-only manifest update (v" + ClusterUtils.APP_VERSION + ") without incrementing world generation.");
                 return;
 
             case "publish-update":
@@ -319,26 +354,7 @@ public class LauncherApp {
                 return;
 
             case "unlock":
-                System.out.println("[UNLOCK] Releasing local and cloud cluster locks...");
-                Files.deleteIfExists(lockPath);
-                if (hasB2) {
-                    boolean unlocked = CloudLockManager.forceReleaseCloudLock(rootDir, rclone, b2Target);
-                    if (unlocked) {
-                        if (EmergencyModeFileState.isMarkerActive(rootDir)) {
-                            ServerKiller.preserveLocalWorldAsRecovery(rootDir);
-                            ServerKiller.markLocalWorldDivergent(
-                                    rootDir,
-                                    "Emergency reservation manually force-unlocked before final push", "");
-                            EmergencyHosting.clearEmergencyMode(rootDir);
-                        }
-                        RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
-                        System.out.println("[UNLOCK] Emergency cluster unlock complete.");
-                    } else {
-                        System.err.println("[UNLOCK] Cloud lock release could not be verified; emergency marker retained.");
-                    }
-                } else {
-                    System.out.println("[UNLOCK] Local cluster lock removed.");
-                }
+                handleCliGuardedForceUnlock(rootDir, lockPath, configJson, rclone, b2Target, hasB2, force);
                 return;
 
             case "remote-stop":
@@ -362,18 +378,16 @@ public class LauncherApp {
 
             case "status":
                 System.out.println("[STATUS] Checking cluster lock & sync status...");
+                ClusterSessionState.RecoveryInspection statusLocal = ClusterSessionState.inspect(rootDir);
                 if (hasB2) {
-                    CommandResult catRes = CloudLockManager.readCloudLock(rootDir, rclone, b2Target);
-                    if (catRes.exitCode() == 0 && !catRes.stdout().isEmpty()) {
-                        boolean released = ClusterUtils.extractJsonBoolean(catRes.stdout(), "released", false);
-                        String activeHost = ClusterUtils.extractJsonString(catRes.stdout(), "host");
-                        if (released || activeHost == null || activeHost.trim().isEmpty()) {
-                            System.out.println("Cloud Lock: FREE (Released)");
-                        } else {
-                            System.out.println("Active Cloud Lock: " + catRes.stdout());
-                        }
-                    } else {
-                        System.out.println("Cloud Lock: FREE (No active host)");
+                    CloudLockInspection lockInsp = CloudLockManager.inspectCloudLock(rootDir, rclone, b2Target);
+                    switch (lockInsp.status()) {
+                        case RELEASED, NOT_FOUND -> System.out.println("Cloud Lock: FREE (" + lockInsp.detailMessage() + ")");
+                        case ACTIVE_NORMAL -> System.out.printf("Active Cloud Lock: host=%s, lock_id=%s, heartbeat=%s%n",
+                                lockInsp.host(), ClusterUtils.shortLockId(lockInsp.lockId()), lockInsp.timestamp());
+                        case ACTIVE_EMERGENCY -> System.out.printf("Active Emergency Reservation: host=%s, lock_id=%s, quota_reset_at=%s%n",
+                                lockInsp.host(), ClusterUtils.shortLockId(lockInsp.lockId()), lockInsp.quotaResetAt());
+                        default -> System.out.println("Cloud Lock: INDETERMINATE (" + lockInsp.status() + ": " + lockInsp.detailMessage() + ")");
                     }
                     CommandResult lsSignal = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", b2Target, "--files-only", "--include", "/remote_stop.signal", "--retries", "1");
                     if (lsSignal.exitCode() == 0 && lsSignal.stdout() != null && lsSignal.stdout().contains("remote_stop.signal")) {
@@ -386,9 +400,18 @@ public class LauncherApp {
                     } else {
                         System.out.println("Pending Remote Stop: None");
                     }
-                    int cloudGen = ClusterManifest.readCloudGeneration(rootDir, rclone, b2Target);
-                    int localGen = ClusterManifest.readLocalGeneration(rootDir);
-                    System.out.printf("Cloud World Generation: #%d | Local World Base: #%d%n", cloudGen, localGen);
+                    CloudGenerationResult cloudRes = ClusterManifest.checkCloudGeneration(rootDir, rclone, b2Target);
+                    System.out.printf("Cloud World Tuple: #%s | Local Base Tuple: #%s | Unpushed: %b | Superseded: %b | Emergency: %b%n",
+                            cloudRes.worldTuple().format(),
+                            statusLocal.session().baseTuple().format(),
+                            statusLocal.session().unpushedChanges(),
+                            statusLocal.session().supersededByForceUnlock(),
+                            statusLocal.session().emergencyMode());
+                    if (cloudRes.lastSaveTimestamp() != null && !cloudRes.lastSaveTimestamp().isBlank()) {
+                        System.out.printf("Last Confirmed Cloud Snapshot: %s (%s)%n",
+                                cloudRes.lastSaveTimestamp(),
+                                cloudRes.lastSaveSource() != null && !cloudRes.lastSaveSource().isBlank() ? cloudRes.lastSaveSource() : "recorded");
+                    }
                 }
                 if (Files.exists(lockPath)) {
                     System.out.println("Local Lock File: Present (" + Files.readString(lockPath) + ")");
@@ -446,7 +469,129 @@ public class LauncherApp {
                 return;
 
             default:
-                System.err.println("[ERROR] Unknown argument: " + cmd + " (Available: pull, push, publish-update, push-launcher, update, install-tools, unlock, status, remote-stop, cancel-stop, export-starterpack, import-starterpack)");
+                System.err.println("[ERROR] Unknown argument: " + cmd + " (Available: pull, push, publish-update, publish-version-gate, push-launcher, update, install-tools, unlock, status, remote-stop, cancel-stop, export-starterpack, import-starterpack)");
+        }
+    }
+
+    private static void handleCliGuardedForceUnlock(
+            Path rootDir,
+            Path lockPath,
+            String configJson,
+            String rclone,
+            String b2Target,
+            boolean hasB2,
+            boolean force
+    ) throws IOException {
+        if (!hasB2) {
+            Files.deleteIfExists(lockPath);
+            System.out.println("[UNLOCK] Local cluster lock removed.");
+            return;
+        }
+
+        String addr = resolveServerAddressForChecks(rootDir, configJson);
+        if (addr != null && !addr.isEmpty()) {
+            PingResult pr = MinecraftServerPinger.pingMinecraftServer(addr);
+            if (pr.isOnline) {
+                System.err.printf("[BLOCKED] Server and Playit tunnel '%s' are currently LIVE (%d/%d online).%n",
+                        addr, pr.onlinePlayers, pr.maxPlayers);
+                System.err.println("  Cannot Force Unlock while reachable — wait or use 'remote-stop'.");
+                System.exit(1);
+                return;
+            }
+        }
+
+        CloudLockManager.ForceUnlockPreflight preflight = CloudLockManager.prepareForceUnlock(rootDir, rclone, b2Target);
+        if (preflight.status() == CloudLockManager.ForceUnlockPreflight.Status.ALREADY_FREE) {
+            Files.deleteIfExists(lockPath);
+            System.out.println("[UNLOCK] " + preflight.detailMessage());
+            return;
+        }
+        if (preflight.status() == CloudLockManager.ForceUnlockPreflight.Status.BLOCKED) {
+            System.err.println("[BLOCKED] " + preflight.detailMessage());
+            System.exit(1);
+            return;
+        }
+
+        CloudLockInspection li = preflight.lockInspection();
+        CloudGenerationResult mf = preflight.manifestResult();
+        String snapshotTs = (mf.lastSaveTimestamp() != null && !mf.lastSaveTimestamp().isBlank())
+                ? mf.lastSaveTimestamp()
+                : mf.timestamp();
+        System.out.println("\n========================================================");
+        System.out.println("[FORCE UNLOCK WARNING]");
+        System.out.printf("  Lock Holder    : %s%n", li.host());
+        if (li.emergency()) {
+            System.out.printf("  Lock Type      : Persistent Emergency Reservation (resets: %s)%n", li.quotaResetAt());
+            System.out.println("  Notice         : Wait for the emergency host to push after quota recovery unless accepting data-loss risk.");
+        } else {
+            System.out.printf("  Last Heartbeat : %s (%s)%n", li.timestamp(), formatRelativeAge(li.timestamp()));
+        }
+        System.out.printf("  Cloud Snapshot : Gen #%s | %s (%s)%n",
+                mf.worldTuple().format(),
+                snapshotTs != null && !snapshotTs.isBlank() ? snapshotTs : "unknown",
+                formatRelativeAge(snapshotTs));
+        System.out.printf("  Data-Loss Risk : Gameplay on '%s' since that snapshot may not be synced and could be lost!%n", li.host());
+        System.out.printf("  Zombie Playit  : Confirm '%s' PC and Playit process are completely closed.%n", li.host());
+        System.out.println("========================================================");
+
+        if (!force) {
+            System.out.print("Type 'UNLOCK' to confirm Force Unlock: ");
+            BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            String answer = br.readLine();
+            if (answer == null || !"UNLOCK".equalsIgnoreCase(answer.trim())) {
+                System.out.println("[UNLOCK] Force Unlock cancelled.");
+                return;
+            }
+        }
+
+        CloudLockManager.ForceUnlockExecutionResult exec =
+                CloudLockManager.executeGuardedForceUnlock(rootDir, rclone, b2Target, preflight);
+        if (exec.alreadyFree()) {
+            Files.deleteIfExists(lockPath);
+            System.out.println("[UNLOCK] " + exec.detailMessage());
+            return;
+        }
+        if (!exec.unlocked()) {
+            System.err.println("[UNLOCK ABORTED] " + exec.detailMessage());
+            System.exit(1);
+            return;
+        }
+
+        Files.deleteIfExists(lockPath);
+        if (EmergencyModeFileState.isMarkerActive(rootDir)
+                || !ClusterSessionState.inspect(rootDir).session().activeLockId().isBlank()) {
+            ServerKiller.preserveLocalWorldAsRecovery(rootDir);
+            ClusterSessionState.markSupersededByForceUnlock(rootDir);
+            EmergencyHosting.clearEmergencyMode(rootDir);
+        }
+        RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
+        System.out.println("[UNLOCK] Cloud lock forcefully released and verified.");
+    }
+
+    public static String resolveServerAddressForChecks(Path rootDir, String configJson) {
+        String addr = ClusterUtils.extractJsonString(configJson, "server_address");
+        if (addr == null || addr.isEmpty()) {
+            addr = PlayitService.resolvePlayitAddressFromToml(rootDir);
+        }
+        if (addr == null || addr.isEmpty()) {
+            String domain = ClusterUtils.extractJsonString(configJson, "domain");
+            if (domain != null && !domain.isEmpty()) addr = domain + ".duckdns.org";
+        }
+        return addr;
+    }
+
+    public static String formatRelativeAge(String isoTimestamp) {
+        if (isoTimestamp == null || isoTimestamp.isBlank()) return "unknown age";
+        try {
+            Instant parsed = Instant.parse(isoTimestamp);
+            long mins = Math.max(0L, Duration.between(parsed, Instant.now()).toMinutes());
+            if (mins < 1) return "<1 min ago";
+            if (mins < 60) return mins + " min ago";
+            long hrs = mins / 60;
+            long remMins = mins % 60;
+            return hrs + "h " + remMins + "m ago";
+        } catch (Exception e) {
+            return "unknown age";
         }
     }
 }
