@@ -408,6 +408,28 @@ public final class ClusterAdminPanel {
         return panel;
     }
 
+    public void resetLabelsForSwitch() {
+        if (adminGenLabel != null) {
+            adminGenLabel.setText("Active World Generation: Checking cloud status...");
+            adminGenLabel.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
+            adminGenLabel.setToolTipText(null);
+        }
+        if (adminCoreLabel != null) {
+            adminCoreLabel.setText("Server Core Binary: Checking bin/core.dat...");
+            adminCoreLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        }
+        if (adminCloudLabel != null) {
+            adminCloudLabel.setText("Cloud Provider: Backblaze B2");
+            adminCloudLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        }
+        if (adminInviteKeyField != null) {
+            adminInviteKeyField.setText("");
+        }
+        if (settingsInviteTokenMirror != null) {
+            settingsInviteTokenMirror.accept("");
+        }
+    }
+
     public void updateAdminLabels(CloudGenerationResult cloudCheck, String bucket) {
         if (adminGenLabel == null || adminCloudLabel == null || cloudCheck == null) return;
         ClusterManifest.WorldTuple localTuple = ClusterManifest.readLocalTuple(ctx.rootDir);
@@ -481,8 +503,10 @@ public final class ClusterAdminPanel {
     }
 
     public void generateAndDisplayInviteToken() {
+        Path activeRoot = ctx.rootDir;
+        if (activeRoot == null) return;
         try {
-            Path cfg = ctx.rootDir.resolve("config.json");
+            Path cfg = activeRoot.resolve("config.json");
             if (!Files.exists(cfg)) {
                 adminInviteKeyField.setText("");
                 if (settingsInviteTokenMirror != null) settingsInviteTokenMirror.accept("");
@@ -497,7 +521,7 @@ public final class ClusterAdminPanel {
                 if (settingsInviteTokenMirror != null) settingsInviteTokenMirror.accept("");
                 return;
             }
-            int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 10);
+            int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 12);
             String bw = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
             if (bw == null || bw.isEmpty()) bw = "10M";
 
@@ -508,12 +532,6 @@ public final class ClusterAdminPanel {
             if (domain == null || domain.isEmpty()) {
                 domain = ClusterUtils.extractJsonString(json, "playit_address");
             }
-            if (domain == null || domain.isEmpty()) {
-                domain = PlayitService.resolvePlayitAddressFromToml(ctx.rootDir);
-                if (domain != null && !domain.isEmpty()) {
-                    ClusterUtils.saveServerAddressToConfig(ctx.rootDir, domain);
-                }
-            }
             String tokenVal = ClusterUtils.extractJsonString(json, "token");
 
             ClusterToken.ClusterConfig config = new ClusterToken.ClusterConfig(bucket, keyId, appKey, stale, bw, domain, tokenVal);
@@ -521,6 +539,27 @@ public final class ClusterAdminPanel {
             adminInviteKeyField.setText(token);
             if (settingsInviteTokenMirror != null) {
                 settingsInviteTokenMirror.accept(token);
+            }
+            if (domain == null || domain.isEmpty()) {
+                final String finalBw = bw;
+                ctx.workerPool.submit(() -> {
+                    String resolvedDomain = PlayitService.resolvePlayitAddressFromToml(activeRoot);
+                    if (resolvedDomain != null && !resolvedDomain.isBlank()) {
+                        ClusterUtils.saveServerAddressToConfig(activeRoot, resolvedDomain);
+                        if (activeRoot.equals(ctx.rootDir)) {
+                            String enrichedToken = ClusterToken.encode(new ClusterToken.ClusterConfig(
+                                    bucket, keyId, appKey, stale, finalBw, resolvedDomain, tokenVal));
+                            SwingUtilities.invokeLater(() -> {
+                                if (activeRoot.equals(ctx.rootDir)) {
+                                    adminInviteKeyField.setText(enrichedToken);
+                                    if (settingsInviteTokenMirror != null) {
+                                        settingsInviteTokenMirror.accept(enrichedToken);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
             }
         } catch (Exception ignored) {}
     }
@@ -666,7 +705,7 @@ public final class ClusterAdminPanel {
                 String keyId = ClusterUtils.extractJsonString(json, "b2_key_id");
                 String appKey = ClusterUtils.extractJsonString(json, "b2_application_key");
                 String endpoint = ClusterUtils.extractJsonString(json, "b2_endpoint");
-                if (bucket == null || bucket.isBlank() || keyId == null || appKey == null) {
+                if (bucket == null || bucket.isBlank() || keyId == null || keyId.isBlank() || appKey == null || appKey.isBlank()) {
                     Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
                     ctx.appendConsoleLog("[UNLOCK] B2 is not configured; cleared local lock file.");
                     ctx.invalidateCloudCache();
@@ -762,6 +801,8 @@ public final class ClusterAdminPanel {
                             if (exec.alreadyFree()) {
                                 Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
                                 ctx.appendConsoleLog("[UNLOCK] " + exec.detailMessage());
+                                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                                        exec.detailMessage(), "Cluster Lock Already Free", JOptionPane.INFORMATION_MESSAGE));
                             } else if (!exec.unlocked()) {
                                 ctx.appendConsoleLog("[UNLOCK ABORTED] " + exec.detailMessage());
                                 SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
@@ -770,14 +811,25 @@ public final class ClusterAdminPanel {
                             } else {
                                 Files.deleteIfExists(activeRoot.resolve(".server_active.lock"));
                                 String localLockId = ClusterSessionState.inspect(activeRoot).session().activeLockId();
+                                final boolean recoveryPreserved;
                                 if (EmergencyModeFileState.isMarkerActive(activeRoot)
                                         || (!localLockId.isBlank() && localLockId.equals(li.lockId()))) {
-                                    ServerKiller.preserveLocalWorldAsRecovery(activeRoot);
+                                    boolean worldEmpty = ClusterUtils.isWorldEmpty(activeRoot);
+                                    recoveryPreserved = worldEmpty || ServerKiller.preserveLocalWorldAsRecovery(activeRoot) != null;
                                     ClusterSessionState.markSupersededByForceUnlock(activeRoot);
                                     EmergencyHosting.clearEmergencyMode(activeRoot);
+                                } else {
+                                    recoveryPreserved = true;
                                 }
                                 RemoteStopService.cancelRemoteStop(activeRoot, rclone, b2Target);
-                                ctx.appendConsoleLog("[UNLOCK] Cluster lock forcefully released and verified (pre-existing world/local state preserved).");
+                                String preserveMsg = recoveryPreserved
+                                        ? "All pre-existing world/local states were preserved."
+                                        : "Warning: automatic recovery copy into backups/ failed, but your original world remains in world/.";
+                                ctx.appendConsoleLog("[UNLOCK] Cluster lock forcefully released and verified. " + preserveMsg);
+                                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(ctx.frame,
+                                        "Cloud lock forcefully released and verified.\n" + preserveMsg,
+                                        "Force Unlock Complete",
+                                        recoveryPreserved ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE));
                             }
                             ctx.invalidateCloudCache();
                             ctx.refreshCloudLockStatus(true);
@@ -797,6 +849,12 @@ public final class ClusterAdminPanel {
     }
 
     private void handlePublishAdminDistribution(ModernButton btn) {
+        if (ctx.isServerRunning || ctx.isServerStopping || ctx.emergencyPushInProgress.get()) {
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "Stop the active server session or pending push before publishing an admin distribution.",
+                    "Publish Blocked", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         int confirm = JOptionPane.showConfirmDialog(ctx.frame,
                 "This will upload your local plugins/, server.properties, spigot/bukkit configs,\n" +
                 "and runtime binaries to the cluster cloud distribution.\n\n" +
@@ -815,6 +873,10 @@ public final class ClusterAdminPanel {
                 Path cfg = activeRoot.resolve("config.json");
                 if (!Files.exists(cfg)) {
                     ctx.appendConsoleLog("[ERROR] config.json missing. Cannot determine cluster target.");
+                    SwingUtilities.invokeLater(() -> {
+                        btn.setText("SYNC CONFIGS & PLUGINS");
+                        btn.setEnabled(true);
+                    });
                     return;
                 }
                 String json = Files.readString(cfg);
@@ -880,6 +942,10 @@ public final class ClusterAdminPanel {
                 Path cfg = activeRoot.resolve("config.json");
                 if (!Files.exists(cfg)) {
                     ctx.appendConsoleLog("[ERROR] config.json missing. Cannot determine cluster target.");
+                    SwingUtilities.invokeLater(() -> {
+                        btn.setText("CLEAN CLOUD STORAGE");
+                        btn.setEnabled(true);
+                    });
                     return;
                 }
                 String json = Files.readString(cfg);

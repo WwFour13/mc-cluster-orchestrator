@@ -5,6 +5,9 @@ import com.cluster.cluster.ClusterRegistry;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.net.URI;
@@ -162,9 +165,13 @@ public final class ClusterTheme {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
                 Desktop.getDesktop().browse(new URI(url));
             } else {
-                boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
-                if (isWindows) {
+                String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+                if (os.contains("win")) {
                     new ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", url).start();
+                } else if (os.contains("mac")) {
+                    new ProcessBuilder("open", url).start();
+                } else {
+                    new ProcessBuilder("xdg-open", url).start();
                 }
             }
         } catch (Exception ex) {
@@ -172,5 +179,14 @@ public final class ClusterTheme {
                 errorLogger.accept("[ERROR] Failed to open URL: " + ex.getMessage());
             }
         }
+    }
+
+    public static void addSimpleDocumentListener(JTextComponent field, Runnable onChange) {
+        if (field == null || onChange == null) return;
+        field.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { onChange.run(); }
+            @Override public void removeUpdate(DocumentEvent e) { onChange.run(); }
+            @Override public void changedUpdate(DocumentEvent e) { onChange.run(); }
+        });
     }
 }

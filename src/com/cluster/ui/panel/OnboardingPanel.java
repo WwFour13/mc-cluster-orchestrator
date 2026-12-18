@@ -40,7 +40,6 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridLayout;
-import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -484,7 +483,15 @@ public final class OnboardingPanel {
                 return;
             }
 
-            Path targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            Path targetRoot;
+            try {
+                targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Invalid workspace directory path:\n" + ex.getMessage(),
+                        "Invalid Path", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
             if (!confirmTargetDirectorySafe(targetRoot)) {
                 return;
             }
@@ -533,9 +540,9 @@ public final class OnboardingPanel {
                                 + "Your existing active cluster was not modified, and no new cluster profile was saved. Check B2 connectivity/bucket state and retry.");
                     }
 
-                    saveInitialConfig(targetRoot, bucket, keyId, appKey, "8G");
+                    saveInitialConfig(targetRoot, bucket, keyId, appKey, "8G", host, 12, "10M", null, null);
 
-                    ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(bucket, keyId, appKey, 10, "10M", null, null);
+                    ClusterToken.ClusterConfig tokenCfg = new ClusterToken.ClusterConfig(bucket, keyId, appKey, 12, "10M", null, null);
                     String token = ClusterToken.encode(tokenCfg);
 
                     SwingUtilities.invokeLater(() -> {
@@ -661,35 +668,38 @@ public final class OnboardingPanel {
         cohostConnectBtn = new ModernButton("Connect & Save", ClusterTheme.COLOR_BLUE, Color.WHITE, 13, 8);
         cohostConnectBtn.setPreferredSize(new Dimension(180, 40));
 
-        cohostTokenField.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyReleased(KeyEvent e) {
-                String raw = cohostTokenField.getText().trim();
-                if (raw.startsWith(ClusterToken.PREFIX)) {
-                    ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
-                    if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
-                        cohostBucketField.setText(cfg.bucket());
-                        cohostKeyIdField.setText(cfg.keyId());
-                        cohostAppKeyField.setText(cfg.appKey());
-                        if (!cohostWorkspaceCustomized) {
-                            setTextProgrammatically(cohostWorkspaceField, suggestNewWorkspacePath(cfg.bucket()).toString());
-                        }
-                        cohostTokenField.setForeground(ClusterTheme.COLOR_EMERALD);
-                        cohostFeedbackLabel.setText("✔ Valid token decoded! Connected to bucket: " + cfg.bucket());
-                        cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_EMERALD);
-                        cohostConnectBtn.setEnabled(true);
-                        cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
-                        cohostConnectBtn.setText("Connect & Join Cluster");
-                        return;
+        ClusterTheme.addSimpleDocumentListener(cohostTokenField, () -> {
+            String raw = cohostTokenField.getText().trim();
+            if (raw.startsWith(ClusterToken.PREFIX)) {
+                ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
+                if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
+                    cohostBucketField.setText(cfg.bucket());
+                    cohostKeyIdField.setText(cfg.keyId());
+                    cohostAppKeyField.setText(cfg.appKey());
+                    if (!cohostWorkspaceCustomized) {
+                        setTextProgrammatically(cohostWorkspaceField, suggestNewWorkspacePath(cfg.bucket()).toString());
                     }
+                    cohostTokenField.setForeground(ClusterTheme.COLOR_EMERALD);
+                    cohostFeedbackLabel.setText("✔ Valid token decoded! Connected to bucket: " + cfg.bucket());
+                    cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_EMERALD);
+                    cohostConnectBtn.setEnabled(true);
+                    cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
+                    cohostConnectBtn.setText("Connect & Join Cluster");
+                    return;
                 }
-                if (raw.isEmpty()) {
-                    cohostFeedbackLabel.setText("Paste your mc-cluster:// invite token provided by the admin");
-                    cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
-                } else {
-                    cohostFeedbackLabel.setText("✖ Invalid mc-cluster:// token format");
-                    cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_ROSE);
-                }
+            }
+            if (raw.isEmpty()) {
+                cohostTokenField.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
+                cohostFeedbackLabel.setText("Paste your mc-cluster:// invite token provided by the admin");
+                cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+                cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_BLUE);
+                cohostConnectBtn.setText("Connect & Save");
+            } else {
+                cohostTokenField.setForeground(ClusterTheme.COLOR_ROSE);
+                cohostFeedbackLabel.setText("✖ Invalid mc-cluster:// token format");
+                cohostFeedbackLabel.setForeground(ClusterTheme.COLOR_ROSE);
+                cohostConnectBtn.setBackgroundColor(ClusterTheme.COLOR_BLUE);
+                cohostConnectBtn.setText("Connect & Save");
             }
         });
 
@@ -718,6 +728,7 @@ public final class OnboardingPanel {
             String bucket = cohostBucketField.getText().trim();
             String keyId = cohostKeyIdField.getText().trim();
             String appKey = cohostAppKeyField.getText().trim();
+            String hostName = cohostHostField != null ? cohostHostField.getText().trim() : "";
             String workspaceText = cohostWorkspaceField.getText().trim();
 
             if (bucket.isEmpty() || keyId.isEmpty() || appKey.isEmpty() || workspaceText.isEmpty()) {
@@ -727,14 +738,37 @@ public final class OnboardingPanel {
                 return;
             }
 
-            Path targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            Path targetRoot;
+            try {
+                targetRoot = Paths.get(workspaceText).toAbsolutePath().normalize();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Invalid storage directory path:\n" + ex.getMessage(),
+                        "Invalid Path", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
             if (!confirmTargetDirectorySafe(targetRoot)) {
                 return;
             }
 
+            int staleMinutes = 12;
+            String bwLimit = "10M";
+            String domain = null;
+            String tokenVal = null;
+            String rawToken = cohostTokenField != null ? cohostTokenField.getText().trim() : "";
+            if (rawToken.startsWith(ClusterToken.PREFIX)) {
+                ClusterToken.ClusterConfig decoded = ClusterToken.decode(rawToken);
+                if (decoded != null && decoded.bucket() != null && !decoded.bucket().isEmpty()) {
+                    if (decoded.staleMinutes() > 0) staleMinutes = decoded.staleMinutes();
+                    if (decoded.bandwidthLimit() != null && !decoded.bandwidthLimit().isEmpty()) bwLimit = decoded.bandwidthLimit().trim();
+                    if (decoded.domain() != null && !decoded.domain().isEmpty()) domain = decoded.domain().trim();
+                    if (decoded.token() != null && !decoded.token().isEmpty()) tokenVal = decoded.token().trim();
+                }
+            }
+
             try {
                 Files.createDirectories(targetRoot);
-                saveInitialConfig(targetRoot, bucket, keyId, appKey, "6G");
+                saveInitialConfig(targetRoot, bucket, keyId, appKey, "6G", hostName, staleMinutes, bwLimit, domain, tokenVal);
                 ctx.activateClusterWorkspace(targetRoot, true);
             } catch (IOException ex) {
                 JOptionPane.showMessageDialog(ctx.frame,
@@ -818,20 +852,45 @@ public final class OnboardingPanel {
         return true;
     }
 
-    private void saveInitialConfig(Path targetRoot, String bucket, String keyId, String appKey, String javaMem) throws IOException {
+    private void saveInitialConfig(
+            Path targetRoot,
+            String bucket,
+            String keyId,
+            String appKey,
+            String javaMem,
+            String hostName,
+            int staleMinutes,
+            String bwLimit,
+            String domain,
+            String duckToken
+    ) throws IOException {
         Path normalizedRoot = targetRoot.toAbsolutePath().normalize();
-        Path cfg = normalizedRoot.resolve("config.json");
+        String sanitizedKeyId = keyId != null ? keyId.trim().replaceAll("[^a-zA-Z0-9]", "") : "";
+        String cleanBw = (bwLimit != null && !bwLimit.isBlank()) ? bwLimit.trim() : "10M";
+        int effectiveStale = staleMinutes > 0 ? staleMinutes : 12;
+
         StringBuilder sb = new StringBuilder("{\n");
-        sb.append("  \"b2_bucket\": \"").append(bucket).append("\",\n");
-        sb.append("  \"b2_key_id\": \"").append(keyId).append("\",\n");
-        sb.append("  \"b2_application_key\": \"").append(appKey).append("\",\n");
-        sb.append("  \"java_memory\": \"").append(javaMem).append("\",\n");
-        sb.append("  \"stale_timeout_minutes\": 12,\n");
-        sb.append("  \"b2_bandwidth_limit\": \"10M\",\n");
+        sb.append("  \"b2_bucket\": \"").append(ClusterUtils.escapeJsonString(bucket)).append("\",\n");
+        sb.append("  \"b2_key_id\": \"").append(ClusterUtils.escapeJsonString(sanitizedKeyId)).append("\",\n");
+        sb.append("  \"b2_application_key\": \"").append(ClusterUtils.escapeJsonString(appKey)).append("\",\n");
+        if (hostName != null && !hostName.isBlank()) {
+            sb.append("  \"host_name\": \"").append(ClusterUtils.escapeJsonString(hostName.trim())).append("\",\n");
+        }
+        sb.append("  \"java_memory\": \"").append(ClusterUtils.escapeJsonString(javaMem)).append("\",\n");
+        sb.append("  \"stale_timeout_minutes\": ").append(effectiveStale).append(",\n");
+        sb.append("  \"b2_bandwidth_limit\": \"").append(ClusterUtils.escapeJsonString(cleanBw)).append("\",\n");
         sb.append("  \"heartbeat_seconds\": 300,\n");
-        sb.append("  \"save_interval_minutes\": 60\n");
-        sb.append("}\n");
-        Files.writeString(cfg, sb.toString());
+        sb.append("  \"save_interval_minutes\": 60");
+        if (domain != null && !domain.isBlank()) {
+            String cleanDomain = ClusterUtils.escapeJsonString(domain.trim());
+            sb.append(",\n  \"domain\": \"").append(cleanDomain).append("\"");
+            sb.append(",\n  \"server_address\": \"").append(cleanDomain).append("\"");
+        }
+        if (duckToken != null && !duckToken.isBlank()) {
+            sb.append(",\n  \"token\": \"").append(ClusterUtils.escapeJsonString(duckToken.trim())).append("\"");
+        }
+        sb.append("\n}\n");
+        ClusterUtils.writeConfigJsonAtomically(normalizedRoot, sb.toString());
 
         String existingId = null;
         for (ClusterRegistry.ClusterProfile cp : ctx.clusterRegistry.getClusters()) {
@@ -843,7 +902,7 @@ public final class OnboardingPanel {
         }
         String clusterId = existingId != null ? existingId : UUID.randomUUID().toString();
         ClusterRegistry.ClusterProfile profile = new ClusterRegistry.ClusterProfile(
-                clusterId, bucket, normalizedRoot.toString(), bucket, ""
+                clusterId, bucket, normalizedRoot.toString(), bucket, domain != null ? domain.trim() : ""
         );
         ctx.clusterRegistry.registerCluster(profile);
         ctx.clusterRegistry.setActiveClusterId(profile.id);

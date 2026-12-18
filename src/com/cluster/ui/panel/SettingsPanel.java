@@ -20,6 +20,7 @@ import javax.swing.JSpinner;
 import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import java.awt.BorderLayout;
@@ -30,8 +31,6 @@ import java.awt.Font;
 import java.awt.GridLayout;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
-import java.awt.event.KeyAdapter;
-import java.awt.event.KeyEvent;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -52,6 +51,8 @@ public final class SettingsPanel {
     private JTextField settingsBwLimitField;
     private JSpinner settingsHeartbeatSpinner;
     private JSpinner settingsAutosaveSpinner;
+    private boolean updatingFieldsProgrammatically = false;
+    private boolean tokenEditedByUser = false;
     private final JPanel rootPanel;
 
     public SettingsPanel(GuiContext ctx, Runnable onSettingsSavedCallback) {
@@ -66,7 +67,12 @@ public final class SettingsPanel {
 
     public void setDisplayedInviteTokenIfUnfocused(String token) {
         if (settingsTokenField != null && !settingsTokenField.hasFocus()) {
-            settingsTokenField.setText(token);
+            updatingFieldsProgrammatically = true;
+            try {
+                settingsTokenField.setText(token);
+            } finally {
+                updatingFieldsProgrammatically = false;
+            }
         }
     }
 
@@ -149,31 +155,30 @@ public final class SettingsPanel {
         settingsTokenFeedbackLbl.setFont(new Font("Segoe UI", Font.PLAIN, 11));
         settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
 
-        settingsTokenField.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyReleased(KeyEvent e) {
-                String raw = settingsTokenField.getText().trim();
-                if (raw.startsWith(ClusterToken.PREFIX)) {
-                    ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
-                    if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
-                        settingsBucketField.setText(cfg.bucket());
-                        settingsKeyIdField.setText(cfg.keyId());
-                        settingsAppKeyField.setText(cfg.appKey());
-                        if (cfg.bandwidthLimit() != null && !cfg.bandwidthLimit().isEmpty()) {
-                            settingsBwLimitField.setText(cfg.bandwidthLimit());
-                        }
-                        settingsTokenFeedbackLbl.setText("✔ Valid token detected: " + cfg.bucket() + " (Click 'Save Configuration' below to apply)");
-                        settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
-                        return;
+        ClusterTheme.addSimpleDocumentListener(settingsTokenField, () -> {
+            if (updatingFieldsProgrammatically) return;
+            tokenEditedByUser = true;
+            String raw = settingsTokenField.getText().trim();
+            if (raw.startsWith(ClusterToken.PREFIX)) {
+                ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
+                if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
+                    settingsBucketField.setText(cfg.bucket());
+                    settingsKeyIdField.setText(cfg.keyId());
+                    settingsAppKeyField.setText(cfg.appKey());
+                    if (cfg.bandwidthLimit() != null && !cfg.bandwidthLimit().isEmpty()) {
+                        settingsBwLimitField.setText(cfg.bandwidthLimit());
                     }
+                    settingsTokenFeedbackLbl.setText("✔ Valid token detected: " + cfg.bucket() + " (Click 'Save Configuration' below to apply)");
+                    settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
+                    return;
                 }
-                if (raw.isEmpty()) {
-                    settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
-                    settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
-                } else {
-                    settingsTokenFeedbackLbl.setText("✖ Invalid mc-cluster:// token format");
-                    settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_ROSE);
-                }
+            }
+            if (raw.isEmpty()) {
+                settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
+                settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+            } else {
+                settingsTokenFeedbackLbl.setText("✖ Invalid mc-cluster:// token format");
+                settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_ROSE);
             }
         });
 
@@ -279,18 +284,25 @@ public final class SettingsPanel {
     }
 
     private void clearSettingsFields() {
-        if (settingsBucketField != null) settingsBucketField.setText("");
-        if (settingsKeyIdField != null) settingsKeyIdField.setText("");
-        if (settingsAppKeyField != null) settingsAppKeyField.setText("");
-        if (settingsBwLimitField != null) settingsBwLimitField.setText("");
-        if (settingsTokenField != null && !settingsTokenField.hasFocus()) settingsTokenField.setText("");
-        if (settingsTokenFeedbackLbl != null) {
-            settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
-            settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+        updatingFieldsProgrammatically = true;
+        try {
+            if (settingsBucketField != null) settingsBucketField.setText("");
+            if (settingsKeyIdField != null) settingsKeyIdField.setText("");
+            if (settingsAppKeyField != null) settingsAppKeyField.setText("");
+            if (settingsBwLimitField != null) settingsBwLimitField.setText("");
+            if (settingsTokenField != null && !settingsTokenField.hasFocus()) settingsTokenField.setText("");
+            if (settingsTokenFeedbackLbl != null) {
+                settingsTokenFeedbackLbl.setText("Paste an mc-cluster:// invite token to configure cluster credentials");
+                settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
+            }
+            tokenEditedByUser = false;
+        } finally {
+            updatingFieldsProgrammatically = false;
         }
     }
 
     public void loadSettingsIntoFields() {
+        updatingFieldsProgrammatically = true;
         try {
             if (settingsStorageField != null && ctx.rootDir != null) {
                 settingsStorageField.setText(ctx.rootDir.toString());
@@ -317,7 +329,7 @@ public final class SettingsPanel {
             if (bucket != null && keyId != null && appKey != null && !bucket.isEmpty() && !keyId.isEmpty() && !appKey.isEmpty()) {
                 String domain = ClusterUtils.extractJsonString(json, "domain");
                 String tokenVal = ClusterUtils.extractJsonString(json, "token");
-                int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 10);
+                int stale = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 12);
                 ClusterToken.ClusterConfig config = new ClusterToken.ClusterConfig(bucket, keyId, appKey, stale, bw, domain, tokenVal);
                 String tokenStr = ClusterToken.encode(config);
                 if (settingsTokenField != null && !settingsTokenField.hasFocus()) {
@@ -336,41 +348,86 @@ public final class SettingsPanel {
                     settingsTokenFeedbackLbl.setForeground(ClusterTheme.COLOR_TEXT_MUTED);
                 }
             }
-        } catch (Exception ignored) {}
+            tokenEditedByUser = false;
+        } catch (Exception ignored) {
+        } finally {
+            updatingFieldsProgrammatically = false;
+        }
     }
 
     public void saveSettingsFromFieldsInternal(boolean showConfirmation) {
+        if (ctx.isServerRunning || ctx.isServerStopping || ctx.emergencyPushInProgress.get()) {
+            if (showConfirmation) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Cannot modify cluster configuration while a server session or push is active.",
+                        "Settings Locked", JOptionPane.WARNING_MESSAGE);
+            }
+            return;
+        }
         try {
-            Path cfg = ctx.rootDir.resolve("config.json");
+            Path targetRoot = ctx.rootDir;
+            if (settingsStorageField != null) {
+                String enteredDir = settingsStorageField.getText().trim();
+                if (!enteredDir.isEmpty()) {
+                    Path candidateRoot = java.nio.file.Paths.get(enteredDir).toAbsolutePath().normalize();
+                    if (!candidateRoot.equals(ctx.rootDir.toAbsolutePath().normalize())) {
+                        if (!Files.isDirectory(candidateRoot)) {
+                            if (showConfirmation) {
+                                JOptionPane.showMessageDialog(ctx.frame,
+                                        "Selected storage directory does not exist:\n" + candidateRoot,
+                                        "Invalid Directory", JOptionPane.WARNING_MESSAGE);
+                            }
+                            return;
+                        }
+                        targetRoot = candidateRoot;
+                    }
+                }
+            }
+            final Path finalRoot = targetRoot;
+            Path cfg = finalRoot.resolve("config.json");
             String domain = "";
             String token = "";
+            String endpoint = "";
+            String hostName = "";
             String serverJar = "bin/core.dat";
             String sAddr = "";
+            int staleMinutes = 12;
             if (Files.exists(cfg)) {
                 String oldJson = Files.readString(cfg);
                 domain = ClusterUtils.extractJsonString(oldJson, "domain");
                 token = ClusterUtils.extractJsonString(oldJson, "token");
+                endpoint = ClusterUtils.extractJsonString(oldJson, "b2_endpoint");
+                hostName = ClusterUtils.extractJsonString(oldJson, "host_name");
                 serverJar = ClusterUtils.extractJsonString(oldJson, "server_jar");
                 if (serverJar == null || serverJar.isEmpty()) serverJar = "bin/core.dat";
                 sAddr = ClusterUtils.extractJsonString(oldJson, "server_address");
+                staleMinutes = ClusterUtils.extractJsonInt(oldJson, "stale_timeout_minutes", 12);
             }
-            if (sAddr == null || sAddr.isEmpty()) {
-                sAddr = PlayitService.resolvePlayitAddressFromToml(ctx.rootDir);
-            }
-            if (settingsTokenField != null) {
+            if (tokenEditedByUser && settingsTokenField != null) {
                 String tokenInput = settingsTokenField.getText().trim();
                 if (tokenInput.startsWith(ClusterToken.PREFIX)) {
                     ClusterToken.ClusterConfig cfgFromToken = ClusterToken.decode(tokenInput);
                     if (cfgFromToken != null && cfgFromToken.bucket() != null && !cfgFromToken.bucket().isEmpty()) {
-                        settingsBucketField.setText(cfgFromToken.bucket());
-                        settingsKeyIdField.setText(cfgFromToken.keyId());
-                        settingsAppKeyField.setText(cfgFromToken.appKey());
-                        if (cfgFromToken.bandwidthLimit() != null && !cfgFromToken.bandwidthLimit().isEmpty()) {
-                            settingsBwLimitField.setText(cfgFromToken.bandwidthLimit());
+                        updatingFieldsProgrammatically = true;
+                        try {
+                            settingsBucketField.setText(cfgFromToken.bucket());
+                            settingsKeyIdField.setText(cfgFromToken.keyId());
+                            settingsAppKeyField.setText(cfgFromToken.appKey());
+                            if (cfgFromToken.bandwidthLimit() != null && !cfgFromToken.bandwidthLimit().isEmpty()) {
+                                settingsBwLimitField.setText(cfgFromToken.bandwidthLimit());
+                            }
+                        } finally {
+                            updatingFieldsProgrammatically = false;
+                        }
+                        if (cfgFromToken.staleMinutes() > 0) {
+                            staleMinutes = cfgFromToken.staleMinutes();
                         }
                         if (cfgFromToken.domain() != null && !cfgFromToken.domain().isEmpty()) {
                             domain = cfgFromToken.domain().trim();
                             sAddr = cfgFromToken.domain().trim();
+                        }
+                        if (cfgFromToken.token() != null && !cfgFromToken.token().isEmpty()) {
+                            token = cfgFromToken.token().trim();
                         }
                     }
                 }
@@ -379,33 +436,55 @@ public final class SettingsPanel {
                 domain = sAddr.trim();
             }
             StringBuilder sb = new StringBuilder("{\n");
-            sb.append("  \"server_jar\": \"").append(serverJar).append("\",\n");
+            sb.append("  \"server_jar\": \"").append(ClusterUtils.escapeJsonString(serverJar)).append("\",\n");
             if (sAddr != null && !sAddr.isEmpty()) {
-                sb.append("  \"server_address\": \"").append(sAddr.trim()).append("\",\n");
+                sb.append("  \"server_address\": \"").append(ClusterUtils.escapeJsonString(sAddr.trim())).append("\",\n");
             }
-            sb.append("  \"b2_bucket\": \"").append(settingsBucketField.getText().trim()).append("\",\n");
-            sb.append("  \"b2_key_id\": \"").append(settingsKeyIdField.getText().trim().replaceAll("[^a-zA-Z0-9]", "")).append("\",\n");
-            sb.append("  \"b2_application_key\": \"").append(settingsAppKeyField.getText().trim()).append("\",\n");
+            sb.append("  \"b2_bucket\": \"").append(ClusterUtils.escapeJsonString(settingsBucketField.getText().trim())).append("\",\n");
+            sb.append("  \"b2_key_id\": \"").append(ClusterUtils.escapeJsonString(settingsKeyIdField.getText().trim().replaceAll("[^a-zA-Z0-9]", ""))).append("\",\n");
+            sb.append("  \"b2_application_key\": \"").append(ClusterUtils.escapeJsonString(settingsAppKeyField.getText().trim())).append("\",\n");
+            if (endpoint != null && !endpoint.isEmpty()) {
+                sb.append("  \"b2_endpoint\": \"").append(ClusterUtils.escapeJsonString(endpoint.trim())).append("\",\n");
+            }
+            if (hostName != null && !hostName.isEmpty()) {
+                sb.append("  \"host_name\": \"").append(ClusterUtils.escapeJsonString(hostName.trim())).append("\",\n");
+            }
             sb.append("  \"java_memory\": \"").append(ctx.ramGbSupplier.getAsInt()).append("G\",\n");
-            sb.append("  \"stale_timeout_minutes\": 12,\n");
-            sb.append("  \"b2_bandwidth_limit\": \"").append(settingsBwLimitField.getText().trim()).append("\",\n");
+            sb.append("  \"stale_timeout_minutes\": ").append(staleMinutes > 0 ? staleMinutes : 12).append(",\n");
+            sb.append("  \"b2_bandwidth_limit\": \"").append(ClusterUtils.escapeJsonString(settingsBwLimitField.getText().trim())).append("\",\n");
             sb.append("  \"heartbeat_seconds\": ").append(settingsHeartbeatSpinner.getValue()).append(",\n");
             sb.append("  \"save_interval_minutes\": ").append(settingsAutosaveSpinner.getValue());
             if (domain != null && !domain.isEmpty()) {
-                sb.append(",\n  \"domain\": \"").append(domain).append("\"");
+                sb.append(",\n  \"domain\": \"").append(ClusterUtils.escapeJsonString(domain)).append("\"");
             }
             if (token != null && !token.isEmpty()) {
-                sb.append(",\n  \"token\": \"").append(token).append("\"");
+                sb.append(",\n  \"token\": \"").append(ClusterUtils.escapeJsonString(token)).append("\"");
             }
             sb.append("\n}\n");
-            Files.writeString(cfg, sb.toString());
+            ClusterUtils.writeConfigJsonAtomically(finalRoot, sb.toString());
+            if (sAddr == null || sAddr.isEmpty()) {
+                ctx.workerPool.submit(() -> {
+                    String resolved = PlayitService.resolvePlayitAddressFromToml(finalRoot);
+                    if (resolved != null && !resolved.isBlank()) {
+                        ClusterUtils.saveServerAddressToConfig(finalRoot, resolved);
+                        if (finalRoot.equals(ctx.rootDir)) {
+                            SwingUtilities.invokeLater(() -> ctx.ipAddressSetter.accept(resolved));
+                        }
+                    }
+                });
+            }
+            tokenEditedByUser = false;
+            if (!finalRoot.equals(ctx.rootDir)) {
+                ctx.activateClusterWorkspace(finalRoot, true);
+            } else {
+                loadSettingsIntoFields();
+                ctx.updatePrimaryButtonState();
+                ctx.invalidateCloudCache();
+                ctx.refreshCloudLockStatus(true);
+            }
             if (onSettingsSavedCallback != null) {
                 onSettingsSavedCallback.run();
             }
-            loadSettingsIntoFields();
-            ctx.updatePrimaryButtonState();
-            ctx.invalidateCloudCache();
-            ctx.refreshCloudLockStatus(true);
             if (showConfirmation) {
                 JOptionPane.showMessageDialog(ctx.frame, "Configuration successfully saved!", "Settings Saved", JOptionPane.INFORMATION_MESSAGE);
             }

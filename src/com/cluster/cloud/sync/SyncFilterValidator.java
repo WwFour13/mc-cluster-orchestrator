@@ -160,6 +160,144 @@ public final class SyncFilterValidator {
             "- /plugins/*playit*",
             "- /plugins/playit-gg/**");
 
+    private static final String DEFAULT_STRICT_ADMIN_DIST_FILTER = """
+# ========================================================
+# MC Cluster Orchestrator - Administrative Distribution Filter
+# Used by 'publish-update' and 'syncAdminDistribution'
+# ========================================================
+
+# Exclude local secrets, sessions, locks, caches, and world data
+- /config.json
+- /\\[template\\]config.json
+- /[template]config.json
+- /*.template.json
+- playit.toml
+- *.toml
+- .server_active.lock
+- .cluster_session
+- .emergency_host.json
+- .lost_host_recovery.json
+- cluster.lock
+- session.lock
+- **/session.lock
+- remote_stop.signal
+- *.zip
+- *.tar*
+- *.7z
+- *.rar
+- cohost-files*
+- *-cohost-files*
+- /world/**
+- /world*/**
+- /backups/**
+- /bin/**
+- /cache/**
+- /logs/**
+- /crash-reports/**
+- /.paper/**
+- /libraries/**
+- /versions/**
+- *.tmp
+- *.log
+- *.update
+- /MinecraftCluster.jar
+- /MinecraftCluster.jar.update
+- /ServerLauncher.jar
+- /ServerLauncher.jar.update
+- /plugins/ClusterGuard.jar
+- /plugins/ClusterGuard-*.jar
+- /plugins/*playit*
+- /plugins/playit-gg/**
+- /tools/**
+- *.bat
+- *.sh
+- *.command
+- *.ps1
+
+# Include runtime server assets, filters, plugins, and configs
++ /rclone-filter.txt
++ /admin-dist-filter.txt
++ /server.properties
++ /spigot.yml
++ /bukkit.yml
++ /commands.yml
++ /permissions.yml
++ /help.yml
++ /paper.yml
++ /wepif.yml
++ /config/**
++ /plugins/**
++ /server-icon.png
++ /eula.txt
+
+# Exclude any other loose files
+- *
+""";
+
+    private static final Set<String> ALLOWED_ADMIN_FILTER_INCLUDES = Set.of(
+            "+ /rclone-filter.txt",
+            "+ /admin-dist-filter.txt",
+            "+ /server.properties",
+            "+ /spigot.yml",
+            "+ /bukkit.yml",
+            "+ /commands.yml",
+            "+ /permissions.yml",
+            "+ /help.yml",
+            "+ /paper.yml",
+            "+ /wepif.yml",
+            "+ /config/**",
+            "+ /plugins/**",
+            "+ /server-icon.png",
+            "+ /eula.txt");
+
+    private static final List<String> REQUIRED_ADMIN_FILTER_EXCLUDES = List.of(
+            "- /config.json",
+            "- /\\[template\\]config.json",
+            "- /[template]config.json",
+            "- /*.template.json",
+            "- playit.toml",
+            "- *.toml",
+            "- .server_active.lock",
+            "- .cluster_session",
+            "- .emergency_host.json",
+            "- .lost_host_recovery.json",
+            "- cluster.lock",
+            "- session.lock",
+            "- **/session.lock",
+            "- remote_stop.signal",
+            "- *.zip",
+            "- *.tar*",
+            "- *.7z",
+            "- *.rar",
+            "- cohost-files*",
+            "- *-cohost-files*",
+            "- /world/**",
+            "- /world*/**",
+            "- /backups/**",
+            "- /bin/**",
+            "- /cache/**",
+            "- /logs/**",
+            "- /crash-reports/**",
+            "- /.paper/**",
+            "- /libraries/**",
+            "- /versions/**",
+            "- *.tmp",
+            "- *.log",
+            "- *.update",
+            "- /MinecraftCluster.jar",
+            "- /MinecraftCluster.jar.update",
+            "- /ServerLauncher.jar",
+            "- /ServerLauncher.jar.update",
+            "- /plugins/ClusterGuard.jar",
+            "- /plugins/ClusterGuard-*.jar",
+            "- /plugins/*playit*",
+            "- /plugins/playit-gg/**",
+            "- /tools/**",
+            "- *.bat",
+            "- *.sh",
+            "- *.command",
+            "- *.ps1");
+
     private static final Set<String> RETIRED_FILTER_INCLUDES = Set.of(
             "+ /START_SERVER.bat",
             "+ /START_SERVER.command");
@@ -204,6 +342,51 @@ public final class SyncFilterValidator {
             System.err.println("[Filter Guard] Could not create, read, or verify rclone-filter.txt; cloud sync is blocked: " + e.getMessage());
             return false;
         }
+    }
+
+    public static boolean ensureAdminFilterIntegrity(Path rootDir) {
+        if (rootDir == null) return false;
+        Path filterPath = rootDir.resolve("admin-dist-filter.txt");
+        try {
+            if (!Files.exists(filterPath)) {
+                Files.writeString(filterPath, DEFAULT_STRICT_ADMIN_DIST_FILTER.trim() + "\n", StandardCharsets.UTF_8);
+                System.out.println("[Filter Guard] Initialized admin-dist-filter.txt with strict default-deny allow-list.");
+            } else {
+                String content = Files.readString(filterPath, StandardCharsets.UTF_8);
+                if (!isStrictAdminFilter(content)) {
+                    Files.writeString(filterPath, DEFAULT_STRICT_ADMIN_DIST_FILTER.trim() + "\n", StandardCharsets.UTF_8);
+                    System.out.println("[Filter Guard] Updated admin-dist-filter.txt to strict default-deny allow-list.");
+                }
+            }
+            return isStrictAdminFilter(Files.readString(filterPath, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            System.err.println("[Filter Guard] Could not verify admin-dist-filter.txt: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean isStrictAdminFilter(String content) {
+        List<String> rules = content.lines()
+                .map(String::trim)
+                .filter(line -> !line.isEmpty() && !line.startsWith("#") && !line.startsWith(";"))
+                .toList();
+        if (rules.isEmpty() || !"- *".equals(rules.get(rules.size() - 1))) {
+            return false;
+        }
+        int firstInclude = rules.size();
+        for (int i = 0; i < rules.size(); i++) {
+            String rule = rules.get(i);
+            if (rule.startsWith("+ ")) {
+                firstInclude = Math.min(firstInclude, i);
+                if (!ALLOWED_ADMIN_FILTER_INCLUDES.contains(rule)) return false;
+            }
+        }
+        if (firstInclude == rules.size()) return false;
+        for (String reqExclude : REQUIRED_ADMIN_FILTER_EXCLUDES) {
+            int idx = rules.indexOf(reqExclude);
+            if (idx < 0 || idx >= firstInclude) return false;
+        }
+        return true;
     }
 
     private static boolean hasOnlyRetiredScriptIncludes(String content) {

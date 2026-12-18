@@ -18,8 +18,6 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridLayout;
-import java.awt.event.KeyAdapter;
-import java.awt.event.KeyEvent;
 
 /**
  * Modal dialog prompting for and decoding an {@code mc-cluster://} invite token.
@@ -69,27 +67,24 @@ public final class ClusterTokenDialog {
 
         final ClusterToken.ClusterConfig[] parsedHolder = new ClusterToken.ClusterConfig[1];
 
-        tokenInput.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyReleased(KeyEvent e) {
-                String raw = tokenInput.getText().trim();
-                if (raw.startsWith(ClusterToken.PREFIX)) {
-                    ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
-                    if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
-                        parsedHolder[0] = cfg;
-                        feedbackLbl.setText("✔ Valid token for cluster bucket: " + cfg.bucket());
-                        feedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
-                        connectBtn.setEnabled(true);
-                        connectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
-                        return;
-                    }
+        ClusterTheme.addSimpleDocumentListener(tokenInput, () -> {
+            String raw = tokenInput.getText().trim();
+            if (raw.startsWith(ClusterToken.PREFIX)) {
+                ClusterToken.ClusterConfig cfg = ClusterToken.decode(raw);
+                if (cfg != null && cfg.bucket() != null && !cfg.bucket().isEmpty()) {
+                    parsedHolder[0] = cfg;
+                    feedbackLbl.setText("✔ Valid token for cluster bucket: " + cfg.bucket());
+                    feedbackLbl.setForeground(ClusterTheme.COLOR_EMERALD);
+                    connectBtn.setEnabled(true);
+                    connectBtn.setBackgroundColor(ClusterTheme.COLOR_EMERALD);
+                    return;
                 }
-                parsedHolder[0] = null;
-                feedbackLbl.setText(raw.isEmpty() ? "Waiting for valid invite token..." : "✖ Invalid mc-cluster:// token format");
-                feedbackLbl.setForeground(raw.isEmpty() ? ClusterTheme.COLOR_TEXT_MUTED : ClusterTheme.COLOR_ROSE);
-                connectBtn.setEnabled(false);
-                connectBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
             }
+            parsedHolder[0] = null;
+            feedbackLbl.setText(raw.isEmpty() ? "Waiting for valid invite token..." : "✖ Invalid mc-cluster:// token format");
+            feedbackLbl.setForeground(raw.isEmpty() ? ClusterTheme.COLOR_TEXT_MUTED : ClusterTheme.COLOR_ROSE);
+            connectBtn.setEnabled(false);
+            connectBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
         });
 
         connectBtn.addActionListener(e -> {
@@ -119,17 +114,32 @@ public final class ClusterTokenDialog {
 
     public static void notifyConfigured(GuiContext ctx, ClusterToken.ClusterConfig cfg) {
         ClusterRegistry.ClusterProfile active = ctx.clusterRegistry.getActiveCluster();
+        String addr = (cfg.domain() != null && !cfg.domain().isEmpty())
+                ? (cfg.domain().contains(".") ? cfg.domain() : cfg.domain() + ".duckdns.org")
+                : "";
         if (active != null) {
             active.bucket = cfg.bucket();
             active.name = cfg.bucket().replace("-", " ");
-            if (cfg.domain() != null && !cfg.domain().isEmpty()) {
-                active.serverAddress = cfg.domain().contains(".") ? cfg.domain() : cfg.domain() + ".duckdns.org";
+            if (!addr.isEmpty()) {
+                active.serverAddress = addr;
             }
             ctx.clusterRegistry.registerCluster(active);
+        } else if (ctx.rootDir != null) {
+            String clusterId = cfg.bucket().toLowerCase().replaceAll("[^a-z0-9_-]", "-");
+            if (clusterId.isEmpty()) clusterId = "cluster-" + System.currentTimeMillis();
+            ClusterRegistry.ClusterProfile profile = new ClusterRegistry.ClusterProfile(
+                    clusterId,
+                    cfg.bucket().replace("-", " "),
+                    ctx.rootDir.toAbsolutePath().normalize().toString(),
+                    cfg.bucket(),
+                    addr
+            );
+            ctx.clusterRegistry.registerCluster(profile);
         }
         ctx.refreshClusterSelectorItems();
         ctx.updatePrimaryButtonState();
-        ctx.refreshCloudLockStatus(false);
+        ctx.invalidateCloudCache();
+        ctx.refreshCloudLockStatus(true);
         ctx.loadSettingsIntoFields();
         ctx.appendConsoleLog("[Config] Cluster credentials successfully linked. Egress & collision guards active.");
         JOptionPane.showMessageDialog(ctx.frame,

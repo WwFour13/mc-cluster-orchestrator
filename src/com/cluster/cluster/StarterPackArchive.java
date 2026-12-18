@@ -9,14 +9,14 @@ import com.cluster.util.ClusterUtils;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -460,7 +460,10 @@ public final class StarterPackArchive {
                     continue;
                 }
                 entryName = removeSyncPackRoot(entryName, packageRoot);
-                if (entryName.isEmpty() || isExcludedManagedPlugin(entryName)) {
+                if (entryName.isEmpty()
+                        || isExcludedManagedPlugin(entryName)
+                        || isProtectedLocalStateEntry(entryName)
+                        || isDisallowedStarterPackImportEntry(entryName)) {
                     zis.closeEntry();
                     continue;
                 }
@@ -580,7 +583,7 @@ public final class StarterPackArchive {
                     continue;
                 }
                 name = removeSyncPackRoot(name, packageRoot);
-                if (name.isEmpty() || isExcludedManagedPlugin(name)) {
+                if (name.isEmpty() || isExcludedManagedPlugin(name) || isProtectedLocalStateEntry(name)) {
                     zis.closeEntry();
                     continue;
                 }
@@ -588,8 +591,9 @@ public final class StarterPackArchive {
                 if (entryCount % 15 == 0 || name.endsWith(".jar") || name.endsWith(".mca") || name.endsWith(".dat") || name.endsWith(".json")) {
                     logger.accept("[Co-host Sync] Updating: " + name);
                 }
-                // Never overwrite existing local config.json to preserve local machine preferences & keys
-                if ("config.json".equalsIgnoreCase(name) && Files.exists(rootDir.resolve("config.json"))) {
+                // Never overwrite existing local config.json or Playit TOML secrets on an already-configured cluster
+                if (("config.json".equalsIgnoreCase(name) || name.toLowerCase(Locale.ROOT).endsWith(".toml"))
+                        && Files.exists(rootDir.resolve(name))) {
                     zis.closeEntry();
                     continue;
                 }
@@ -608,14 +612,9 @@ public final class StarterPackArchive {
                     String updateFileName = "ServerLauncher.jar".equalsIgnoreCase(name)
                             ? "ServerLauncher.jar.update"
                             : "MinecraftCluster.jar.update";
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    int read;
-                    while ((read = zis.read(buf)) != -1) {
-                        baos.write(buf, 0, read);
-                    }
                     Path stagedJar = rootDir.resolve(updateFileName);
-                    Files.write(stagedJar, baos.toByteArray(),
-                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                    ensureZipDestinationWithinRoot(targetRoot, stagedJar);
+                    streamZipEntryAtomically(zis, buf, stagedJar, entry.getTime());
                     logger.accept("[Co-host Sync] Staged launcher JAR for next restart: " + updateFileName);
                     zis.closeEntry();
                     continue;
@@ -626,24 +625,10 @@ public final class StarterPackArchive {
                 if (entry.isDirectory()) {
                     Files.createDirectories(outPath);
                 } else {
-                    if (outPath.getParent() != null) {
-                        Files.createDirectories(outPath.getParent());
-                    }
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    int read;
-                    while ((read = zis.read(buf)) != -1) {
-                        baos.write(buf, 0, read);
-                    }
-                    byte[] data = baos.toByteArray();
-                    Files.write(outPath, data);
-                    if (entry.getTime() > 0) {
-                        try {
-                            Files.setLastModifiedTime(outPath, FileTime.fromMillis(entry.getTime()));
-                        } catch (Exception ignored) {}
-                    }
+                    streamZipEntryAtomically(zis, buf, outPath, entry.getTime());
                     if ("manifest.json".equalsIgnoreCase(name)) {
                         try {
-                            String mJson = new String(data, StandardCharsets.UTF_8);
+                            String mJson = Files.readString(outPath, StandardCharsets.UTF_8);
                             newGen = ClusterUtils.extractJsonInt(mJson, "generation", -1);
                             newInc = Math.max(0, ClusterUtils.extractJsonInt(mJson, "incremental_gen", 0));
                         } catch (Exception ignored) {}
@@ -660,5 +645,61 @@ public final class StarterPackArchive {
         }
         logger.accept("[Co-host Sync] In-place cluster update complete! 0 MB cloud egress consumed.");
         return newGen;
+    }
+
+    private static boolean isProtectedLocalStateEntry(String entryName) {
+        String lower = entryName.toLowerCase(Locale.ROOT);
+        return ".cluster_session".equals(lower)
+                || ".emergency_host.json".equals(lower)
+                || ".lost_host_recovery.json".equals(lower)
+                || ".server_active.lock".equals(lower)
+                || "cluster.lock".equals(lower);
+    }
+
+    private static boolean isDisallowedStarterPackImportEntry(String entryName) {
+        String lower = entryName.toLowerCase(Locale.ROOT);
+        return "config.json".equals(lower)
+                || "bin/.cluster_guard_state.json".equals(lower)
+                || lower.startsWith("bin/rclone")
+                || lower.startsWith("bin/playit")
+                || "minecraftcluster.exe".equals(lower)
+                || "minecraftcluster.jar".equals(lower)
+                || "minecraftcluster.jar.update".equals(lower)
+                || "serverlauncher.jar".equals(lower)
+                || "serverlauncher.jar.update".equals(lower)
+                || lower.startsWith("tools/")
+                || lower.endsWith(".bat")
+                || lower.endsWith(".sh")
+                || lower.endsWith(".command")
+                || lower.endsWith(".ps1");
+    }
+
+    private static void streamZipEntryAtomically(ZipInputStream zis, byte[] buf, Path outPath, long entryTimeMs) throws IOException {
+        Path parent = outPath.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Path tmpPath = Files.createTempFile(parent != null ? parent : outPath.toAbsolutePath().getParent(),
+                ".sync-", ".tmp");
+        try {
+            try (OutputStream os = Files.newOutputStream(tmpPath)) {
+                int read;
+                while ((read = zis.read(buf)) != -1) {
+                    os.write(buf, 0, read);
+                }
+            }
+            try {
+                Files.move(tmpPath, outPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpPath, outPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (entryTimeMs > 0) {
+                try {
+                    Files.setLastModifiedTime(outPath, FileTime.fromMillis(entryTimeMs));
+                } catch (Exception ignored) {}
+            }
+        } finally {
+            Files.deleteIfExists(tmpPath);
+        }
     }
 }

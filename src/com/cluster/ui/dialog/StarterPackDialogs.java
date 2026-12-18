@@ -1,6 +1,7 @@
 package com.cluster.ui.dialog;
 
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cluster.ClusterRegistry;
 import com.cluster.cluster.StarterPackArchive;
 import com.cluster.ui.GuiContext;
 import com.cluster.ui.component.ClusterTheme;
@@ -77,9 +78,9 @@ public final class StarterPackDialogs {
     }
 
     public static void showImportClusterDialog(GuiContext ctx) {
-        if (ctx.isServerRunning) {
+        if (ctx.isServerRunning || ctx.isServerStopping || ctx.launchWorkerActive.get() || ctx.emergencyPushInProgress.get()) {
             JOptionPane.showMessageDialog(ctx.frame,
-                    "Cannot import or switch clusters while a server is currently running!\nPlease shut down the server first.",
+                    "Cannot import or switch clusters while a server session or push is active!\nPlease wait for it to finish or shut down first.",
                     "Cluster Switcher Locked", JOptionPane.WARNING_MESSAGE);
             return;
         }
@@ -159,7 +160,10 @@ public final class StarterPackDialogs {
             clusterName = clusterName.trim();
             String sanitizedFolder = clusterName.toLowerCase().replaceAll("[^a-z0-9_-]", "-");
 
-            Path storageRoot = Paths.get(ctx.clusterRegistry.getStorageRoot());
+            String storageRootText = ctx.clusterRegistry.getStorageRoot();
+            Path storageRoot = (storageRootText != null && !storageRootText.isBlank())
+                    ? Paths.get(storageRootText)
+                    : ClusterRegistry.resolveDefaultStorageRoot();
             Path targetDir = storageRoot.resolve(sanitizedFolder);
 
             if (Files.exists(targetDir)) {
