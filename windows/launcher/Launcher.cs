@@ -51,8 +51,8 @@ namespace MinecraftCluster
                 {
                     DialogResult res = MessageBox.Show(
                         "Java 21 or newer was not detected on your system.\n\n" +
-                        "Java 21 is required to run the cluster orchestrator. Hosting PaperMC 26.3 also requires Java 25 or newer.\n\n" +
-                        "Would you like to open the official Java download page now?",
+                        "Java 25 is required for hosting PaperMC 26.3, and Java 21 or newer is required to run the launcher.\n\n" +
+                        "Would you like to open the official Eclipse Adoptium Java 25 download page now?",
                         "Java Runtime Required",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning
@@ -61,7 +61,7 @@ namespace MinecraftCluster
                     {
                         try
                         {
-                            Process.Start("https://adoptium.net/temurin/releases/?version=21");
+                            Process.Start("https://adoptium.net/temurin/releases/?version=25");
                         }
                         catch { }
                     }
@@ -79,12 +79,17 @@ namespace MinecraftCluster
                 if (args != null && args.Length > 0)
                 {
                     // CLI Mode: Attach to parent console and run with java.exe
-                    psi.Arguments = "-jar \"" + jarPath + "\" " + string.Join(" ", args);
+                    string[] quotedArgs = new string[args.Length];
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        quotedArgs[i] = QuoteProcessArgument(args[i]);
+                    }
+                    psi.Arguments = "-Dcluster.wrapper=true -jar \"" + jarPath + "\" " + string.Join(" ", quotedArgs);
                 }
                 else
                 {
                     // GUI Mode: Run silently with javaw.exe
-                    psi.Arguments = "-jar \"" + jarPath + "\"";
+                    psi.Arguments = "-Dcluster.wrapper=true -jar \"" + jarPath + "\"";
                     psi.CreateNoWindow = true;
                     psi.WindowStyle = ProcessWindowStyle.Hidden;
                     psi.RedirectStandardError = true;
@@ -138,10 +143,44 @@ namespace MinecraftCluster
             }
         }
 
+        private static string QuoteProcessArgument(string arg)
+        {
+            if (arg == null) return "\"\"";
+            if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '"', '\n', '\r' }) < 0)
+            {
+                return arg;
+            }
+            var sb = new System.Text.StringBuilder("\"");
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    sb.Append('\\', backslashes);
+                    sb.Append(c);
+                    backslashes = 0;
+                }
+            }
+            sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
         private static void ApplyPendingUpdate(string baseDir)
         {
             string updateJar = Path.Combine(baseDir, "MinecraftCluster.jar.update");
             string targetJar = Path.Combine(baseDir, "MinecraftCluster.jar");
+            string backupJar = Path.Combine(baseDir, "MinecraftCluster.jar.bak");
 
             if (File.Exists(updateJar))
             {
@@ -151,13 +190,28 @@ namespace MinecraftCluster
                     {
                         if (File.Exists(targetJar))
                         {
-                            File.Delete(targetJar);
+                            File.Replace(updateJar, targetJar, backupJar, true);
+                            if (File.Exists(backupJar))
+                            {
+                                try { File.Delete(backupJar); } catch { }
+                            }
                         }
-                        File.Move(updateJar, targetJar);
+                        else
+                        {
+                            File.Move(updateJar, targetJar);
+                        }
                         break;
                     }
                     catch
                     {
+                        try
+                        {
+                            if (!File.Exists(targetJar) && File.Exists(backupJar))
+                            {
+                                File.Move(backupJar, targetJar);
+                            }
+                        }
+                        catch { }
                         Thread.Sleep(250);
                     }
                 }

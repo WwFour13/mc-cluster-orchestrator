@@ -6,18 +6,10 @@ echo "========================================================"
 echo "[ClusterGuard] Compiling Fail-Safe Guard Plugin..."
 echo "========================================================"
 
-# 1. Resolve Classpath: bundled paper-api or optional dist core binary
+# 1. Resolve Classpath: prefer bundled paper-api (core.dat in Paper 1.21+/26.3 is a Paperclip bundler JAR)
 CP=""
-if [ -f "$GUARD_DIR/../dist/bin/core.dat" ]; then
-    CP="$GUARD_DIR/../dist/bin/core.dat"
-fi
-
 if [ -f "$GUARD_DIR/lib/paper-api-1.20.4.jar" ]; then
-    if [ -z "$CP" ]; then
-        CP="$GUARD_DIR/lib/paper-api-1.20.4.jar"
-    else
-        CP="$CP:$GUARD_DIR/lib/paper-api-1.20.4.jar"
-    fi
+    CP="$GUARD_DIR/lib/paper-api-1.20.4.jar"
 fi
 
 echo "[1/3] Using API classpath: $CP"
@@ -33,7 +25,9 @@ mkdir -p "$GUARD_DIR/target-build"
 if [ -n "$CP" ]; then
     echo "[2/3] Compiling ClusterGuard.java..."
     javac --release 21 -encoding UTF-8 -cp "$CP" -d "$GUARD_DIR/target-build" "$GUARD_DIR/src/main/java/com/cluster/guard/ClusterGuard.java"
-    cp "$GUARD_DIR/src/main/resources/plugin.yml" "$GUARD_DIR/target-build/plugin.yml"
+    GUARD_VERSION="$(awk -F'[<>]' '/<artifactId>ClusterGuard<\/artifactId>/ {found=1; next} found && /<version>/ {print $3; exit}' "$GUARD_DIR/pom.xml")"
+    GUARD_VERSION="${GUARD_VERSION:-2.2.0}"
+    sed "s/\${project.version}/$GUARD_VERSION/g" "$GUARD_DIR/src/main/resources/plugin.yml" > "$GUARD_DIR/target-build/plugin.yml"
     
     echo "[3/3] Packaging and deploying ClusterGuard.jar..."
     jar cf "$PLUGINS_DEST/ClusterGuard.jar" -C "$GUARD_DIR/target-build" .

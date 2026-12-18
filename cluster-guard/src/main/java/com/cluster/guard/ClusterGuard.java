@@ -24,8 +24,8 @@ public class ClusterGuard extends JavaPlugin implements Listener {
             getLogger().severe("=======================================================================");
             getLogger().severe("[CLUSTER GUARD] FATAL: DIRECT SERVER LAUNCH PROHIBITED!");
             getLogger().severe("[CLUSTER GUARD] Launching the server core directly is not permitted.");
-            getLogger().severe("[CLUSTER GUARD] You must execute 'LAUNCH_ORCHESTRATOR' to coordinate with");
-            getLogger().severe("[CLUSTER GUARD] the distributed cluster orchestrator and release locks.");
+            getLogger().severe("[CLUSTER GUARD] You must launch through the Minecraft Cluster Orchestrator application");
+            getLogger().severe("[CLUSTER GUARD] (MinecraftCluster.exe / MinecraftCluster / LAUNCH_ORCHESTRATOR) to coordinate locks.");
             getLogger().severe("=======================================================================");
 
             Bukkit.shutdown();
@@ -49,11 +49,11 @@ public class ClusterGuard extends JavaPlugin implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onServerCommand(ServerCommandEvent event) {
         String cmd = event.getCommand().trim().toLowerCase();
+        String canonical = extractCanonicalCommandName(cmd);
         if (isBlockedCommand(cmd)) {
             event.setCancelled(true);
-            String firstWord = cmd.split("\\s+")[0];
             getLogger().warning("=======================================================================");
-            getLogger().warning("[ClusterGuard] Command '" + firstWord + "' is blocked in cluster mode!");
+            getLogger().warning("[ClusterGuard] Command '" + canonical + "' is blocked in cluster mode!");
             getLogger().warning("[ClusterGuard] Uncoordinated restarts bypass cloud locks and corrupt saves.");
             getLogger().warning("[ClusterGuard] Please use 'stop' or the Orchestrator GUI to conclude safely.");
             getLogger().warning("=======================================================================");
@@ -66,19 +66,27 @@ public class ClusterGuard extends JavaPlugin implements Listener {
         if (message.startsWith("/")) {
             message = message.substring(1);
         }
+        String canonical = extractCanonicalCommandName(message);
         if (isBlockedCommand(message)) {
             event.setCancelled(true);
-            String firstWord = message.split("\\s+")[0];
-            getLogger().warning("[ClusterGuard] Intercepted and blocked in-game '/" + firstWord + "' command.");
+            getLogger().warning("[ClusterGuard] Intercepted and blocked in-game '/" + canonical + "' command.");
         }
     }
 
-    private boolean isBlockedCommand(String command) {
-        if (command == null || command.isEmpty()) return false;
+    private String extractCanonicalCommandName(String command) {
+        if (command == null || command.isEmpty()) return "";
         String lower = command.toLowerCase().trim();
         if (lower.startsWith("/")) lower = lower.substring(1);
         String firstWord = lower.split("\\s+")[0];
+        int colonIdx = firstWord.indexOf(':');
+        if (colonIdx >= 0 && colonIdx + 1 < firstWord.length()) {
+            firstWord = firstWord.substring(colonIdx + 1);
+        }
+        return firstWord;
+    }
 
+    private boolean isBlockedCommand(String command) {
+        String firstWord = extractCanonicalCommandName(command);
         return firstWord.equals("restart")
                 || firstWord.equals("reset")
                 || firstWord.equals("reload")

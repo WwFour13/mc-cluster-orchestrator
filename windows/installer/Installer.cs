@@ -4,6 +4,8 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -249,9 +251,15 @@ namespace MinecraftClusterInstaller
                     string jarPath = Path.Combine(targetDirectory, "MinecraftCluster.jar");
                     if (File.Exists(jarPath))
                     {
+                        string javawBin = "javaw.exe";
+                        if (!string.IsNullOrEmpty(javaExe) && javaExe.EndsWith("java.exe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string candidate = javaExe.Substring(0, javaExe.Length - 8) + "javaw.exe";
+                            if (File.Exists(candidate)) javawBin = candidate;
+                        }
                         ProcessStartInfo psi = new ProcessStartInfo
                         {
-                            FileName = "javaw.exe",
+                            FileName = javawBin,
                             Arguments = "-jar \"" + jarPath + "\"",
                             WorkingDirectory = targetDirectory,
                             UseShellExecute = true
@@ -270,11 +278,17 @@ namespace MinecraftClusterInstaller
                     displayEx = displayEx.InnerException;
                 }
                 UpdateStatus("Error: " + displayEx.Message, 0);
-                MessageBox.Show("Installation failed:\n" + displayEx.Message, "Setup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                if (this.InvokeRequired)
+                Action showErr = () => MessageBox.Show(this, "Installation failed:\n" + displayEx.Message, "Setup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (this.InvokeRequired) this.Invoke(showErr);
+                else showErr();
+                Action reenable = () =>
                 {
-                    this.Invoke(new Action(() => { installBtn.Enabled = true; }));
-                }
+                    installBtn.Enabled = true;
+                    browseBtn.Enabled = true;
+                    pathBox.Enabled = true;
+                };
+                if (this.InvokeRequired) this.Invoke(reenable);
+                else reenable();
             }
         }
 
@@ -386,13 +400,34 @@ namespace MinecraftClusterInstaller
             highestVersion = pathVersion;
             if (pathVersion >= 25) return "java";
 
+            string bestPath = pathVersion > 0 ? "java" : null;
+            string javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
+            if (!string.IsNullOrEmpty(javaHome))
+            {
+                string homeJava = Path.Combine(javaHome, "bin", "java.exe");
+                if (File.Exists(homeJava))
+                {
+                    int ver = GetJavaMajorVersion(homeJava);
+                    if (ver >= 25)
+                    {
+                        highestVersion = ver;
+                        return homeJava;
+                    }
+                    if (ver > highestVersion)
+                    {
+                        highestVersion = ver;
+                        bestPath = homeJava;
+                    }
+                }
+            }
+
             string[] commonRoots = new string[]
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Adoptium"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft")
             };
-            string bestPath = pathVersion > 0 ? "java" : null;
             foreach (string root in commonRoots)
             {
                 if (!Directory.Exists(root)) continue;
@@ -445,8 +480,9 @@ namespace MinecraftClusterInstaller
                         string[] parts = ver.Split('.');
                         if (parts.Length > 0)
                         {
-                            if (parts[0] == "1" && parts.Length > 1) return int.Parse(parts[1]);
-                            return int.Parse(parts[0]);
+                            int parsedVer;
+                            if (parts[0] == "1" && parts.Length > 1 && int.TryParse(parts[1], out parsedVer)) return parsedVer;
+                            if (int.TryParse(parts[0], out parsedVer)) return parsedVer;
                         }
                     }
                 }
@@ -465,7 +501,7 @@ namespace MinecraftClusterInstaller
             // Local Mode 1: If installer is adjacent to MinecraftCluster.jar and MinecraftCluster.exe, copy local files directly
             if (File.Exists(localJar) && File.Exists(localExe))
             {
-                UpdateStatus("[3/4] Copying files from local package...", 60);
+                UpdateStatus("[3/5] Copying files from local package...", 60);
                 CopyDirectoryRecursive(currentDir, targetDirectory);
                 return;
             }
@@ -473,30 +509,40 @@ namespace MinecraftClusterInstaller
             // Local Mode 2: If installer is adjacent to a locally built portable release ZIP (e.g. out\release\), extract it cleanly
             if (File.Exists(localZip))
             {
-                UpdateStatus("[3/4] Extracting local release package...", 70);
+                UpdateStatus("[3/5] Extracting local release package...", 70);
                 ExtractZipWithOverwrite(localZip, targetDirectory);
                 return;
             }
 
             // Standalone Mode: Fetch from GitHub Releases
-            UpdateStatus("[3/4] Downloading latest release from GitHub...", 55);
+            UpdateStatus("[3/5] Downloading latest release from GitHub...", 55);
             string tempZip = Path.Combine(Path.GetTempPath(), "cohost-windows-" + Guid.NewGuid().ToString().Substring(0, 8) + ".zip");
 
             try
             {
-                string downloadUrl = ResolveGitHubReleaseAssetUrl();
+                string expectedSha256;
+                string downloadUrl = ResolveGitHubReleaseAssetUrl(out expectedSha256);
                 using (WebClient wc = new WebClient())
                 {
                     wc.Headers.Add("User-Agent", "MC-Cluster-Installer");
                     wc.DownloadProgressChanged += (s, e) =>
                     {
                         int mappedProgress = 55 + (int)(e.ProgressPercentage * 0.25);
-                        UpdateStatus(string.Format("[3/4] Downloading platform assets ({0}%)...", e.ProgressPercentage), mappedProgress);
+                        UpdateStatus(string.Format("[3/5] Downloading platform assets ({0}%)...", e.ProgressPercentage), mappedProgress);
                     };
                     wc.DownloadFileTaskAsync(new Uri(downloadUrl), tempZip).Wait();
                 }
 
-                UpdateStatus("[3/4] Extracting platform assets...", 80);
+                if (!string.IsNullOrEmpty(expectedSha256))
+                {
+                    string actualSha256 = ComputeFileSha256Hex(tempZip);
+                    if (!string.Equals(expectedSha256, actualSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("Downloaded installer package failed SHA-256 verification.");
+                    }
+                }
+
+                UpdateStatus("[3/5] Extracting platform assets...", 80);
                 ExtractZipWithOverwrite(tempZip, targetDirectory);
             }
             finally
@@ -508,13 +554,57 @@ namespace MinecraftClusterInstaller
             }
         }
 
+        private string ComputeFileSha256Hex(string filePath)
+        {
+            using (FileStream fs = File.OpenRead(filePath))
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash)
+                {
+                    sb.Append(b.ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
+
         private void ExtractZipWithOverwrite(string zipPath, string destinationDir)
         {
             string extractTemp = Path.Combine(Path.GetTempPath(), "mc-extract-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(extractTemp);
             try
             {
-                ZipFile.ExtractToDirectory(zipPath, extractTemp);
+                string fullTempRoot = Path.GetFullPath(extractTemp);
+                if (!fullTempRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                {
+                    fullTempRoot += Path.DirectorySeparatorChar;
+                }
+                using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+                {
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        string relPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                        string destPath = Path.GetFullPath(Path.Combine(extractTemp, relPath));
+                        if (!destPath.StartsWith(fullTempRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new IOException("Unsafe ZIP entry outside extraction root: " + entry.FullName);
+                        }
+                        if (string.IsNullOrEmpty(entry.Name))
+                        {
+                            Directory.CreateDirectory(destPath);
+                        }
+                        else
+                        {
+                            string parentDir = Path.GetDirectoryName(destPath);
+                            if (!string.IsNullOrEmpty(parentDir))
+                            {
+                                Directory.CreateDirectory(parentDir);
+                            }
+                            entry.ExtractToFile(destPath, true);
+                        }
+                    }
+                }
                 FlattenNestedFolder(extractTemp);
                 CopyDirectoryRecursive(extractTemp, destinationDir);
             }
@@ -527,8 +617,9 @@ namespace MinecraftClusterInstaller
             }
         }
 
-        private string ResolveGitHubReleaseAssetUrl()
+        private string ResolveGitHubReleaseAssetUrl(out string expectedSha256)
         {
+            expectedSha256 = null;
             try
             {
                 string apiUrl = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
@@ -540,10 +631,39 @@ namespace MinecraftClusterInstaller
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
                 {
                     string json = sr.ReadToEnd();
-                    Match m = Regex.Match(json, "\"browser_download_url\":\\s*\"(https://[^\"]+(?:cohost-windows|Minecraft-Cluster-Windows(?:-Portable)?)\\.zip)\"");
-                    if (m.Success)
+                    MatchCollection assetMatches = Regex.Matches(json, "\\{[^{}]*\"browser_download_url\"\\s*:\\s*\"[^\"]+\"[^{}]*\\}");
+                    string checksumUrl = null;
+                    string foundUrl = null;
+                    string foundName = null;
+                    foreach (Match am in assetMatches)
                     {
-                        return m.Groups[1].Value;
+                        string block = am.Value;
+                        Match urlM = Regex.Match(block, "\"browser_download_url\"\\s*:\\s*\"(https://[^\"]+)\"");
+                        if (!urlM.Success) continue;
+                        string dl = urlM.Groups[1].Value;
+                        if (dl.EndsWith("/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            checksumUrl = dl;
+                            continue;
+                        }
+                        if (Regex.IsMatch(dl, "(?:cohost-windows|Minecraft-Cluster-Windows(?:-Portable)?)\\.zip$", RegexOptions.IgnoreCase))
+                        {
+                            foundUrl = dl;
+                            foundName = Path.GetFileName(new Uri(dl).AbsolutePath);
+                            Match digM = Regex.Match(block, "\"digest\"\\s*:\\s*\"sha256:([0-9a-fA-F]{64})\"");
+                            if (digM.Success)
+                            {
+                                expectedSha256 = digM.Groups[1].Value.ToLowerInvariant();
+                            }
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(foundUrl))
+                    {
+                        if (string.IsNullOrEmpty(expectedSha256) && !string.IsNullOrEmpty(checksumUrl) && !string.IsNullOrEmpty(foundName))
+                        {
+                            expectedSha256 = FetchSha256FromChecksums(checksumUrl, foundName);
+                        }
+                        return foundUrl;
                     }
                 }
             }
@@ -551,6 +671,37 @@ namespace MinecraftClusterInstaller
 
             // Direct fallback URL
             return "https://github.com/" + GITHUB_REPO + "/releases/latest/download/Minecraft-Cluster-Windows-Portable.zip";
+        }
+
+        private string FetchSha256FromChecksums(string checksumsUrl, string assetName)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(checksumsUrl);
+                req.UserAgent = "MC-Cluster-Installer";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                {
+                    string line;
+                    while ((line = sr.ReadLine()) != null)
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
+                        Match lm = Regex.Match(trimmed, "^([0-9a-fA-F]{64})\\s+\\*?(.+)$");
+                        if (lm.Success)
+                        {
+                            string file = lm.Groups[2].Value.Trim();
+                            if (string.Equals(file, assetName, StringComparison.OrdinalIgnoreCase)
+                                || file.EndsWith("/" + assetName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return lm.Groups[1].Value.ToLowerInvariant();
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
         }
 
         private void CreateShortcuts()
@@ -562,26 +713,26 @@ namespace MinecraftClusterInstaller
             string finalTarget = File.Exists(targetExe) ? targetExe : Path.Combine(targetDirectory, "MinecraftCluster.jar");
             bool isExe = File.Exists(targetExe);
 
-            string script = string.Format(@"
+            string script = @"
 $wsh = New-Object -ComObject WScript.Shell
-$desktop = '{0}'
-$programs = '{1}'
-$target = '{2}'
-$dir = '{3}'
-$icon = '{4}'
-$isExe = {5}
+$desktop = $env:MC_DESKTOP
+$programs = $env:MC_PROGRAMS
+$target = $env:MC_TARGET
+$dir = $env:MC_DIR
+$icon = $env:MC_ICON
+$isExe = ($env:MC_IS_EXE -eq 'true')
 
 # 1. Desktop
 $s1 = $wsh.CreateShortcut((Join-Path $desktop 'Minecraft Cluster Server.lnk'))
-if ($isExe) {{
+if ($isExe) {
     $s1.TargetPath = $target
     $s1.Arguments = ''
     $s1.IconLocation = ""$target,0""
-}} else {{
+} else {
     $s1.TargetPath = 'javaw.exe'
     $s1.Arguments = '-jar ""' + $target + '""'
-    if (Test-Path $icon) {{ $s1.IconLocation = ""$icon,0"" }}
-}}
+    if (Test-Path -LiteralPath $icon) { $s1.IconLocation = ""$icon,0"" }
+}
 $s1.WorkingDirectory = $dir
 $s1.WindowStyle = 7
 $s1.Description = 'Open Minecraft Cluster Orchestrator'
@@ -589,30 +740,44 @@ $s1.Save()
 
 # 2. Start Menu
 $s2 = $wsh.CreateShortcut((Join-Path $programs 'Minecraft Cluster Server.lnk'))
-if ($isExe) {{
+if ($isExe) {
     $s2.TargetPath = $target
     $s2.Arguments = ''
     $s2.IconLocation = ""$target,0""
-}} else {{
+} else {
     $s2.TargetPath = 'javaw.exe'
     $s2.Arguments = '-jar ""' + $target + '""'
-    if (Test-Path $icon) {{ $s2.IconLocation = ""$icon,0"" }}
-}}
+    if (Test-Path -LiteralPath $icon) { $s2.IconLocation = ""$icon,0"" }
+}
 $s2.WorkingDirectory = $dir
 $s2.WindowStyle = 7
 $s2.Description = 'Open Minecraft Cluster Orchestrator'
 $s2.Save()
-", desktopDir.Replace("'", "''"), startMenuDir.Replace("'", "''"), finalTarget.Replace("'", "''"), targetDirectory.Replace("'", "''"), iconPath.Replace("'", "''"), isExe ? "$true" : "$false");
+";
 
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + script.Replace("\"", "\\\"") + "\"",
+                Arguments = "-NoProfile -ExecutionPolicy Bypass -Command -",
+                RedirectStandardInput = true,
                 CreateNoWindow = true,
                 UseShellExecute = false
             };
-            Process p = Process.Start(psi);
-            if (p != null) p.WaitForExit(5000);
+            psi.EnvironmentVariables["MC_DESKTOP"] = desktopDir;
+            psi.EnvironmentVariables["MC_PROGRAMS"] = startMenuDir;
+            psi.EnvironmentVariables["MC_TARGET"] = finalTarget;
+            psi.EnvironmentVariables["MC_DIR"] = targetDirectory;
+            psi.EnvironmentVariables["MC_ICON"] = iconPath;
+            psi.EnvironmentVariables["MC_IS_EXE"] = isExe ? "true" : "false";
+            using (Process p = Process.Start(psi))
+            {
+                if (p != null)
+                {
+                    p.StandardInput.Write(script);
+                    p.StandardInput.Close();
+                    p.WaitForExit(5000);
+                }
+            }
         }
 
         private void FlattenNestedFolder(string targetDir)
@@ -631,10 +796,22 @@ $s2.Save()
 
         private void CopyDirectoryRecursive(string source, string target)
         {
+            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new IOException("Refusing to copy reparse/symlink directory: " + source);
+            }
             foreach (string dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
             {
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Refusing to traverse reparse/symlink directory: " + dir);
+                }
                 string rel = dir.Substring(source.Length).TrimStart('\\');
                 string destDir = Path.Combine(target, rel);
+                if (Directory.Exists(destDir) && (File.GetAttributes(destDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Destination directory is a reparse/symlink point: " + destDir);
+                }
                 if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
             }
             foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))

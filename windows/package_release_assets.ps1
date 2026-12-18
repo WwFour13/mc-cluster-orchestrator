@@ -146,6 +146,18 @@ Write-Host "  [OK] install.sh staged" -ForegroundColor Green
 Write-Host "  [OK] MinecraftCluster.jar staged" -ForegroundColor Green
 Write-Host "  [OK] ServerLauncher.jar staged (transition asset)" -ForegroundColor Green
 
+# Generate local SHA256SUMS.txt covering all staged release artifacts
+$checksumLines = Get-ChildItem -Path $ReleaseOutDir -File |
+    Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+    Sort-Object Name |
+    ForEach-Object {
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $($_.Name)"
+    }
+$checksumPath = Join-Path $ReleaseOutDir "SHA256SUMS.txt"
+[System.IO.File]::WriteAllLines($checksumPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "  [OK] SHA256SUMS.txt generated" -ForegroundColor Green
+
 # Print Manifest
 Write-Host "`n========================================================" -ForegroundColor Green
 Write-Host " [SUCCESS] Windows Release Assets Ready in out\release\!" -ForegroundColor Green

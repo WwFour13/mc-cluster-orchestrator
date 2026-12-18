@@ -14,24 +14,24 @@ echo ========================================================
 set "JAVAC_BIN=javac"
 where javac >nul 2>&1
 if %ERRORLEVEL% neq 0 (
-    if exist "%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-21.0.13.9-hotspot\bin\javac.exe" (
-        set "JAVAC_BIN=%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-21.0.13.9-hotspot\bin\javac.exe"
-    ) else if exist "C:\Program Files\JetBrains\PyCharm Community Edition 2024.3.2\jbr\bin\javac.exe" (
-        set "JAVAC_BIN=C:\Program Files\JetBrains\PyCharm Community Edition 2024.3.2\jbr\bin\javac.exe"
-    ) else (
-        echo [ERROR] 'javac' not found on PATH or standard JDK directories.
-        echo Please ensure JDK 17+ is installed.
+    set "JAVAC_BIN="
+    if defined JAVA_HOME if exist "%JAVA_HOME%\bin\javac.exe" set "JAVAC_BIN=%JAVA_HOME%\bin\javac.exe"
+    if not defined JAVAC_BIN (
+        for /d %%D in ("%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-*" "%ProgramFiles%\Eclipse Adoptium\jdk-*" "%ProgramFiles%\Java\jdk-*" "%ProgramFiles%\Microsoft\jdk-*") do (
+            if exist "%%~fD\bin\javac.exe" set "JAVAC_BIN=%%~fD\bin\javac.exe"
+        )
+    )
+    if not defined JAVAC_BIN (
+        echo [ERROR] 'javac' not found on PATH, JAVA_HOME, or standard JDK directories.
+        echo Please ensure JDK 21+ is installed.
         exit /b 1
     )
 )
 
-:: 2. Resolve Classpath: lib\paper-api-1.20.4.jar or optional core binary
+:: 2. Resolve Classpath: prefer lib\paper-api-1.20.4.jar (core.dat in Paper 1.21+/26.3 is a Paperclip bundler JAR)
 set "CP="
-if exist "%GUARD_DIR%\..\dist\bin\core.dat" (
-    for %%A in ("%GUARD_DIR%\..\dist\bin\core.dat") do if %%~zA gtr 1000 set "CP=%GUARD_DIR%\..\dist\bin\core.dat"
-)
 if exist "%GUARD_DIR%\lib\paper-api-1.20.4.jar" (
-    if "!CP!"=="" (set "CP=%GUARD_DIR%\lib\paper-api-1.20.4.jar") else (set "CP=!CP!;%GUARD_DIR%\lib\paper-api-1.20.4.jar")
+    set "CP=%GUARD_DIR%\lib\paper-api-1.20.4.jar"
 )
 
 echo [1/3] Using API classpath: !CP!
@@ -78,7 +78,10 @@ if %ERRORLEVEL% neq 0 (
     exit /b %ERRORLEVEL%
 )
 
-copy /y "%GUARD_DIR%\src\main\resources\plugin.yml" "%GUARD_DIR%\target-build\plugin.yml" >nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$pom = [xml](Get-Content '%GUARD_DIR%\pom.xml'); $ver = $pom.project.version; (Get-Content '%GUARD_DIR%\src\main\resources\plugin.yml') -replace '\$\{project\.version\}', $ver | Set-Content -Encoding UTF8 '%GUARD_DIR%\target-build\plugin.yml'"
+if errorlevel 1 (
+    copy /y "%GUARD_DIR%\src\main\resources\plugin.yml" "%GUARD_DIR%\target-build\plugin.yml" >nul
+)
 
 :: 4. Resolve destination
 set "PLUGINS_DEST=%GUARD_DIR%\..\dist\plugins"

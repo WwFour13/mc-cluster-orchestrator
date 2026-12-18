@@ -25,7 +25,40 @@ get_java_major() {
         printf '0'
     fi
 }
-JAVA_VER=$(get_java_major)
+
+find_java25_candidate() {
+    local candidate ver
+    if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+        ver=$(get_java_major "${JAVA_HOME}/bin/java")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 25 ]; then
+            printf '%s\n' "${JAVA_HOME}/bin/java"
+            return 0
+        fi
+    fi
+    if command -v java >/dev/null 2>&1; then
+        ver=$(get_java_major "java")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 25 ]; then
+            command -v java
+            return 0
+        fi
+    fi
+    for candidate in /usr/lib/jvm/*25*/bin/java /usr/lib/jvm/*/bin/java; do
+        [ -x "$candidate" ] || continue
+        ver=$(get_java_major "$candidate")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 25 ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+JAVA25_PATH="$(find_java25_candidate || true)"
+if [ -n "$JAVA25_PATH" ]; then
+    JAVA_VER=$(get_java_major "$JAVA25_PATH")
+else
+    JAVA_VER=$(get_java_major)
+fi
 
 if [ "$JAVA_VER" -lt 25 ] 2>/dev/null; then
     echo "  [!] Java 25+ is required for PaperMC 26.3. Installing a compatible runtime..."
@@ -57,29 +90,18 @@ if [ "$JAVA_VER" -lt 25 ] 2>/dev/null; then
         echo "  https://adoptium.net/temurin/releases/?version=25"
         exit 1
     fi
-    JAVA_VER=$(get_java_major)
-    JAVA25_PATH=""
-    if [ "$JAVA_VER" -lt 25 ]; then
-        for candidate in /usr/lib/jvm/*25*/bin/java; do
-            [ -x "$candidate" ] || continue
-            candidate_version=$(get_java_major "$candidate")
-            if [[ "$candidate_version" =~ ^[0-9]+$ ]] && [ "$candidate_version" -ge 25 ]; then
-                JAVA_VER="$candidate_version"
-                JAVA25_PATH="$candidate"
-                break
-            fi
-        done
+    JAVA25_PATH="$(find_java25_candidate || true)"
+    if [ -n "$JAVA25_PATH" ]; then
+        JAVA_VER=$(get_java_major "$JAVA25_PATH")
+    else
+        JAVA_VER=0
     fi
     if ! [[ "$JAVA_VER" =~ ^[0-9]+$ ]] || [ "$JAVA_VER" -lt 25 ]; then
         echo "  [ERROR] Java 25 could not be located after installation."
         echo "  Install Temurin 25 and ensure it is available on PATH or under /usr/lib/jvm/."
         exit 1
     fi
-    if [ -n "$JAVA25_PATH" ]; then
-        echo "  [OK] Verified Java $JAVA_VER at $JAVA25_PATH."
-    else
-        echo "  [OK] Verified Java $JAVA_VER is active."
-    fi
+    echo "  [OK] Verified Java $JAVA_VER at $JAVA25_PATH."
 else
     echo "  [OK] Detected compatible Java $JAVA_VER."
 fi
@@ -89,13 +111,72 @@ echo ""
 echo "[2/5] Setting up installation directory at $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR/bin"
 
+fetch_text() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$url"
+    else
+        return 1
+    fi
+}
+
+download_binary() {
+    local url="$1"
+    local dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$dest" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$dest" "$url"
+    else
+        echo "[ERROR] Neither curl nor wget is installed." >&2
+        return 1
+    fi
+}
+
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print tolower($1)}'
+    else
+        return 1
+    fi
+}
+
 # 3. Fetch Runtime Assets from GitHub
 echo ""
 echo "[3/5] Downloading latest orchestrator binary..."
-curl -fsSL -o "$INSTALL_DIR/MinecraftCluster.jar" "https://github.com/$GITHUB_REPO/releases/latest/download/MinecraftCluster.jar" || {
+JAR_DOWNLOAD_URL="https://github.com/$GITHUB_REPO/releases/latest/download/MinecraftCluster.jar"
+EXPECTED_SHA256=""
+if RELEASE_JSON="$(fetch_text "https://api.github.com/repos/$GITHUB_REPO/releases/latest" 2>/dev/null || true)" && [ -n "$RELEASE_JSON" ]; then
+    EXPECTED_SHA256="$(printf '%s' "$RELEASE_JSON" | tr '\n' ' ' | grep -oE '\{[^{}]*"name"[[:space:]]*:[[:space:]]*"MinecraftCluster\.jar"[^{}]*\}' | grep -oE '"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]{64}"' | head -n1 | sed -E 's/.*sha256:([0-9a-fA-F]{64})".*/\1/' | tr '[:upper:]' '[:lower:]' || true)"
+fi
+if [ -z "$EXPECTED_SHA256" ]; then
+    if CHECKSUMS_BODY="$(fetch_text "https://github.com/$GITHUB_REPO/releases/latest/download/SHA256SUMS.txt" 2>/dev/null || true)" && [ -n "$CHECKSUMS_BODY" ]; then
+        EXPECTED_SHA256="$(printf '%s\n' "$CHECKSUMS_BODY" | awk '/[[:space:]]\*?(.*\/)?MinecraftCluster\.jar$/ {print tolower($1); exit}' || true)"
+    fi
+fi
+
+JAR_TMP="$INSTALL_DIR/.MinecraftCluster.jar.tmp"
+download_binary "$JAR_DOWNLOAD_URL" "$JAR_TMP" || {
+    rm -f "$JAR_TMP"
     echo "[ERROR] Failed to download MinecraftCluster.jar from GitHub Releases."
     exit 1
 }
+if [ -n "$EXPECTED_SHA256" ]; then
+    if ACTUAL_SHA256="$(compute_sha256 "$JAR_TMP" 2>/dev/null)"; then
+        if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            rm -f "$JAR_TMP"
+            echo "[ERROR] SHA-256 verification failed for downloaded MinecraftCluster.jar (expected $EXPECTED_SHA256, got $ACTUAL_SHA256)."
+            exit 1
+        fi
+        echo "  [OK] Verified SHA-256 checksum for MinecraftCluster.jar."
+    fi
+fi
+mv -f "$JAR_TMP" "$INSTALL_DIR/MinecraftCluster.jar"
 
 # Write native launcher wrapper matching templates/linux/MinecraftCluster
 cat << 'EOF' > "$INSTALL_DIR/MinecraftCluster"
@@ -103,32 +184,68 @@ cat << 'EOF' > "$INSTALL_DIR/MinecraftCluster"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-if [ -f "MinecraftCluster.jar.update" ]; then
-    mv -f "MinecraftCluster.jar.update" "MinecraftCluster.jar"
-fi
+get_java_major() {
+    local bin="$1"
+    "$bin" -version 2>&1 | awk -F '"' '/version/ {print $2; exit}' | awk -F '.' '{if ($1 == "1") print $2; else print $1}'
+}
 
-if [ ! -f "MinecraftCluster.jar" ]; then
-    echo "[ERROR] MinecraftCluster.jar not found in $SCRIPT_DIR"
-    exit 1
-fi
+find_java() {
+    local min_ver="$1"
+    local candidate ver
+    if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+        ver=$(get_java_major "${JAVA_HOME}/bin/java")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge "$min_ver" ]; then
+            echo "${JAVA_HOME}/bin/java"
+            return 0
+        fi
+    fi
+    if command -v java >/dev/null 2>&1; then
+        ver=$(get_java_major "java")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge "$min_ver" ]; then
+            echo "java"
+            return 0
+        fi
+    fi
+    for candidate in /usr/lib/jvm/*25*/bin/java /usr/lib/jvm/*/bin/java; do
+        [ -x "$candidate" ] || continue
+        ver=$(get_java_major "$candidate")
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge "$min_ver" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
 
-if [ "$#" -gt 0 ]; then
-    exec java -jar MinecraftCluster.jar "$@"
-fi
+JAVA_BIN="$(find_java 25 || find_java 21 || echo "java")"
 
-if command -v javaw >/dev/null 2>&1; then
-    nohup javaw -jar MinecraftCluster.jar >/dev/null 2>&1 &
-else
-    nohup java -jar MinecraftCluster.jar >/dev/null 2>&1 &
-fi
-exit 0
+while true; do
+    if [ -f "MinecraftCluster.jar.update" ]; then
+        mv -f "MinecraftCluster.jar.update" "MinecraftCluster.jar"
+    fi
+
+    if [ ! -f "MinecraftCluster.jar" ]; then
+        echo "[ERROR] MinecraftCluster.jar not found in $SCRIPT_DIR"
+        exit 1
+    fi
+
+    "$JAVA_BIN" -Dcluster.wrapper=true -jar MinecraftCluster.jar "$@"
+    EXIT_CODE=$?
+    if [ "$EXIT_CODE" -eq 100 ] || [ -f "MinecraftCluster.jar.update" ]; then
+        sleep 1
+        JAVA_BIN="$(find_java 25 || find_java 21 || echo "$JAVA_BIN")"
+        continue
+    fi
+    exit "$EXIT_CODE"
+done
 EOF
 chmod +x "$INSTALL_DIR/MinecraftCluster"
 
 # 4. Provision verified third-party helpers (rclone & playit)
 echo ""
 echo "[4/5] Fetching verified rclone and playit binaries..."
-(cd "$INSTALL_DIR" && java -jar MinecraftCluster.jar install-tools)
+JAVA_INSTALL_BIN="${JAVA25_PATH:-$(command -v java)}"
+(cd "$INSTALL_DIR" && "$JAVA_INSTALL_BIN" -jar MinecraftCluster.jar install-tools)
 
 # 5. Create Desktop Entry (.desktop)
 echo ""

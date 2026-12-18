@@ -130,6 +130,16 @@ jobs:
             install.sh; do
             test -s "out/release/$asset"
           done
+          (cd out/release && sha256sum \
+            MinecraftClusterSetup.exe \
+            Minecraft-Cluster-Windows-Portable.zip \
+            Minecraft-Cluster-macOS.zip \
+            Minecraft-Cluster-Linux.zip \
+            MinecraftCluster.jar \
+            ServerLauncher.jar \
+            ClusterGuard.jar \
+            install.sh > SHA256SUMS.txt)
+          test -s "out/release/SHA256SUMS.txt"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
