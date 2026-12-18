@@ -27,6 +27,8 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -72,6 +74,7 @@ public final class ServerKiller {
         failStopDispatched.set(false);
         gracefulStopRequested.set(false);
         finalFlushConfirmedAt = null;
+        RemoteStopService.resetSessionState();
         clearActiveRuntimeProcesses();
     }
 
@@ -213,16 +216,28 @@ public final class ServerKiller {
 
     public static Path preserveLocalWorldAsRecovery(Path rootDir) {
         if (rootDir == null) return null;
+        if (ClusterUtils.isWorldEmpty(rootDir)) return null;
+
+        List<String> worldDims = new ArrayList<>(CloudSyncService.resolveSyncableWorldDirectories(rootDir));
         Path worldDir = rootDir.resolve("world");
-        if (!Files.exists(worldDir) || ClusterUtils.isWorldEmpty(rootDir)) return null;
+        if (Files.isDirectory(worldDir) && !worldDims.contains("world")) {
+            worldDims.add(0, "world");
+        }
+        if (worldDims.isEmpty()) return null;
 
         String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS").withZone(ZoneOffset.UTC).format(Instant.now());
         Path backupsDir = rootDir.resolve("backups");
         Path recoveryDir = backupsDir.resolve("recovery-world-" + timestamp + "-" + UUID.randomUUID().toString().substring(0, 8));
         try {
-            Files.createDirectories(backupsDir);
-            copyDirectoryRecursively(worldDir, recoveryDir);
-            System.out.println("[RECOVERY] Preserved local divergent world copy to: " + recoveryDir.toAbsolutePath());
+            Files.createDirectories(recoveryDir);
+            for (String dim : worldDims) {
+                Path srcDim = rootDir.resolve(dim);
+                if (Files.isDirectory(srcDim)) {
+                    copyDirectoryRecursively(srcDim, recoveryDir.resolve(dim));
+                }
+            }
+            System.out.println("[RECOVERY] Preserved local divergent world copy (" + String.join(", ", worldDims)
+                    + ") to: " + recoveryDir.toAbsolutePath());
             return recoveryDir;
         } catch (Exception e) {
             System.err.println("[WARN] Failed to preserve local recovery world copy: " + e.getMessage());
@@ -363,7 +378,7 @@ public final class ServerKiller {
                 }
             } catch (Exception ignored) {}
         }
-        if (rootDir != null) {
+        if (rootDir != null && (activePlayitProcess == null || !activePlayitProcess.isAlive())) {
             ClusterSessionState.clearPlayitProcessInfo(rootDir);
         }
 
@@ -383,8 +398,8 @@ public final class ServerKiller {
             paperExitUnclean = mcProcess.isAlive() || mcProcess.exitValue() != 0;
         }
 
-        // Concurrency Guard: Await any in-flight cloud autosave before commencing final shutdown push
-        CloudSyncService.awaitIncrementalPush(30);
+        // Concurrency Guard: Await (or force-cancel on timeout) any in-flight cloud autosave before final shutdown push
+        boolean incrementalDrained = CloudSyncService.cancelAndAwaitIncrementalPush(30);
 
         boolean hosterMotdRestored = true;
         try {
@@ -409,6 +424,9 @@ public final class ServerKiller {
                 cleanupResult = recoverySaved
                         ? CleanupResult.FAILED
                         : CleanupResult.FAILED_RECOVERY_BACKUP;
+            } else if (shouldPushWorld && !incrementalDrained) {
+                System.err.println("[Shutdown] In-flight incremental autosave could not be confirmed stopped; final cloud push and lock release are withheld.");
+                cleanupResult = CleanupResult.FAILED;
             } else if (shouldPushWorld && paperExitUnclean) {
                 System.err.println("[Shutdown] Paper did not exit cleanly; final cloud push and lock release are withheld.");
                 cleanupResult = CleanupResult.FAILED;
@@ -453,7 +471,10 @@ public final class ServerKiller {
                     System.err.println("[LOCK SUPERSEDED] Cloud lock was Force-Unlocked or lost during final push.");
                     System.err.println("  Local unpushed world remains preserved for Case C recovery.");
                     System.err.println("========================================================\n");
-                    cleanupResult = CleanupResult.FAILED;
+                    boolean recoverySaved = ClusterUtils.isWorldEmpty(rootDir) || preserveLocalWorldAsRecovery(rootDir) != null;
+                    cleanupResult = recoverySaved
+                            ? CleanupResult.FAILED
+                            : CleanupResult.FAILED_RECOVERY_BACKUP;
                 } else {
                     System.err.println("\n========================================================");
                     System.err.println("[SAFETY GUARD] Outbound push failed or could not be verified.");
@@ -466,11 +487,16 @@ public final class ServerKiller {
                     cleanupResult = CleanupResult.FAILED;
                 }
             } else {
-                System.out.println("[Shutdown] Server was not started. Releasing cloud lock without pushing world state...");
-                if (EmergencyModeFileState.isMarkerActive(rootDir)) {
-                    System.err.println("[EMERGENCY RESERVATION] Cloud reservation retained because the local world was not pushed.");
+                ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(rootDir);
+                if (EmergencyModeFileState.isMarkerActive(rootDir)
+                        || localInsp.session().unpushedChanges()
+                        || localInsp.session().supersededByForceUnlock()
+                        || localInsp.legacyDivergentMarkerPresent()
+                        || localInsp.sessionCorrupt()) {
+                    System.err.println("[SAFETY GUARD] Cloud lock retained because local state is unpushed, emergency, or requires recovery.");
                     cleanupResult = CleanupResult.FAILED;
                 } else {
+                    System.out.println("[Shutdown] Server was not started. Releasing cloud lock without pushing world state...");
                     boolean released = CloudLockManager.releaseCloudLock(rootDir, rclone, b2Target);
                     if (released) RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
                     cleanupResult = released ? CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH : CleanupResult.FAILED;
@@ -487,7 +513,9 @@ public final class ServerKiller {
         PaperFlushMonitor.clearForWorkspace(rootDir);
         clearActiveRuntimeProcesses();
         RuntimeLogger.logRuntimeEvent(rootDir,
-                cleanupResult == CleanupResult.CLOUD_SYNCED || cleanupResult == CleanupResult.LOCAL_ONLY
+                cleanupResult == CleanupResult.CLOUD_SYNCED
+                        || cleanupResult == CleanupResult.LOCAL_ONLY
+                        || cleanupResult == CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH
                         ? "INFO" : "ERROR",
                 "shutdown.cleanup.complete",
                 "result=" + cleanupResult + ", shouldPushWorld=" + shouldPushWorld);

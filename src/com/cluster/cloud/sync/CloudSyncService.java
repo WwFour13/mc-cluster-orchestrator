@@ -37,8 +37,10 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -50,7 +52,11 @@ import java.util.regex.Pattern;
 public final class CloudSyncService {
 
     private static final AtomicBoolean isPushActive = new AtomicBoolean(false);
+    private static final Object INCREMENTAL_COMMIT_LOCK = new Object();
     private static volatile CompletableFuture<?> activeIncrementalPush = null;
+    private static final AtomicReference<Thread> activeIncrementalThread = new AtomicReference<>();
+    private static final AtomicReference<CountDownLatch> activeIncrementalDone = new AtomicReference<>();
+    private static final AtomicReference<Process> activeIncrementalProcess = new AtomicReference<>();
     private static volatile boolean shuttingDown = false;
 
     private static final Set<String> IGNORED_NON_WORLD_ROOT_DIRS = Set.of(
@@ -79,19 +85,55 @@ public final class CloudSyncService {
     }
 
     public static void cancelIncrementalPush() {
-        if (activeIncrementalPush != null && !activeIncrementalPush.isDone()) {
-            activeIncrementalPush.cancel(true);
+        Process proc = activeIncrementalProcess.getAndSet(null);
+        ProcessRunner.destroyProcessTree(proc);
+        Thread worker = activeIncrementalThread.get();
+        if (worker != null) {
+            worker.interrupt();
+        }
+        CompletableFuture<?> cur = activeIncrementalPush;
+        if (cur != null && !cur.isDone()) {
+            cur.cancel(true);
         }
     }
 
     public static void awaitIncrementalPush(long timeoutSeconds) {
-        if (activeIncrementalPush != null && !activeIncrementalPush.isDone()) {
+        CountDownLatch done = activeIncrementalDone.get();
+        if (done != null && done.getCount() > 0) {
             System.out.println("[Shutdown] Waiting for in-flight cloud autosave to complete before final push...");
             try {
-                activeIncrementalPush.get(timeoutSeconds, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                System.err.println("[Shutdown] Notice: In-flight autosave wait timed out or was interrupted.");
+                done.await(Math.max(0L, timeoutSeconds), TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("[Shutdown] Notice: In-flight autosave wait was interrupted.");
             }
+        }
+    }
+
+    public static boolean cancelAndAwaitIncrementalPush(long timeoutSeconds) {
+        CountDownLatch done = activeIncrementalDone.get();
+        if (done == null || done.getCount() == 0) {
+            return true;
+        }
+        System.out.println("[Shutdown] Waiting for in-flight cloud autosave to complete before final push...");
+        try {
+            if (done.await(Math.max(0L, timeoutSeconds), TimeUnit.SECONDS)) {
+                return true;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        System.err.println("[Shutdown] Notice: In-flight autosave did not finish cleanly; cancelling upload...");
+        cancelIncrementalPush();
+        try {
+            boolean drained = done.await(10, TimeUnit.SECONDS);
+            if (!drained) {
+                System.err.println("[Shutdown] CRITICAL: In-flight autosave worker did not exit within 10s after cancellation.");
+            }
+            return drained;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return done.getCount() == 0;
         }
     }
 
@@ -340,36 +382,7 @@ public final class CloudSyncService {
             cmd.add("--filter-from");
             cmd.add(filterPath.toString());
         }
-        cmd.add("--exclude");
-        cmd.add("/config.json");
-        cmd.add("--exclude");
-        cmd.add("/\\[template\\]config.json");
-        cmd.add("--exclude");
-        cmd.add("/[template]config.json");
-        cmd.add("--exclude");
-        cmd.add("/*.template.json");
-        cmd.add("--exclude");
-        cmd.add("playit.toml");
-        cmd.add("--exclude");
-        cmd.add("*.toml");
-        cmd.add("--exclude");
-        cmd.add(".cluster_session");
-        cmd.add("--exclude");
-        cmd.add(".emergency_host.json");
-        cmd.add("--exclude");
-        cmd.add(".lost_host_recovery.json");
-        cmd.add("--exclude");
-        cmd.add(".server_active.lock");
-        cmd.add("--exclude");
-        cmd.add("*.zip");
-        cmd.add("--exclude");
-        cmd.add("*.tar*");
-        cmd.add("--exclude");
-        cmd.add("cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("*-cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("/backups/**");
+        appendHardcodedSyncExclusions(cmd);
         cmd.add("--fast-list");
         cmd.add("--use-server-modtime");
 
@@ -450,16 +463,18 @@ public final class CloudSyncService {
                     "host=" + host + ", finalTeardown=" + isNormalTeardown
                             + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
                             + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir));
-            boolean pushed = HostMotd.ensureHosterMotdSafeForTransfer(rootDir, "cloud push")
-                    && pushToB2Locked(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown,
-                            confirmedSaveTimestamp, confirmedSaveSource);
-            RuntimeLogger.logRuntimeEvent(rootDir, pushed ? "INFO" : "ERROR",
-                    pushed ? "sync.push.complete" : "sync.push.failed",
-                    "host=" + host + ", finalTeardown=" + isNormalTeardown
-                            + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
-                            + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir)
-                            + ", elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
-            return pushed;
+            synchronized (INCREMENTAL_COMMIT_LOCK) {
+                boolean pushed = HostMotd.ensureHosterMotdSafeForTransfer(rootDir, "cloud push")
+                        && pushToB2Locked(rootDir, rclone, b2Target, host, staleMin, bwLimit, isNormalTeardown,
+                                confirmedSaveTimestamp, confirmedSaveSource);
+                RuntimeLogger.logRuntimeEvent(rootDir, pushed ? "INFO" : "ERROR",
+                        pushed ? "sync.push.complete" : "sync.push.failed",
+                        "host=" + host + ", finalTeardown=" + isNormalTeardown
+                                + ", localGeneration=" + ClusterManifest.readLocalGeneration(rootDir)
+                                + ", localIncrementalGen=" + ClusterManifest.readLocalIncrementalGen(rootDir)
+                                + ", elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+                return pushed;
+            }
         });
     }
 
@@ -558,44 +573,7 @@ public final class CloudSyncService {
             cmd.add("world");
             cmd.add(b2Target + "/world");
         }
-        cmd.add("--exclude");
-        cmd.add("/config.json");
-        cmd.add("--exclude");
-        cmd.add("/\\[template\\]config.json");
-        cmd.add("--exclude");
-        cmd.add("/[template]config.json");
-        cmd.add("--exclude");
-        cmd.add("/*.template.json");
-        cmd.add("--exclude");
-        cmd.add("playit.toml");
-        cmd.add("--exclude");
-        cmd.add("*.toml");
-        cmd.add("--exclude");
-        cmd.add(".cluster_session");
-        cmd.add("--exclude");
-        cmd.add(".emergency_host.json");
-        cmd.add("--exclude");
-        cmd.add(".lost_host_recovery.json");
-        cmd.add("--exclude");
-        cmd.add(".server_active.lock");
-        cmd.add("--exclude");
-        cmd.add("*.zip");
-        cmd.add("--exclude");
-        cmd.add("*.tar*");
-        cmd.add("--exclude");
-        cmd.add("*.7z");
-        cmd.add("--exclude");
-        cmd.add("*.rar");
-        cmd.add("--exclude");
-        cmd.add("cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("*-cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("/backups/**");
-        cmd.add("--exclude");
-        cmd.add("*.update");
-        cmd.add("--exclude");
-        cmd.add("*.tmp");
+        appendHardcodedSyncExclusions(cmd);
         cmd.add("--fast-list");
         cmd.add("--use-server-modtime");
         cmd.add("--update");
@@ -806,7 +784,7 @@ public final class CloudSyncService {
         return sb.toString();
     }
 
-    private static List<String> resolveSyncableWorldDirectories(Path rootDir) {
+    public static List<String> resolveSyncableWorldDirectories(Path rootDir) {
         List<String> dirs = new ArrayList<>();
         if (rootDir == null || !Files.isDirectory(rootDir)) return dirs;
         List<String> rules = Collections.emptyList();
@@ -896,8 +874,14 @@ public final class CloudSyncService {
                 "localGeneration=" + initialInsp.session().baseGeneration()
                         + ", localIncrementalGen=" + initialInsp.session().baseIncrementalGen()
                         + ", bandwidthLimit=" + ((bwLimit != null && !bwLimit.isEmpty()) ? bwLimit : "10M"));
-        activeIncrementalPush = CompletableFuture.runAsync(() -> {
+        final CountDownLatch doneLatch = new CountDownLatch(1);
+        final CompletableFuture<Void> completion = new CompletableFuture<>();
+        activeIncrementalDone.set(doneLatch);
+        activeIncrementalPush = completion;
+        Thread worker = new Thread(() -> {
+            activeIncrementalThread.set(Thread.currentThread());
             boolean saveOffIssued = false;
+            boolean checkpointCommitted = false;
             try {
                 ClusterSessionState.RecoveryInspection preInsp = ClusterSessionState.inspect(rootDir);
                 if (preInsp.sessionCorrupt() || preInsp.session().supersededByForceUnlock() || preInsp.legacyDivergentMarkerPresent()) {
@@ -938,6 +922,11 @@ public final class CloudSyncService {
                 if (preInsp.session().baseTuple().compareTo(preManifest.worldTuple()) < 0) {
                     RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.skipped", "reason=tuple_behind_cloud");
                     System.err.println("[CONFLICT GUARD] Incremental push skipped: local tuple is behind cloud manifest.");
+                    return;
+                }
+                if (shuttingDown || Thread.currentThread().isInterrupted()) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.cancelled",
+                            "reason=shutdown_before_flush");
                     return;
                 }
 
@@ -999,13 +988,30 @@ public final class CloudSyncService {
                 boolean allOk = true;
                 List<String> syncedDims = new ArrayList<>();
                 for (String dimName : worldDimNames) {
-                    CommandResult r = ProcessRunner.runCommand(rootDir, rclone, "copy", dimName, b2Target + "/" + dimName,
-                            "--exclude", "**/session.lock",
-                            "--exclude", "session.lock",
-                            "--exclude", "*.tmp",
-                            "--exclude", "*.log",
-                            "--fast-list", "--use-server-modtime", "--update", "--s3-no-head", "--s3-no-head-object",
-                            "--bwlimit", limit);
+                    if (shuttingDown || Thread.currentThread().isInterrupted()) {
+                        allOk = false;
+                        break;
+                    }
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(rclone);
+                    cmd.add("copy");
+                    cmd.add(dimName);
+                    cmd.add(b2Target + "/" + dimName);
+                    appendHardcodedSyncExclusions(cmd);
+                    cmd.add("--exclude");
+                    cmd.add("**/session.lock");
+                    cmd.add("--exclude");
+                    cmd.add("session.lock");
+                    cmd.add("--exclude");
+                    cmd.add("*.log");
+                    cmd.add("--fast-list");
+                    cmd.add("--use-server-modtime");
+                    cmd.add("--update");
+                    cmd.add("--s3-no-head");
+                    cmd.add("--s3-no-head-object");
+                    cmd.add("--bwlimit");
+                    cmd.add(limit);
+                    CommandResult r = ProcessRunner.runCancellableCommand(activeIncrementalProcess, rootDir, cmd.toArray(new String[0]));
                     if (r.exitCode() == 0) {
                         syncedDims.add(dimName);
                         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.dimension.complete",
@@ -1019,40 +1025,58 @@ public final class CloudSyncService {
                         System.err.println("[Autosave] Warning: Incremental sync for '" + dimName + "' exited with code " + r.exitCode());
                     }
                 }
+                if (shuttingDown || Thread.currentThread().isInterrupted()) {
+                    RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.cancelled",
+                            "reason=shutdown_in_progress");
+                    return;
+                }
                 if (allOk && !syncedDims.isEmpty()) {
-                    // Re-verify lock ownership before committing manifest.json incremental_gen + 1
-                    CloudLockManager.OwnershipVerification postOwnership =
-                            CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, false);
-                    if (postOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
-                        RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.manifest_skipped",
-                                "reason=post_upload_ownership_" + postOwnership);
-                        System.err.println("[Autosave] Dimension upload completed, but lock ownership could not be verified ("
-                                + postOwnership + "); manifest not updated.");
-                        return;
-                    }
-                    int nextInc = preManifest.incrementalGen() + 1;
-                    String snapIso = DateTimeFormatter.ISO_INSTANT.format(confirmedFlushAt);
-                    boolean manifestOk = ClusterManifest.writeCloudGeneration(
-                            rootDir, rclone, b2Target,
-                            preManifest.generation(), nextInc,
-                            ClusterUtils.getHostName(),
-                            snapIso, ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED);
-                    if (manifestOk) {
-                        ClusterSessionState.updateAfterIncrementalPush(rootDir, preManifest.generation(), nextInc);
-                        ClusterManifest.writeLocalManifestFile(
-                                rootDir, preManifest.generation(), nextInc,
+                    synchronized (INCREMENTAL_COMMIT_LOCK) {
+                        if (shuttingDown || Thread.currentThread().isInterrupted()) {
+                            RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.cancelled",
+                                    "reason=shutdown_before_manifest_commit");
+                            return;
+                        }
+                        // Re-verify lock ownership before committing manifest.json incremental_gen + 1
+                        CloudLockManager.OwnershipVerification postOwnership =
+                                CloudLockManager.verifyOwnershipForCloudWrite(rootDir, rclone, b2Target, expectedLockId, false);
+                        if (postOwnership != CloudLockManager.OwnershipVerification.VERIFIED) {
+                            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.manifest_skipped",
+                                    "reason=post_upload_ownership_" + postOwnership);
+                            System.err.println("[Autosave] Dimension upload completed, but lock ownership could not be verified ("
+                                    + postOwnership + "); manifest not updated.");
+                            return;
+                        }
+                        if (shuttingDown || Thread.currentThread().isInterrupted()) {
+                            RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.cancelled",
+                                    "reason=shutdown_before_manifest_commit");
+                            return;
+                        }
+                        int nextInc = preManifest.incrementalGen() + 1;
+                        String snapIso = DateTimeFormatter.ISO_INSTANT.format(confirmedFlushAt);
+                        boolean manifestOk = ClusterManifest.writeCloudGeneration(
+                                rootDir, rclone, b2Target,
+                                preManifest.generation(), nextInc,
+                                ClusterUtils.getHostName(),
                                 snapIso, ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED);
-                        RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.complete",
-                                "dimensions=" + String.join(",", syncedDims)
-                                        + ", generation=" + preManifest.generation()
-                                        + ", incrementalGen=" + nextInc
-                                        + ", lastSaveTimestamp=" + snapIso);
-                        System.out.printf("[Autosave] Incremental world snapshot #%d.%d synced to Backblaze B2 (%s).%n",
-                                preManifest.generation(), nextInc, String.join(", ", syncedDims));
-                    } else {
-                        RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.manifest_failed",
-                                "expectedIncrementalGen=" + nextInc);
-                        System.err.println("[Autosave] World files uploaded, but updating manifest.json incremental_gen failed.");
+                        if (manifestOk) {
+                            checkpointCommitted = true;
+                            ClusterSessionState.updateAfterIncrementalPush(rootDir, preManifest.generation(), nextInc);
+                            ClusterManifest.writeLocalManifestFile(
+                                    rootDir, preManifest.generation(), nextInc,
+                                    snapIso, ClusterManifest.SAVE_SOURCE_FLUSH_CONFIRMED);
+                            RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "sync.incremental.complete",
+                                    "dimensions=" + String.join(",", syncedDims)
+                                            + ", generation=" + preManifest.generation()
+                                            + ", incrementalGen=" + nextInc
+                                            + ", lastSaveTimestamp=" + snapIso);
+                            System.out.printf("[Autosave] Incremental world snapshot #%d.%d synced to Backblaze B2 (%s).%n",
+                                    preManifest.generation(), nextInc, String.join(", ", syncedDims));
+                        } else {
+                            RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "sync.incremental.manifest_failed",
+                                    "expectedIncrementalGen=" + nextInc);
+                            System.err.println("[Autosave] World files uploaded, but updating manifest.json incremental_gen failed.");
+                        }
                     }
                 } else if (syncedDims.isEmpty() && allOk) {
                     RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "sync.incremental.empty",
@@ -1068,20 +1092,36 @@ public final class CloudSyncService {
                 RuntimeLogger.logBlankLine(rootDir);
                 throw e;
             } finally {
-                if (mcStdin != null) {
+                if (mcStdin != null && (saveOffIssued || checkpointCommitted)) {
                     try {
                         synchronized (mcStdin) {
                             if (saveOffIssued) {
                                 mcStdin.write("save-on\n");
                             }
-                            mcStdin.write("say [Cluster] Cloud checkpoint complete! Normal autosaving resumed.\n");
+                            if (checkpointCommitted) {
+                                mcStdin.write("say [Cluster] Cloud checkpoint complete! Normal autosaving resumed.\n");
+                            } else if (saveOffIssued) {
+                                mcStdin.write("say [Cluster] Normal autosaving resumed.\n");
+                            }
                             mcStdin.flush();
                         }
                     } catch (Exception ignored) {}
                 }
+                activeIncrementalThread.compareAndSet(Thread.currentThread(), null);
                 isPushActive.set(false);
+                doneLatch.countDown();
+                completion.complete(null);
             }
-        });
+        }, "cluster-incremental-push");
+        worker.setDaemon(true);
+        try {
+            worker.start();
+        } catch (Throwable startErr) {
+            isPushActive.set(false);
+            doneLatch.countDown();
+            completion.completeExceptionally(startErr);
+            throw startErr;
+        }
     }
 
     public static boolean publishVersionGateOnly(Path rootDir, String rclone, String b2Target) {
@@ -1152,11 +1192,29 @@ public final class CloudSyncService {
             return false;
         }
         if (session != null && !session.isLeaseValid()) {
-            CloudLockManager.triggerFailStop(rootDir, "Lease expired before administrative update publish.");
-            return false;
+            CloudLockManager.OwnershipVerification verify = CloudLockManager.verifyOwnershipForCloudWrite(
+                    rootDir, rclone, b2Target, session.getLockId(), false);
+            if (verify != CloudLockManager.OwnershipVerification.VERIFIED) {
+                System.err.println("[STALE-HOST GUARD] Administrative update publish rejected: maintenance lock ownership unverified (" + verify + ").");
+                return false;
+            }
         }
         if (ServerKiller.hasDivergentMarker(rootDir)) {
             System.err.println("[STALE-HOST GUARD] Administrative update publish rejected: world is marked divergent.");
+            return false;
+        }
+        ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(rootDir);
+        if (localInsp.sessionCorrupt()
+                || localInsp.session().unpushedChanges()
+                || localInsp.session().supersededByForceUnlock()
+                || localInsp.legacyDivergentMarkerPresent()
+                || localInsp.session().emergencyMode()
+                || !localInsp.session().activeLockId().isBlank()) {
+            System.err.println("[ADMIN PUBLISH] Refusing to publish while workspace has unpushed, emergency, locked, or recovery state.");
+            return false;
+        }
+        if (rootDir != null && !SyncFilterValidator.ensureAdminFilterIntegrity(rootDir)) {
+            System.err.println("[ADMIN PUBLISH] Refusing to publish: admin-dist-filter.txt failed strict validation.");
             return false;
         }
 
@@ -1202,15 +1260,45 @@ public final class CloudSyncService {
         }
         System.out.println("[2/3] Synchronizing runtime server assets (plugins, configs, daemons) to B2...");
         Path filterPath = rootDir.resolve("admin-dist-filter.txt");
-        String[] cmd;
+        List<String> cmd = new ArrayList<>();
+        cmd.add(rclone);
+        cmd.add("copy");
         if (Files.exists(filterPath)) {
-            cmd = new String[]{rclone, "copy", ".", b2Target + "/dist", "--filter-from", filterPath.toString(),
-                "--fast-list", "--use-server-modtime", "--update", "--s3-no-head"};
+            cmd.add(".");
+            cmd.add(b2Target + "/dist");
+            cmd.add("--filter-from");
+            cmd.add(filterPath.toString());
+            appendHardcodedSyncExclusions(cmd);
+            cmd.add("--exclude");
+            cmd.add("/world/**");
+            cmd.add("--exclude");
+            cmd.add("/world*/**");
+            cmd.add("--exclude");
+            cmd.add("/plugins/ClusterGuard.jar");
+            cmd.add("--exclude");
+            cmd.add("/plugins/ClusterGuard-*.jar");
+            cmd.add("--exclude");
+            cmd.add("/plugins/*playit*");
+            cmd.add("--exclude");
+            cmd.add("/plugins/playit-gg/**");
         } else {
-            cmd = new String[]{rclone, "copy", "plugins", b2Target + "/dist/plugins",
-                "--fast-list", "--use-server-modtime", "--update", "--s3-no-head"};
+            cmd.add("plugins");
+            cmd.add(b2Target + "/dist/plugins");
+            appendHardcodedSyncExclusions(cmd);
+            cmd.add("--exclude");
+            cmd.add("/ClusterGuard.jar");
+            cmd.add("--exclude");
+            cmd.add("/ClusterGuard-*.jar");
+            cmd.add("--exclude");
+            cmd.add("/*playit*");
+            cmd.add("--exclude");
+            cmd.add("/playit-gg/**");
         }
-        CommandResult res = ProcessRunner.runCommand(rootDir, cmd);
+        cmd.add("--fast-list");
+        cmd.add("--use-server-modtime");
+        cmd.add("--update");
+        cmd.add("--s3-no-head");
+        CommandResult res = ProcessRunner.runCommand(rootDir, cmd.toArray(new String[0]));
 
         if (res.exitCode() != 0) {
             System.err.println("[ERROR] Failed to publish administrative update (rclone copy failed): " + res.stderr());
@@ -1252,6 +1340,14 @@ public final class CloudSyncService {
             System.err.println("[WARN] Distribution was updated but generation counter was not incremented. Retry the publish to fix.");
             return false;
         }
+        if (localInsp.sessionPresent()
+                && !localInsp.sessionCorrupt()
+                && !localInsp.session().unpushedChanges()
+                && localInsp.session().baseTuple().equals(postCopyCheck.worldTuple())) {
+            ClusterManifest.writeLocalManifestFile(
+                    rootDir, nextGen, 0, postCopyCheck.lastSaveTimestamp(), postCopyCheck.lastSaveSource());
+            ClusterSessionState.completeCleanCloudSync(rootDir, nextGen, 0);
+        }
         System.out.println("[3/3] Enforced orchestrator version v" + ClusterUtils.APP_VERSION + " in cloud manifest.");
         System.out.println("\n========================================================");
         System.out.println("[SUCCESS] Cluster update published successfully to Backblaze B2!");
@@ -1270,22 +1366,121 @@ public final class CloudSyncService {
     }
 
     private static void syncAdminDistributionLocked(Path rootDir, String rclone, String b2Target) {
-        Path filterPath = rootDir.resolve("admin-dist-filter.txt");
-        String[] cmd;
-        if (Files.exists(filterPath)) {
-            cmd = new String[]{rclone, "copy", b2Target + "/dist", ".", "--filter-from", filterPath.toString(),
-                "--fast-list", "--use-server-modtime"};
-        } else {
-            cmd = new String[]{rclone, "copy", b2Target + "/dist/plugins", "plugins",
-                "--fast-list", "--use-server-modtime"};
+        if (rootDir != null && !SyncFilterValidator.ensureAdminFilterIntegrity(rootDir)) {
+            System.err.println("[ADMIN SYNC] Refusing to sync distribution: admin-dist-filter.txt failed strict validation.");
+            return;
         }
-        CommandResult res = ProcessRunner.runCommand(rootDir, cmd);
+        Path filterPath = rootDir.resolve("admin-dist-filter.txt");
+        List<String> cmd = new ArrayList<>();
+        cmd.add(rclone);
+        cmd.add("copy");
+        if (Files.exists(filterPath)) {
+            cmd.add(b2Target + "/dist");
+            cmd.add(".");
+            cmd.add("--filter-from");
+            cmd.add(filterPath.toString());
+            appendHardcodedSyncExclusions(cmd);
+            cmd.add("--exclude");
+            cmd.add("/world/**");
+            cmd.add("--exclude");
+            cmd.add("/world*/**");
+            cmd.add("--exclude");
+            cmd.add("/plugins/ClusterGuard.jar");
+            cmd.add("--exclude");
+            cmd.add("/plugins/ClusterGuard-*.jar");
+            cmd.add("--exclude");
+            cmd.add("/plugins/*playit*");
+            cmd.add("--exclude");
+            cmd.add("/plugins/playit-gg/**");
+        } else {
+            cmd.add(b2Target + "/dist/plugins");
+            cmd.add("plugins");
+            appendHardcodedSyncExclusions(cmd);
+            cmd.add("--exclude");
+            cmd.add("/ClusterGuard.jar");
+            cmd.add("--exclude");
+            cmd.add("/ClusterGuard-*.jar");
+            cmd.add("--exclude");
+            cmd.add("/*playit*");
+            cmd.add("--exclude");
+            cmd.add("/playit-gg/**");
+        }
+        cmd.add("--fast-list");
+        cmd.add("--use-server-modtime");
+        CommandResult res = ProcessRunner.runCommand(rootDir, cmd.toArray(new String[0]));
         if (res.exitCode() == 0) {
             System.out.println("[Runtime Sync] Administrative distribution synchronized from B2.");
         } else if (isQuotaExceeded(res)) {
             System.err.println("[QUOTA GUARD] Admin distribution sync halted: Backblaze B2 daily download quota exceeded.");
             purgeTemporaryFiles(rootDir);
         }
+    }
+
+    private static void appendHardcodedSyncExclusions(List<String> cmd) {
+        cmd.add("--exclude");
+        cmd.add("/config.json");
+        cmd.add("--exclude");
+        cmd.add("/\\[template\\]config.json");
+        cmd.add("--exclude");
+        cmd.add("/[template]config.json");
+        cmd.add("--exclude");
+        cmd.add("/*.template.json");
+        cmd.add("--exclude");
+        cmd.add("playit.toml");
+        cmd.add("--exclude");
+        cmd.add("*.toml");
+        cmd.add("--exclude");
+        cmd.add(".cluster_session");
+        cmd.add("--exclude");
+        cmd.add(".emergency_host.json");
+        cmd.add("--exclude");
+        cmd.add(".lost_host_recovery.json");
+        cmd.add("--exclude");
+        cmd.add(".server_active.lock");
+        cmd.add("--exclude");
+        cmd.add("cluster.lock");
+        cmd.add("--exclude");
+        cmd.add("remote_stop.signal");
+        cmd.add("--exclude");
+        cmd.add("MinecraftCluster.jar");
+        cmd.add("--exclude");
+        cmd.add("MinecraftCluster.jar.update");
+        cmd.add("--exclude");
+        cmd.add("ServerLauncher.jar");
+        cmd.add("--exclude");
+        cmd.add("ServerLauncher.jar.update");
+        cmd.add("--exclude");
+        cmd.add("*.zip");
+        cmd.add("--exclude");
+        cmd.add("*.tar*");
+        cmd.add("--exclude");
+        cmd.add("*.7z");
+        cmd.add("--exclude");
+        cmd.add("*.rar");
+        cmd.add("--exclude");
+        cmd.add("cohost-files*");
+        cmd.add("--exclude");
+        cmd.add("*-cohost-files*");
+        cmd.add("--exclude");
+        cmd.add("/backups/**");
+        cmd.add("--exclude");
+        cmd.add("/logs/**");
+        cmd.add("--exclude");
+        cmd.add("/tools/**");
+        cmd.add("--exclude");
+        cmd.add("*.log");
+        cmd.add("--exclude");
+        cmd.add("*.update");
+        cmd.add("--exclude");
+        cmd.add("*.tmp");
+        cmd.add("--exclude");
+        cmd.add("*.bat");
+        cmd.add("--exclude");
+        cmd.add("*.sh");
+        cmd.add("--exclude");
+        cmd.add("*.command");
+        cmd.add("--exclude");
+        cmd.add("*.ps1");
     }
 
     /**
@@ -1394,7 +1589,7 @@ public final class CloudSyncService {
     ) {
         if (rclone == null || b2Target == null || b2Target.isBlank()) return false;
         // Zero-Class-B listing check before attempting copyto
-        CommandResult lsRes = ProcessRunner.runCommand(15, rootDir, rclone, "lsf", b2Target + "/dist/bin", "--files-only", "--include", "/core.dat", "--retries", "1");
+        CommandResult lsRes = ProcessRunner.runCommand(15, rootDir, rclone, "lsf", b2Target + "/dist/bin/", "--files-only", "--include", "/core.dat", "--retries", "1");
         if (lsRes.exitCode() != 0 || lsRes.stdout() == null || !lsRes.stdout().contains("core.dat")) {
             return false;
         }
@@ -1467,27 +1662,30 @@ public final class CloudSyncService {
             s3Endpoint = "s3." + region + cluster + ".backblazeb2.com";
         }
 
-        if (s3Endpoint != null && keyId != null && !keyId.isEmpty() && appKey != null && !appKey.isEmpty()) {
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_TYPE", "s3");
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_PROVIDER", "Other");
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_ENDPOINT", s3Endpoint);
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_ACCESS_KEY_ID", keyId);
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_SECRET_ACCESS_KEY", appKey);
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET", "true");
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_NO_HEAD", "true");
+        synchronized (ProcessRunner.RCLONE_ENV) {
+            ProcessRunner.RCLONE_ENV.clear();
+            if (s3Endpoint != null && keyId != null && !keyId.isEmpty() && appKey != null && !appKey.isEmpty()) {
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_TYPE", "s3");
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_PROVIDER", "Other");
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_ENDPOINT", s3Endpoint);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_ACCESS_KEY_ID", keyId);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_SECRET_ACCESS_KEY", appKey);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET", "true");
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_NO_HEAD", "true");
 
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_TYPE", "b2");
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_ACCOUNT", keyId);
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_KEY", appKey);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_TYPE", "b2");
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_ACCOUNT", keyId);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_KEY", appKey);
 
-            return "CLUSTER:" + bucket + "/server";
-        }
+                return "CLUSTER:" + bucket + "/server";
+            }
 
-        if (keyId != null && !keyId.isEmpty() && appKey != null && !appKey.isEmpty()) {
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_TYPE", "b2");
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_ACCOUNT", keyId);
-            ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_KEY", appKey);
-            return "CLUSTER_B2:" + bucket + "/server";
+            if (keyId != null && !keyId.isEmpty() && appKey != null && !appKey.isEmpty()) {
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_TYPE", "b2");
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_ACCOUNT", keyId);
+                ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_B2_KEY", appKey);
+                return "CLUSTER_B2:" + bucket + "/server";
+            }
         }
 
         return "";
@@ -1611,36 +1809,7 @@ public final class CloudSyncService {
             cmd.add("--filter-from");
             cmd.add(filterPath.toString());
         }
-        cmd.add("--exclude");
-        cmd.add("/config.json");
-        cmd.add("--exclude");
-        cmd.add("/\\[template\\]config.json");
-        cmd.add("--exclude");
-        cmd.add("/[template]config.json");
-        cmd.add("--exclude");
-        cmd.add("/*.template.json");
-        cmd.add("--exclude");
-        cmd.add("playit.toml");
-        cmd.add("--exclude");
-        cmd.add("*.toml");
-        cmd.add("--exclude");
-        cmd.add(".cluster_session");
-        cmd.add("--exclude");
-        cmd.add(".emergency_host.json");
-        cmd.add("--exclude");
-        cmd.add(".lost_host_recovery.json");
-        cmd.add("--exclude");
-        cmd.add(".server_active.lock");
-        cmd.add("--exclude");
-        cmd.add("*.zip");
-        cmd.add("--exclude");
-        cmd.add("*.tar*");
-        cmd.add("--exclude");
-        cmd.add("cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("*-cohost-files*");
-        cmd.add("--exclude");
-        cmd.add("/backups/**");
+        appendHardcodedSyncExclusions(cmd);
         cmd.add("--fast-list");
         cmd.add("--use-server-modtime");
         cmd.add("--dry-run");

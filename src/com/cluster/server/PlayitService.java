@@ -39,7 +39,7 @@ public final class PlayitService {
     }
 
     public static final Pattern PLAYIT_TUNNEL_ADDRESS_PATTERN =
-            Pattern.compile("\\b[a-zA-Z0-9.-]+\\.(?:play\\.gg|playit\\.gg|ply\\.gg|duckdns\\.org)\\b",
+            Pattern.compile("\\b[a-zA-Z0-9.-]+\\.(?:play\\.gg|playit\\.gg|ply\\.gg|joinmc\\.link|duckdns\\.org)\\b",
                     Pattern.CASE_INSENSITIVE);
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile("\\u001B\\[[0-9;?]*[ -/]*[@-~]");
     private static final Pattern PLAYIT_CLAIM_URL_PATTERN = Pattern.compile("https://playit\\.gg/claim/[a-zA-Z0-9_-]+");
@@ -305,7 +305,7 @@ public final class PlayitService {
         }
         if (playitBin != null && !playitBin.isBlank() && rootDir != null) {
             try {
-                CommandResult res = ProcessRunner.runCommand(2, rootDir, playitBin, "secret-path");
+                CommandResult res = ProcessRunner.runToolCommand(2, rootDir, playitBin, "secret-path");
                 if (res.exitCode() == 0 && res.stdout() != null) {
                     String line = res.stdout().lines()
                             .map(String::trim)
@@ -506,11 +506,13 @@ public final class PlayitService {
         String playitBin = findPlayit(normalizedRoot);
         if (playitBin == null) return null;
         try {
-            CommandResult res = ProcessRunner.runCommand(5, rootDir, playitBin, "--secret_path", playitToml.toAbsolutePath().toString(), "tunnels", "list");
+            CommandResult res = ProcessRunner.runToolCommand(5, rootDir, playitBin, "--secret_path", playitToml.toAbsolutePath().toString(), "tunnels", "list");
             if (res.exitCode() == 0 && !res.stdout().isEmpty()) {
-                String domain = ClusterUtils.extractJsonString(res.stdout(), "assigned_srv");
+                String domain = sanitizeConfiguredServerAddress(
+                        ClusterUtils.extractJsonString(res.stdout(), "assigned_srv"));
                 if (domain == null || domain.isEmpty()) {
-                    domain = ClusterUtils.extractJsonString(res.stdout(), "assigned_domain");
+                    domain = sanitizeConfiguredServerAddress(
+                            ClusterUtils.extractJsonString(res.stdout(), "assigned_domain"));
                 }
                 if (domain != null && !domain.isEmpty()) {
                     return domain;

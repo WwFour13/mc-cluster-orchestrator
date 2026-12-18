@@ -99,6 +99,7 @@ public final class ClusterSessionState {
         public boolean requiresRecoveryOrDirtyPrompt() {
             return sessionCorrupt
                     || session.unpushedChanges()
+                    || !session.activeLockId().isBlank()
                     || session.emergencyMode()
                     || session.supersededByForceUnlock()
                     || legacyDivergentMarkerPresent
@@ -371,6 +372,11 @@ public final class ClusterSessionState {
         if (rootDir == null) return false;
         synchronized (IO_LOCK) {
             ClusterSessionState cur = readExistingOrDefaultSilent(rootDir, baseGen > 0 ? baseGen : 1);
+            if (cur.supersededByForceUnlock()) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "session.mark_dirty.rejected",
+                        "reason=already_superseded");
+                return false;
+            }
             int effectiveGen = baseGen > 0 ? baseGen : cur.baseGeneration();
             int effectiveInc = baseIncGen >= 0 ? baseIncGen : cur.baseIncrementalGen();
             String dirtySince = !cur.dirtySince().isBlank()
@@ -386,6 +392,38 @@ public final class ClusterSessionState {
                     emergencyMode,
                     emergencyMode ? (quotaResetAt != null ? quotaResetAt : cur.quotaResetAt()) : "",
                     emergencyMode ? (emergencyHost != null ? emergencyHost : cur.emergencyHost()) : "",
+                    cur.playitPid(),
+                    cur.playitStartedAt()
+            );
+            return writeStateQuietlyLocked(rootDir, updated);
+        }
+    }
+
+    /**
+     * Rolls back the pre-boot dirty flag only when the caller was clean prior to launch
+     * and the PaperMC process failed to spawn at startup.
+     */
+    public static boolean rollbackUnstartedPreBootDirtyFlag(Path rootDir, String expectedLockId) {
+        if (rootDir == null) return false;
+        synchronized (IO_LOCK) {
+            ClusterSessionState cur = readExistingOrDefaultSilent(rootDir, 1);
+            if (cur.supersededByForceUnlock() || cur.emergencyMode()) {
+                return false;
+            }
+            if (expectedLockId != null && !expectedLockId.isBlank()
+                    && !cur.activeLockId().isBlank() && !expectedLockId.equals(cur.activeLockId())) {
+                return false;
+            }
+            ClusterSessionState updated = new ClusterSessionState(
+                    cur.baseGeneration(),
+                    cur.baseIncrementalGen(),
+                    false,
+                    cur.activeLockId(),
+                    "",
+                    false,
+                    false,
+                    "",
+                    "",
                     cur.playitPid(),
                     cur.playitStartedAt()
             );

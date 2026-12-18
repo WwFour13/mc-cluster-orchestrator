@@ -1,5 +1,6 @@
 package com.cluster.app;
 
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
 import com.cluster.cloud.lock.EmergencyModeFileState;
@@ -58,6 +59,13 @@ public final class ServerStarter {
         Path lockPath = rootDir.resolve(".server_active.lock");
         Path coreBinaryPath = rootDir.resolve("bin").resolve("core.dat");
         ServerKiller.prepareNewLaunchSession(rootDir);
+
+        // 1. Port Verification before touching any local Playit daemon or cloud checks
+        System.out.println("[1/6] Verifying port 25565 availability...");
+        if (!ClusterUtils.isPortAvailable(25565)) {
+            System.err.println("[ERROR] Port 25565 is already bound by an active process.");
+            return;
+        }
         if (PlayitService.reapOrphanedPlayitProcess(rootDir) == PlayitService.ReapResult.BLOCKED_UNVERIFIED) {
             System.err.println("[ABORT] Could not safely verify the recorded Playit process. Resolve it before starting another tunnel.");
             return;
@@ -74,7 +82,9 @@ public final class ServerStarter {
         }
         if (targetServerAddr == null || targetServerAddr.isEmpty()) {
             targetServerAddr = ClusterUtils.extractJsonString(configJson, "domain");
-            if (targetServerAddr != null && !targetServerAddr.isEmpty()) targetServerAddr += ".duckdns.org";
+            if (targetServerAddr != null && !targetServerAddr.isEmpty() && !targetServerAddr.contains(".")) {
+                targetServerAddr += ".duckdns.org";
+            }
         }
         if (targetServerAddr != null && !targetServerAddr.isEmpty()) {
             PingResult pr = MinecraftServerPinger.pingMinecraftServer(targetServerAddr);
@@ -92,26 +102,40 @@ public final class ServerStarter {
             }
         }
 
-        // Active Host Priority Gate: If a host is already live and newcomer has no world, prevent redundant downloads
-        if (hasB2 && ClusterUtils.isWorldEmpty(rootDir) && CloudLockManager.isCloudLocked(rootDir, rclone, b2Target, staleMin)) {
-            String lockHost = CloudLockManager.readLockHost(rootDir, rclone, b2Target);
-            RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "application.start.blocked",
-                    "source=cli, reason=active_host_priority_gate, host=" + lockHost);
-            System.out.println("\n========================================================");
-            System.out.printf("[ACTIVE HOST PRIORITY GATE] Cluster is actively hosted by '%s'!%n", lockHost);
-            System.out.println("Initial cloud sync is paused to guarantee live gameplay backup bandwidth.");
-            String liveAddr = (duckDomain != null && !duckDomain.isEmpty()) ? duckDomain + ".duckdns.org" : PlayitService.resolvePlayitAddressFromToml(rootDir);
-            if (liveAddr == null || liveAddr.isEmpty()) liveAddr = "the active cluster address";
-            System.out.println("You can connect directly to the live session at: " + liveAddr);
-            System.out.println("========================================================\n");
-            return;
-        }
-
-        // 1. Port Verification
-        System.out.println("[1/6] Verifying port 25565 availability...");
-        if (!ClusterUtils.isPortAvailable(25565)) {
-            System.err.println("[ERROR] Port 25565 is already bound by an active process.");
-            return;
+        ClusterSessionState.RecoveryInspection initialLocalInsp = ClusterSessionState.inspect(rootDir);
+        // Active Host Priority Gate: only when clean locally (no recovery state) and cloud positively confirms a foreign lock
+        if (hasB2 && !initialLocalInsp.requiresRecoveryOrDirtyPrompt() && ClusterUtils.isWorldEmpty(rootDir)) {
+            CloudLockInspection lockInsp = CloudLockManager.inspectCloudLock(rootDir, rclone, b2Target);
+            if (lockInsp.isActiveLock()) {
+                String lockHost = !lockInsp.host().isBlank() ? lockInsp.host() : "Active Peer";
+                RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "application.start.blocked",
+                        "source=cli, reason=active_host_priority_gate, host=" + lockHost);
+                System.out.println("\n========================================================");
+                if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY) {
+                    System.out.printf("[EMERGENCY LOCK] Cluster holds a persistent emergency reservation by '%s'.%n", lockHost);
+                    System.out.println("  " + EmergencyHosting.getEmergencyQuotaResetInstructions(rootDir));
+                } else {
+                    System.out.printf("[ACTIVE HOST PRIORITY GATE] Cluster is actively hosted by '%s'!%n", lockHost);
+                    System.out.println("Initial cloud sync is paused to guarantee live gameplay backup bandwidth.");
+                    String liveAddr = (duckDomain != null && !duckDomain.isEmpty())
+                            ? (duckDomain.contains(".") ? duckDomain : duckDomain + ".duckdns.org")
+                            : PlayitService.resolvePlayitAddressFromToml(rootDir);
+                    if (liveAddr == null || liveAddr.isEmpty()) liveAddr = "the active cluster address";
+                    System.out.println("You can connect directly to the live session at: " + liveAddr);
+                }
+                System.out.println("========================================================\n");
+                return;
+            }
+            if (lockInsp.status() == CloudLockInspection.Status.TRANSIENT_ERROR
+                    || lockInsp.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+                RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "application.start.blocked",
+                        "source=cli, reason=lock_inspection_failed_" + lockInsp.status());
+                System.err.println("\n========================================================");
+                System.err.println("[SPLIT-BRAIN GUARD] Cloud lock could not be verified: " + lockInsp.detailMessage());
+                System.err.println("  Launch aborted (fail-closed) until cloud state is readable.");
+                System.err.println("========================================================\n");
+                return;
+            }
         }
 
         // 2. Lock State Verification & Acquisition
@@ -178,7 +202,7 @@ public final class ServerStarter {
                         String age = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
                         System.out.println("\n========================================================");
                         System.out.println("[RECOVERY - ACTIVE LOCK HELD] " + probe.summaryMessage());
-                        if (!"unknown".equals(age)) {
+                        if (!"unknown age".equals(age) && !"unknown".equals(age)) {
                             System.out.println("  Dirty session age: " + age);
                         }
                         System.out.println("  [P] Push unpushed local save & release lock (exit without starting)");
@@ -209,7 +233,7 @@ public final class ServerStarter {
                         String age = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
                         System.out.println("\n========================================================");
                         System.out.println("[RECOVERY - LOCAL SAVE AVAILABLE] " + probe.summaryMessage());
-                        if (!"unknown".equals(age)) {
+                        if (!"unknown age".equals(age) && !"unknown".equals(age)) {
                             System.out.println("  Local save age: " + age);
                         }
                         System.out.println("  [R] Resume This Local Save (acquires cloud lock & keeps local world)");
@@ -397,16 +421,23 @@ public final class ServerStarter {
             return;
         }
 
-        // 5. Asynchronous Heartbeat, Remote Stop Poller, & In-Game Autosave Dispatcher
-        if (heartbeatScheduler == null || heartbeatScheduler.isShutdown()) {
-            heartbeatScheduler = Executors.newScheduledThreadPool(2);
+        // 5. Verify hosting lease remained valid across Step 4 convergence before scheduling daemons or launching Paper
+        if (hasB2 && !CloudLockManager.isHostingSessionValidForLaunch(rootDir)) {
+            System.err.println("\n[FAIL-STOP] Cloud hosting lease was lost during pre-boot synchronization. Aborting launch.");
+            if (!ClusterUtils.isWorldEmpty(rootDir)) {
+                ServerKiller.preserveLocalWorldAsRecovery(rootDir);
+            }
+            ServerKiller.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+            return;
+        }
+
+        // Asynchronous Heartbeat (standalone only), Remote Stop Poller, & In-Game Autosave Dispatcher
+        if (!hasB2 && heartbeatScheduler == null) {
+            heartbeatScheduler = Executors.newScheduledThreadPool(1);
             ServerKiller.registerHeartbeatScheduler(heartbeatScheduler);
             heartbeatScheduler.scheduleAtFixedRate(() -> {
                 try {
                     CloudLockManager.writeLockFile(lockPath, localHost);
-                    if (hasB2 && !EmergencyModeFileState.isMarkerActive(rootDir)) {
-                        CloudLockManager.renewHostingLease(rootDir, rclone, b2Target, localHost);
-                    }
                 } catch (Exception e) {
                     RuntimeLogger.logRuntimeEvent(rootDir, "ERROR", "heartbeat.scheduler.exception",
                             e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -415,7 +446,7 @@ public final class ServerStarter {
         }
 
         // In-Flight Signaling: check every 60 seconds (1 minute cadence, suppressed in emergency mode)
-        if (hasB2) {
+        if (hasB2 && heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
             heartbeatScheduler.scheduleAtFixedRate(() -> {
                 try {
                     RemoteStopService.checkRemoteStopSignal(rootDir, rclone, b2Target, ServerKiller.getActiveMcStdin());
@@ -424,7 +455,7 @@ public final class ServerStarter {
         }
 
         // In-Game Autosave & Incremental Cloud Push (every saveIntervalMin)
-        if (hasB2 && saveIntervalMin > 0) {
+        if (hasB2 && saveIntervalMin > 0 && heartbeatScheduler != null && !heartbeatScheduler.isShutdown()) {
             heartbeatScheduler.scheduleAtFixedRate(() -> {
                 CloudSyncService.triggerIncrementalPush(rootDir, rclone, b2Target, finalBwLimit, ServerKiller.getActiveMcStdin());
             }, saveIntervalMin, saveIntervalMin, TimeUnit.MINUTES);
@@ -450,13 +481,14 @@ public final class ServerStarter {
                 final String conflictHolderHint = priorLockHolder;
                 Thread playitOutputReader = new Thread(() -> {
                     PlayitOutputFilter outputFilter = new PlayitOutputFilter();
+                    PlayitOutputFilter logFilter = new PlayitOutputFilter();
                     boolean claimNoticePrinted = false;
                     try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                             startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
                         while ((line = reader.readLine()) != null) {
                             String cleanLine = PlayitService.stripAnsi(line);
-                            PlayitService.logPlayitOutputLine(rootDir, outputFilter, line);
+                            PlayitService.logPlayitOutputLine(rootDir, logFilter, line);
                             if (outputFilter.checkForTunnelConflict(cleanLine)) {
                                 RuntimeLogger.logRuntimeEvent(rootDir, "WARN", "playit.conflict.detected",
                                         "line=" + RuntimeLogger.quoteRuntimeLogField(cleanLine));
@@ -531,6 +563,15 @@ public final class ServerStarter {
         pb.directory(rootDir.toFile());
         pb.redirectErrorStream(true);
 
+        if (hasB2 && !CloudLockManager.isHostingSessionValidForLaunch(rootDir)) {
+            System.err.println("\n[FAIL-STOP] Cloud hosting lease was lost before PaperMC boot. Aborting launch.");
+            if (!ClusterUtils.isWorldEmpty(rootDir)) {
+                ServerKiller.preserveLocalWorldAsRecovery(rootDir);
+            }
+            ServerKiller.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+            return;
+        }
+
         PaperFlushMonitor flushMonitor = new PaperFlushMonitor();
         PaperFlushMonitor.registerForWorkspace(rootDir, flushMonitor);
 
@@ -546,15 +587,22 @@ public final class ServerStarter {
                 : (preBootSession.baseIncrementalGen() >= 0
                         ? preBootSession.baseIncrementalGen()
                         : (cCheck != null ? Math.max(0, cCheck.incrementalGen()) : 0));
-        ClusterSessionState.markHostingDirtyBeforeMcStart(
+        boolean wasDirtyBeforeStart = preBootSession.unpushedChanges();
+        String lockedIdForLaunch = CloudLockManager.getActiveLockId();
+        if (!ClusterSessionState.markHostingDirtyBeforeMcStart(
                 rootDir,
-                CloudLockManager.getActiveLockId(),
+                lockedIdForLaunch,
                 dirtyBaseGen,
                 dirtyBaseInc,
                 EmergencyModeFileState.isMarkerActive(rootDir),
                 preBootSession.emergencyHost(),
                 preBootSession.quotaResetAt()
-        );
+        )) {
+            PaperFlushMonitor.clearForWorkspace(rootDir);
+            System.err.println("\n[FAIL-STOP] Session could not be marked active for launch (superseded or session write error).");
+            ServerKiller.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
+            return;
+        }
 
         HostMotd.applyHosterMotd(rootDir, localHost);
         Process launchedMcProcess;
@@ -567,6 +615,10 @@ public final class ServerStarter {
             } catch (IOException restoreError) {
                 startError.addSuppressed(restoreError);
             }
+            if (!wasDirtyBeforeStart) {
+                ClusterSessionState.rollbackUnstartedPreBootDirtyFlag(rootDir, lockedIdForLaunch);
+            }
+            ServerKiller.cleanup(rootDir, lockPath, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, null, null, false);
             throw startError;
         }
         BufferedWriter processWriter = new BufferedWriter(new OutputStreamWriter(launchedMcProcess.getOutputStream(), StandardCharsets.UTF_8));

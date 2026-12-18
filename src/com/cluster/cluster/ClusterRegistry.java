@@ -1,11 +1,15 @@
 package com.cluster.cluster;
 
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.MiniJson;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -68,9 +72,14 @@ public class ClusterRegistry {
         return Paths.get(userHome, ".minecraft-cluster").toAbsolutePath().normalize();
     }
 
+    /** Returns the default storage root directory ({@code ~/MinecraftClusters}). */
+    public static Path resolveDefaultStorageRoot() {
+        String userHome = System.getProperty("user.home", "");
+        return Paths.get(userHome, "MinecraftClusters").toAbsolutePath().normalize();
+    }
+
     private ClusterRegistry(Path fallbackRoot) {
         // Resolve ~/.minecraft-cluster/clusters.json
-        String userHome = System.getProperty("user.home", "");
         Path configDir = resolveGlobalConfigDirectory();
         try {
             if (!Files.exists(configDir)) {
@@ -82,9 +91,8 @@ public class ClusterRegistry {
             this.registryFilePath = fallbackRoot.resolve("clusters.json");
         }
 
-        // Default storage root for new servers: ~/MinecraftClusters or parent of fallbackRoot
-        Path defaultStorage = Paths.get(userHome, "MinecraftClusters");
-        this.storageRoot = defaultStorage.toString();
+        // Default storage root for new servers: ~/MinecraftClusters
+        this.storageRoot = resolveDefaultStorageRoot().toString();
 
         load(fallbackRoot);
     }
@@ -115,10 +123,12 @@ public class ClusterRegistry {
     public synchronized Path getActiveClusterPath(Path fallback) {
         ClusterProfile active = getActiveCluster();
         if (active != null && !active.path.isEmpty()) {
-            Path p = Paths.get(active.path);
-            if (Files.exists(p)) {
-                return p;
-            }
+            try {
+                Path p = Paths.get(active.path);
+                if (Files.exists(p)) {
+                    return p;
+                }
+            } catch (Exception ignored) {}
         }
         return fallback;
     }
@@ -158,11 +168,16 @@ public class ClusterRegistry {
     }
 
     public synchronized String getStorageRoot() {
+        if (storageRoot == null || storageRoot.isBlank()) {
+            storageRoot = resolveDefaultStorageRoot().toString();
+        }
         return storageRoot;
     }
 
     public synchronized void setStorageRoot(String storageRoot) {
-        this.storageRoot = storageRoot;
+        this.storageRoot = (storageRoot != null && !storageRoot.isBlank())
+                ? storageRoot
+                : resolveDefaultStorageRoot().toString();
         save();
     }
 
@@ -238,7 +253,14 @@ public class ClusterRegistry {
             sb.append("  ]\n");
             sb.append("}\n");
 
-            Files.writeString(registryFilePath, sb.toString());
+            Path tmpFile = registryFilePath.resolveSibling(registryFilePath.getFileName().toString() + ".tmp");
+            Files.writeString(tmpFile, sb.toString(), StandardCharsets.UTF_8);
+            try {
+                Files.move(tmpFile, registryFilePath,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFile, registryFilePath, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             System.err.println("[ClusterRegistry] Failed to save clusters.json: " + e.getMessage());
         }
@@ -249,7 +271,9 @@ public class ClusterRegistry {
         if (instance != null) {
             for (ClusterProfile cp : instance.clusters) {
                 if (cp.path != null && !cp.path.isBlank()) {
-                    paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                    try {
+                        paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                    } catch (Exception ignored) {}
                 }
             }
             return paths;
@@ -260,7 +284,9 @@ public class ClusterRegistry {
                 String content = Files.readString(regFile);
                 for (ClusterProfile cp : parseClusterProfiles(content)) {
                     if (cp.path != null && !cp.path.isBlank()) {
-                        paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                        try {
+                            paths.add(Paths.get(cp.path).toAbsolutePath().normalize());
+                        } catch (Exception ignored) {}
                     }
                 }
             }
@@ -271,13 +297,36 @@ public class ClusterRegistry {
     private void parseJson(String json) {
         clusters.clear();
         this.activeClusterId = ClusterUtils.extractJsonString(json, "active_cluster");
-        this.storageRoot = ClusterUtils.extractJsonString(json, "storage_root");
+        String parsedStorageRoot = ClusterUtils.extractJsonString(json, "storage_root");
+        if (parsedStorageRoot != null && !parsedStorageRoot.isBlank()) {
+            this.storageRoot = parsedStorageRoot;
+        } else if (this.storageRoot == null || this.storageRoot.isBlank()) {
+            this.storageRoot = resolveDefaultStorageRoot().toString();
+        }
         clusters.addAll(parseClusterProfiles(json));
     }
 
     private static List<ClusterProfile> parseClusterProfiles(String json) {
         List<ClusterProfile> parsed = new ArrayList<>();
         if (json == null || json.isBlank()) return parsed;
+        MiniJson.JsonObject rootObj = MiniJson.parseObject(json);
+        if (rootObj != null && rootObj.get("clusters") instanceof List<?> items) {
+            for (Object item : items) {
+                if (item instanceof MiniJson.JsonObject obj) {
+                    ClusterProfile cp = new ClusterProfile();
+                    cp.id = obj.getString("id", "");
+                    cp.name = obj.getString("name", "");
+                    cp.path = obj.getString("path", "");
+                    cp.bucket = obj.getString("bucket", "");
+                    cp.serverAddress = obj.getString("server_address", "");
+                    cp.lastActive = obj.getLong("last_active", System.currentTimeMillis());
+                    if (!cp.id.isEmpty()) {
+                        parsed.add(cp);
+                    }
+                }
+            }
+            return parsed;
+        }
         Pattern clusterObjPattern = Pattern.compile("\\{[^{}]*\"id\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", Pattern.DOTALL);
         Matcher matcher = clusterObjPattern.matcher(json);
         while (matcher.find()) {
@@ -297,7 +346,6 @@ public class ClusterRegistry {
     }
 
     private static String escapeJson(String raw) {
-        if (raw == null) return "";
-        return raw.replace("\\", "\\\\").replace("\"", "\\\"");
+        return ClusterUtils.escapeJsonString(raw);
     }
 }

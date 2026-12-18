@@ -38,7 +38,8 @@ public final class RemoteStopService {
         }
 
         // Zero-Class-B guard: check if remote_stop.signal exists via 1 Class C listing (lsf) to prevent Class B 404 reads when absent
-        CommandResult lsRes = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", b2Target, "--files-only", "--include", "/remote_stop.signal", "--retries", "1");
+        String lsfTarget = b2Target.endsWith("/") ? b2Target : b2Target + "/";
+        CommandResult lsRes = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", lsfTarget, "--files-only", "--include", "/remote_stop.signal", "--retries", "1");
         if (lsRes.exitCode() != 0 || lsRes.stdout() == null || !lsRes.stdout().contains("remote_stop.signal")) {
             return;
         }
@@ -144,7 +145,13 @@ public final class RemoteStopService {
         return true;
     }
 
+    public static void resetSessionState() {
+        remoteStopTriggered.set(false);
+        lastStopSignalCheckMs.set(0L);
+    }
+
     public static boolean cancelRemoteStop(Path rootDir, String rclone, String b2Target) {
+        resetSessionState();
         CommandResult result = ProcessRunner.runCommand(15, rootDir, rclone, "delete",
                 b2Target, "--include", "/remote_stop.signal", "--retries", "1");
         if (result.exitCode() != 0) {

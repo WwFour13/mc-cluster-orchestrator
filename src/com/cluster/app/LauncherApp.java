@@ -28,10 +28,14 @@ import javax.swing.JOptionPane;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -45,6 +49,65 @@ import java.util.List;
  */
 public class LauncherApp {
 
+    private static volatile FileChannel instanceLockChannel;
+    private static volatile FileLock instanceFileLock;
+
+    public static synchronized boolean acquireSingleInstanceLock(long maxWaitMs) {
+        if (instanceFileLock != null && instanceFileLock.isValid()) {
+            return true;
+        }
+        try {
+            Path configDir = ClusterRegistry.resolveGlobalConfigDirectory();
+            Files.createDirectories(configDir);
+            Path lockFile = configDir.resolve(".orchestrator.lock");
+            long deadline = System.currentTimeMillis() + Math.max(0L, maxWaitMs);
+            while (true) {
+                FileChannel ch = FileChannel.open(lockFile,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                try {
+                    FileLock lock = ch.tryLock();
+                    if (lock != null) {
+                        instanceLockChannel = ch;
+                        instanceFileLock = lock;
+                        return true;
+                    }
+                } catch (OverlappingFileLockException ignored) {
+                    // Lock already held by this JVM
+                    ch.close();
+                    return true;
+                }
+                ch.close();
+                if (System.currentTimeMillis() >= deadline) {
+                    return false;
+                }
+                try {
+                    Thread.sleep(200L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[Startup] Could not verify single-instance lock: " + e.getMessage());
+            return true;
+        }
+    }
+
+    public static synchronized void releaseSingleInstanceLock() {
+        try {
+            if (instanceFileLock != null) {
+                instanceFileLock.release();
+                instanceFileLock = null;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (instanceLockChannel != null) {
+                instanceLockChannel.close();
+                instanceLockChannel = null;
+            }
+        } catch (Exception ignored) {}
+    }
+
     public static void applyUpdateAndRelaunch(Path targetJar, Path updateJar) {
         if (!Files.exists(updateJar)) {
             System.err.println("[Update] No update JAR found at: " + updateJar);
@@ -52,21 +115,33 @@ public class LauncherApp {
             return;
         }
 
+        if (Boolean.getBoolean("cluster.wrapper")) {
+            releaseSingleInstanceLock();
+            System.exit(100);
+            return;
+        }
+
         boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
         try {
             Path parentDir = targetJar.getParent() != null ? targetJar.getParent() : Paths.get("").toAbsolutePath();
+            String javaBin = resolvePreferredJavaBinary(isWindows, true);
+            releaseSingleInstanceLock();
             if (isWindows) {
-                String cmd = String.format("ping 127.0.0.1 -n 2 >nul & move /y \"%s\" \"%s\" & start \"\" javaw -jar \"%s\"",
-                        updateJar.toAbsolutePath(), targetJar.toAbsolutePath(), targetJar.toAbsolutePath());
-                new ProcessBuilder("cmd.exe", "/c", cmd)
-                        .directory(parentDir.toFile())
-                        .start();
+                ProcessBuilder pb = new ProcessBuilder("cmd.exe", "/c",
+                        "ping 127.0.0.1 -n 2 >nul & move /y \"%MC_UPD_JAR%\" \"%MC_TGT_JAR%\" & start \"\" \"%MC_JAVA_BIN%\" -jar \"%MC_TGT_JAR%\"");
+                pb.directory(parentDir.toFile());
+                pb.environment().put("MC_UPD_JAR", updateJar.toAbsolutePath().toString());
+                pb.environment().put("MC_TGT_JAR", targetJar.toAbsolutePath().toString());
+                pb.environment().put("MC_JAVA_BIN", javaBin);
+                pb.start();
             } else {
-                String sh = String.format("sleep 1 && mv -f \"%s\" \"%s\" && (nohup java -jar \"%s\" >/dev/null 2>&1 &)",
-                        updateJar.toAbsolutePath(), targetJar.toAbsolutePath(), targetJar.toAbsolutePath());
-                new ProcessBuilder("sh", "-c", sh)
-                        .directory(parentDir.toFile())
-                        .start();
+                ProcessBuilder pb = new ProcessBuilder("sh", "-c",
+                        "sleep 1 && mv -f \"$MC_UPD_JAR\" \"$MC_TGT_JAR\" && (nohup \"$MC_JAVA_BIN\" -jar \"$MC_TGT_JAR\" >/dev/null 2>&1 &)");
+                pb.directory(parentDir.toFile());
+                pb.environment().put("MC_UPD_JAR", updateJar.toAbsolutePath().toString());
+                pb.environment().put("MC_TGT_JAR", targetJar.toAbsolutePath().toString());
+                pb.environment().put("MC_JAVA_BIN", javaBin);
+                pb.start();
             }
             System.exit(0);
         } catch (Exception e) {
@@ -76,21 +151,29 @@ public class LauncherApp {
     }
 
     public static void relaunchWithJava(String javaBinary) {
+        if (Boolean.getBoolean("cluster.wrapper")) {
+            releaseSingleInstanceLock();
+            System.exit(100);
+            return;
+        }
         Path jarPath = ClusterUtils.getRunningJarPath();
         boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
         try {
             Path parentDir = jarPath.getParent() != null ? jarPath.getParent() : Paths.get("").toAbsolutePath();
-            String bin = (javaBinary != null && !javaBinary.isEmpty()) ? javaBinary : "java";
+            String bin = (javaBinary != null && !javaBinary.isEmpty()) ? javaBinary : resolvePreferredJavaBinary(isWindows, true);
+            releaseSingleInstanceLock();
             if (isWindows) {
                 String javaw = bin.toLowerCase().endsWith("java.exe") ? bin.substring(0, bin.length() - 8) + "javaw.exe" : bin;
                 String launchBin = Files.exists(Paths.get(javaw)) ? javaw : bin;
-                new ProcessBuilder("cmd.exe", "/c", "start", "\"\"", launchBin, "-jar", jarPath.toAbsolutePath().toString())
-                        .directory(parentDir.toFile())
-                        .start();
+                ProcessBuilder pb = new ProcessBuilder("cmd.exe", "/c", "start", "", launchBin, "-jar", jarPath.toAbsolutePath().toString());
+                pb.directory(parentDir.toFile());
+                pb.start();
             } else {
-                new ProcessBuilder("sh", "-c", "nohup \"" + bin + "\" -jar \"" + jarPath.toAbsolutePath() + "\" >/dev/null 2>&1 &")
-                        .directory(parentDir.toFile())
-                        .start();
+                ProcessBuilder pb = new ProcessBuilder("sh", "-c", "nohup \"$MC_JAVA_BIN\" -jar \"$MC_TGT_JAR\" >/dev/null 2>&1 &");
+                pb.directory(parentDir.toFile());
+                pb.environment().put("MC_JAVA_BIN", bin);
+                pb.environment().put("MC_TGT_JAR", jarPath.toAbsolutePath().toString());
+                pb.start();
             }
             System.exit(0);
         } catch (Exception e) {
@@ -98,14 +181,42 @@ public class LauncherApp {
         }
     }
 
+    private static String resolvePreferredJavaBinary(boolean isWindows, boolean preferGui) {
+        String resolved25 = ClusterUtils.resolveJava25Binary();
+        String baseJava = (resolved25 != null && !resolved25.isBlank()) ? resolved25 : null;
+        if (baseJava == null) {
+            String javaHome = System.getProperty("java.home");
+            if (javaHome != null && !javaHome.isBlank()) {
+                Path candidate = Paths.get(javaHome, "bin", isWindows ? (preferGui ? "javaw.exe" : "java.exe") : "java");
+                if (Files.isRegularFile(candidate)) {
+                    return candidate.toAbsolutePath().toString();
+                }
+            }
+            return isWindows && preferGui ? "javaw" : "java";
+        }
+        if (isWindows && preferGui && baseJava.toLowerCase().endsWith("java.exe")) {
+            String javaw = baseJava.substring(0, baseJava.length() - 8) + "javaw.exe";
+            if (Files.isRegularFile(Paths.get(javaw))) {
+                return javaw;
+            }
+        }
+        return baseJava;
+    }
+
     public static void main(String[] args) {
         Path runningJar = ClusterUtils.getRunningJarPath();
         Path pendingUpdate = runningJar.resolveSibling(runningJar.getFileName().toString() + ".update");
         if (Files.exists(pendingUpdate)) {
             if (!ClusterUtils.isSameContent(runningJar, pendingUpdate)) {
-                System.out.println("[Startup] Detected pending orchestrator update payload. Applying and relaunching...");
-                applyUpdateAndRelaunch(runningJar, pendingUpdate);
-                return;
+                try {
+                    GitHubUpdateChecker.validateUpdateJarArchive(pendingUpdate);
+                    System.out.println("[Startup] Detected pending orchestrator update payload. Applying and relaunching...");
+                    applyUpdateAndRelaunch(runningJar, pendingUpdate);
+                    return;
+                } catch (IOException badUpdate) {
+                    System.err.println("[Update] Pending update payload rejected (" + badUpdate.getMessage() + "); discarding corrupt file.");
+                    try { Files.deleteIfExists(pendingUpdate); } catch (Exception ignored) {}
+                }
             } else {
                 try { Files.deleteIfExists(pendingUpdate); } catch (Exception ignored) {}
             }
@@ -118,7 +229,6 @@ public class LauncherApp {
         ClusterRegistry registry = ClusterRegistry.getInstance(baseDir);
         Path activeRoot = registry.getActiveClusterPath(baseDir);
         RuntimeLogger.configureRuntimeLogging(activeRoot);
-        PlayitService.reapOrphanedPlayitProcess(activeRoot);
 
         boolean forceCli = false;
         String initialTestLogTitle = null;
@@ -182,6 +292,16 @@ public class LauncherApp {
         }
 
         if (!forceCli && !isSubcommand && !GraphicsEnvironment.isHeadless()) {
+            if (!acquireSingleInstanceLock(2500L)) {
+                String msg = "Minecraft Cluster Orchestrator is already running.";
+                System.err.println("[Startup] " + msg);
+                JOptionPane.showMessageDialog(null, msg, "Minecraft Cluster Orchestrator", JOptionPane.INFORMATION_MESSAGE);
+                System.exit(1);
+                return;
+            }
+            if (ClusterUtils.isPortAvailable(25565)) {
+                PlayitService.reapOrphanedPlayitProcess(activeRoot);
+            }
             ClusterGUI.launch(activeRoot);
             return;
         }
@@ -195,6 +315,7 @@ public class LauncherApp {
             if (Files.exists(rootDir.resolve("[template]config.json"))) {
                 System.err.println("[TIP] Found '[template]config.json'! Copy it to 'config.json' and fill in your keys.");
             }
+            System.exit(1);
             return;
         }
 
@@ -257,11 +378,17 @@ public class LauncherApp {
             }
 
             // Normal Headless Hosting Flow
+            if (!acquireSingleInstanceLock(2500L)) {
+                System.err.println("[ERROR] Another Minecraft Cluster Orchestrator instance is already running.");
+                System.exit(1);
+                return;
+            }
             ServerStarter.startHeadlessSession(rootDir, configJson, localHost, hasB2, rclone, b2Target,
                     staleMin, heartbeatSec, saveIntervalMin, b2BandwidthLimit, duckDomain, duckToken, javaMemory);
         } catch (Exception e) {
             System.err.println("[ERROR] Fatal exception in orchestrator runtime: " + e.getMessage());
             e.printStackTrace();
+            System.exit(1);
         }
     }
 
@@ -285,6 +412,7 @@ public class LauncherApp {
             case "pull":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 ClusterSessionState.RecoveryInspection pullInsp = ClusterSessionState.inspect(rootDir);
@@ -304,6 +432,7 @@ public class LauncherApp {
             case "push":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 boolean pushOk = CloudSyncService.pushToB2(rootDir, rclone, b2Target, localHost, staleMin, b2BandwidthLimit, false);
@@ -315,6 +444,7 @@ public class LauncherApp {
             case "publish-version-gate":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 boolean gateOk = CloudSyncService.publishVersionGateOnly(rootDir, rclone, b2Target);
@@ -329,6 +459,7 @@ public class LauncherApp {
             case "push-update":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 boolean pubOk = CloudSyncService.publishAdminUpdate(rootDir, rclone, b2Target);
@@ -345,6 +476,11 @@ public class LauncherApp {
             case "update":
                 System.out.println("[INFO] Checking GitHub for orchestrator updates...");
                 GitHubUpdateChecker.UpdateInfo info = GitHubUpdateChecker.checkForUpdate(ClusterUtils.APP_VERSION, GitHubUpdateChecker.DEFAULT_REPO);
+                if (info.errorMessage() != null && !info.errorMessage().isBlank()) {
+                    System.err.println("[ERROR] Could not check for updates: " + info.errorMessage());
+                    System.exit(1);
+                    return;
+                }
                 if (info.hasUpdate()) {
                     System.out.printf("[UPDATE] New release v%s available! Visit: https://github.com/%s/releases%n",
                             info.latestVersion(), GitHubUpdateChecker.DEFAULT_REPO);
@@ -360,6 +496,7 @@ public class LauncherApp {
             case "remote-stop":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 String reason = (args.length > 1) ? String.join(" ", Arrays.copyOfRange(args, 1, args.length)) : "Admin maintenance";
@@ -371,9 +508,12 @@ public class LauncherApp {
             case "cancel-stop":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
-                RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
+                if (!RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target)) {
+                    System.exit(1);
+                }
                 return;
 
             case "status":
@@ -389,7 +529,8 @@ public class LauncherApp {
                                 lockInsp.host(), ClusterUtils.shortLockId(lockInsp.lockId()), lockInsp.quotaResetAt());
                         default -> System.out.println("Cloud Lock: INDETERMINATE (" + lockInsp.status() + ": " + lockInsp.detailMessage() + ")");
                     }
-                    CommandResult lsSignal = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", b2Target, "--files-only", "--include", "/remote_stop.signal", "--retries", "1");
+                    String lsfTarget = b2Target.endsWith("/") ? b2Target : b2Target + "/";
+                    CommandResult lsSignal = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", lsfTarget, "--files-only", "--include", "/remote_stop.signal", "--retries", "1");
                     if (lsSignal.exitCode() == 0 && lsSignal.stdout() != null && lsSignal.stdout().contains("remote_stop.signal")) {
                         CommandResult signalRes = ProcessRunner.runCommand(15, rootDir, rclone, "cat", b2Target + "/remote_stop.signal", "--retries", "1");
                         if (signalRes.exitCode() == 0 && !signalRes.stdout().isEmpty()) {
@@ -428,7 +569,7 @@ public class LauncherApp {
                 }
                 if (statusAddr == null || statusAddr.isEmpty()) {
                     statusAddr = ClusterUtils.extractJsonString(configJson, "domain");
-                    if (statusAddr != null && !statusAddr.isEmpty()) statusAddr += ".duckdns.org";
+                    if (statusAddr != null && !statusAddr.isEmpty() && !statusAddr.contains(".")) statusAddr += ".duckdns.org";
                 }
                 if (statusAddr != null && !statusAddr.isEmpty()) {
                     PingResult pr = MinecraftServerPinger.pingMinecraftServer(statusAddr);
@@ -446,6 +587,7 @@ public class LauncherApp {
             case "cleanup":
                 if (!hasB2) {
                     System.err.println("[ERROR] Backblaze B2 is not configured in config.json.");
+                    System.exit(1);
                     return;
                 }
                 CloudSyncService.purgeDeadRevisions(rootDir, rclone, b2Target);
@@ -462,15 +604,21 @@ public class LauncherApp {
             case "import-starterpack":
                 if (args.length < 2) {
                     System.err.println("[ERROR] Usage: java -jar MinecraftCluster.jar import-starterpack <path-to-zip> [target-folder]");
+                    System.exit(1);
                     return;
                 }
                 Path inZip = Paths.get(args[1]);
-                Path targetF = args.length > 2 ? Paths.get(args[2]) : Paths.get(registry.getStorageRoot(), "imported-cluster");
+                String rootStorage = registry.getStorageRoot();
+                Path defaultTargetBase = (rootStorage != null && !rootStorage.isBlank())
+                        ? Paths.get(rootStorage)
+                        : ClusterRegistry.resolveDefaultStorageRoot();
+                Path targetF = args.length > 2 ? Paths.get(args[2]) : defaultTargetBase.resolve("imported-cluster");
                 StarterPackArchive.importStarterPack(inZip, targetF, registry, System.out::println);
                 return;
 
             default:
                 System.err.println("[ERROR] Unknown argument: " + cmd + " (Available: pull, push, publish-update, publish-version-gate, push-launcher, update, install-tools, unlock, status, remote-stop, cancel-stop, export-starterpack, import-starterpack)");
+                System.exit(1);
         }
     }
 
@@ -577,7 +725,9 @@ public class LauncherApp {
         }
         if (addr == null || addr.isEmpty()) {
             String domain = ClusterUtils.extractJsonString(configJson, "domain");
-            if (domain != null && !domain.isEmpty()) addr = domain + ".duckdns.org";
+            if (domain != null && !domain.isEmpty()) {
+                addr = domain.contains(".") ? domain : domain + ".duckdns.org";
+            }
         }
         return addr;
     }

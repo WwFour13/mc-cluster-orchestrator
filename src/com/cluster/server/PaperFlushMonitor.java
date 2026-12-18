@@ -2,6 +2,8 @@ package com.cluster.server;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,7 +32,8 @@ public final class PaperFlushMonitor {
 
     private final Object lock = new Object();
     private final AtomicBoolean serverReady = new AtomicBoolean(false);
-    private CompletableFuture<FlushOutcome> pendingFlush;
+    private final List<CompletableFuture<FlushOutcome>> pendingFlushes = new ArrayList<>();
+    private final ThreadLocal<CompletableFuture<FlushOutcome>> currentFlush = new ThreadLocal<>();
 
     public static void registerForWorkspace(Path rootDir, PaperFlushMonitor monitor) {
         if (rootDir == null) return;
@@ -53,14 +56,20 @@ public final class PaperFlushMonitor {
     }
 
     public void beginFlushAttempt() {
+        CompletableFuture<FlushOutcome> future = new CompletableFuture<>();
         synchronized (lock) {
-            pendingFlush = new CompletableFuture<>();
+            pendingFlushes.add(future);
         }
+        currentFlush.set(future);
     }
 
     public void clearPending() {
-        synchronized (lock) {
-            pendingFlush = null;
+        CompletableFuture<FlushOutcome> mine = currentFlush.get();
+        currentFlush.remove();
+        if (mine != null) {
+            synchronized (lock) {
+                pendingFlushes.remove(mine);
+            }
         }
     }
 
@@ -77,16 +86,20 @@ public final class PaperFlushMonitor {
             serverReady.set(true);
         }
 
-        CompletableFuture<FlushOutcome> target;
+        List<CompletableFuture<FlushOutcome>> snapshot;
         synchronized (lock) {
-            target = pendingFlush;
+            if (pendingFlushes.isEmpty()) return;
+            snapshot = new ArrayList<>(pendingFlushes);
         }
-        if (target == null || target.isDone()) return;
 
         if (isConfirmedSaveLine(clean)) {
-            target.complete(FlushOutcome.CONFIRMED);
+            for (CompletableFuture<FlushOutcome> f : snapshot) {
+                f.complete(FlushOutcome.CONFIRMED);
+            }
         } else if (isFailedSaveLine(clean)) {
-            target.complete(FlushOutcome.FAILED);
+            for (CompletableFuture<FlushOutcome> f : snapshot) {
+                f.complete(FlushOutcome.FAILED);
+            }
         }
     }
 
@@ -124,11 +137,14 @@ public final class PaperFlushMonitor {
     }
 
     public FlushResult awaitCompletion(long timeoutMs) {
-        CompletableFuture<FlushOutcome> future;
+        CompletableFuture<FlushOutcome> future = currentFlush.get();
         synchronized (lock) {
-            future = pendingFlush;
+            if (future == null && !pendingFlushes.isEmpty()) {
+                future = pendingFlushes.get(pendingFlushes.size() - 1);
+            }
         }
         if (future == null) {
+            currentFlush.remove();
             return new FlushResult(false, null, "No active flush monitor attempt");
         }
         try {
@@ -145,7 +161,10 @@ public final class PaperFlushMonitor {
         } catch (ExecutionException ee) {
             return new FlushResult(false, null, "Flush monitor error: " + ee.getMessage());
         } finally {
-            clearPending();
+            currentFlush.remove();
+            synchronized (lock) {
+                pendingFlushes.remove(future);
+            }
         }
     }
 }

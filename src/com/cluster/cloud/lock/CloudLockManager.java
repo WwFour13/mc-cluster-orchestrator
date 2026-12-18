@@ -302,7 +302,8 @@ public final class CloudLockManager {
         String readId = UUID.randomUUID().toString().substring(0, 8);
         RuntimeLogger.logRuntimeEvent(rootDir, "DEBUG", "lock.read.begin",
                 "readId=" + readId + ", remoteObject=cluster.lock");
-        CommandResult lsRes = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", b2Target, "--files-only", "--include", "/cluster.lock", "--retries", "1");
+        String lsfTarget = b2Target.endsWith("/") ? b2Target : b2Target + "/";
+        CommandResult lsRes = ProcessRunner.runCommand(10, rootDir, rclone, "lsf", lsfTarget, "--files-only", "--include", "/cluster.lock", "--retries", "1");
         if (lsRes.exitCode() == 0) {
             if (lsRes.stdout() == null || !lsRes.stdout().contains("cluster.lock")) {
                 CommandResult notFound = new CommandResult(4, "", "Object not found (cluster.lock does not exist)");
@@ -680,11 +681,41 @@ public final class CloudLockManager {
 
     public static boolean releaseCloudLock(Path rootDir, String rclone, String b2Target,
                                            String expectedLockId, boolean allowEmergencyRelease) {
+        return releaseCloudLockInternalSynced(rootDir, rclone, b2Target, expectedLockId, allowEmergencyRelease, false);
+    }
+
+    /**
+     * Releases a brand-new cloud lock acquired during Case C recovery when verification or pull aborts,
+     * refusing to release the prior superseded session lock ID and preserving local supersession state.
+     */
+    public static boolean releaseFreshlyAcquiredRecoveryLock(Path rootDir, String rclone, String b2Target,
+                                                             String newLockId, String supersededSessionLockId) {
+        if (newLockId == null || newLockId.isBlank()) {
+            return false;
+        }
+        if (supersededSessionLockId != null && !supersededSessionLockId.isBlank() && newLockId.equals(supersededSessionLockId)) {
+            return reportLockReleaseRefusal(rootDir, "ownership_check", "superseded_recovery_lock_mismatch", null);
+        }
+        if (rootDir != null) {
+            String persistedId = ClusterSessionState.inspect(rootDir).session().activeLockId();
+            if (!persistedId.isBlank() && newLockId.equals(persistedId)) {
+                return reportLockReleaseRefusal(rootDir, "ownership_check", "superseded_session_lock_cannot_release", null);
+            }
+        }
+        return releaseCloudLockInternalSynced(rootDir, rclone, b2Target, newLockId, false, true);
+    }
+
+    private static boolean releaseCloudLockInternalSynced(Path rootDir, String rclone, String b2Target,
+                                                          String expectedLockId, boolean allowEmergencyRelease,
+                                                          boolean allowWhileSupersededRecovery) {
         RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "lock.release.begin",
-                "lockId=" + ClusterUtils.shortLockId(expectedLockId) + ", emergency=" + allowEmergencyRelease);
+                "lockId=" + ClusterUtils.shortLockId(expectedLockId)
+                        + ", emergency=" + allowEmergencyRelease
+                        + (allowWhileSupersededRecovery ? ", recoveryRollback=true" : ""));
         boolean released;
         synchronized (heartbeatExecutionLock) {
-            released = releaseCloudLockInternal(rootDir, rclone, b2Target, expectedLockId, allowEmergencyRelease);
+            released = releaseCloudLockInternal(
+                    rootDir, rclone, b2Target, expectedLockId, allowEmergencyRelease, allowWhileSupersededRecovery);
         }
         RuntimeLogger.logRuntimeEvent(rootDir, released ? "INFO" : "ERROR",
                 released ? "lock.release.verified" : "lock.release.failed",
@@ -693,13 +724,14 @@ public final class CloudLockManager {
     }
 
     private static boolean releaseCloudLockInternal(Path rootDir, String rclone, String b2Target,
-                                                    String expectedLockId, boolean allowEmergencyRelease) {
+                                                    String expectedLockId, boolean allowEmergencyRelease,
+                                                    boolean allowWhileSupersededRecovery) {
         CloudLockLease session = currentSession;
         if (session != null && session.getState() == LeaseState.LOST) {
             System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Session is permanently LOST/superseded.");
             return reportLockReleaseRefusal(rootDir, "ownership_check", "hosting_session_lost", null);
         }
-        if (rootDir != null && ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock()) {
+        if (!allowWhileSupersededRecovery && rootDir != null && ClusterSessionState.inspect(rootDir).session().supersededByForceUnlock()) {
             System.err.println("[STALE-HOST GUARD] Refusing to release cloud lock: Local session was superseded by Force Unlock.");
             return reportLockReleaseRefusal(rootDir, "ownership_check", "superseded_by_force_unlock", null);
         }
@@ -864,6 +896,7 @@ public final class CloudLockManager {
 
         boolean lockSame = Objects.equals(prevLock.lockId(), nowLock.lockId())
                 && Objects.equals(prevLock.host(), nowLock.host())
+                && Objects.equals(prevLock.timestamp(), nowLock.timestamp())
                 && prevLock.emergency() == nowLock.emergency()
                 && Objects.equals(prevLock.quotaResetAt(), nowLock.quotaResetAt());
         boolean manifestSame = prevMan.generation() == nowMan.generation()
