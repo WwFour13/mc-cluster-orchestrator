@@ -1,9 +1,9 @@
 # Minecraft Cluster Orchestrator (v2.2.0)
 
 [![Version](https://img.shields.io/badge/Version-v2.2.0-emerald.svg)](https://github.com/WwFour13/mc-cluster-orchestrator/releases)
-[![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps-blue.svg)](pom.xml)
+[![Compiler](https://img.shields.io/badge/Build-Java%2021%20Zero--Deps%20Core-blue.svg)](pom.xml)
 [![Runtime](https://img.shields.io/badge/Server%20Runtime-Java%2025%20LTS-blue.svg)](https://adoptium.net/temurin/releases/?version=25)
-[![Tests](https://img.shields.io/badge/Test%20Suites-23%2F23%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
+[![Tests](https://img.shields.io/badge/Test%20Suites-25%2F25%20Offline%20Pass-brightgreen.svg)](tests/run_tests.bat)
 [![Storage](https://img.shields.io/badge/Backend-Backblaze%20B2%20Free%20Tier-purple.svg)]()
 [![Tunnel](https://img.shields.io/badge/Network-Playit.gg%20Anycast%20L4-red.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
@@ -30,7 +30,7 @@ To solve these constraints without external cloud databases or third-party Java 
 2. **Persistent Locks & Outage Resilience**: Hosting claims a non-expiring `cluster.lock` (`released: false`) rather than an auto-expiring lease, preventing split-brain after temporary outages while requiring guarded operator Force Unlock for truly crashed peers.
 3. **Zero-Class-B Telemetry & Egress Discipline**: Runtime polling relies on direct TCP Minecraft Server List Ping (SLP) probes and cached Class-C (`lsf`) checks rather than cloud file reads, and Zero-Egress bypass checks the full `(generation, incremental_gen)` tuple.
 4. **Defense-in-Depth Secret & Filesystem Isolation**: Credentials reside only in child-process environment maps (`RCLONE_ENV`) and hardcoded `--exclude` guards; archive extraction blocks Zip-Slip and NTFS junction traversal via `.toRealPath()`.
-5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, core/tool/ClusterGuard SHA-256 sync, and leak checks execute deterministically in memory across **23 automated test suites** with zero external network calls.
+5. **100% Hermetic Offline Verification**: All distributed lock races, quota caps, stale-host fail-stops, recovery flows, core/tool/ClusterGuard SHA-256 sync, and leak checks execute deterministically in memory across **25 automated test suites** with zero external network calls.
 
 ---
 
@@ -136,7 +136,7 @@ stateDiagram-v2
     SUPERSEDED --> SUPERSEDED : Immediate Fail-Stop (Zero pushes, zero tombstones)
 ```
 
-* **Outage Resilience for Running Hosts**: Transient read/write/quota errors during liveness checks (`renewHostingLease`) pause heartbeats and incremental pushes while letting Playit + PaperMC continue running seamlessly. When connectivity returns, normal **Stop** pushes and releases; an offline **Stop** retains `cluster.lock` and keeps `.cluster_session.unpushed_changes = true` so the dashboard offers **Push & Unlock Cluster** or **Start / Resume Hosting** once B2 is reachable (normal sessions never resume without positive cloud verification).
+* **Outage Resilience for Running Hosts**: Transient read/write/quota errors during liveness checks (`renewHostingLease`) pause heartbeats and incremental pushes while letting Playit + PaperMC continue running seamlessly. When connectivity returns, normal **Stop** pushes and releases; an offline **Stop** retains `cluster.lock` and keeps `.cluster_session.unpushed_changes = true` so the dashboard offers **PUSH & UNLOCK** (`PUSH & RELEASE` / `STOP, PUSH & RELEASE` in Emergency Mode) or **`▶  RESUME / PUSH LOCAL SAVE`** / **`⚠  RECOVERY REQUIRED`** once B2 is reachable (normal sessions never resume without positive cloud verification).
 * **Immediate Fail-Stop on Force Unlock**: If a liveness check or pre-upload check observes `released: true` or a foreign `lock_id` (or a missing/malformed lock payload), `.cluster_session` records `superseded_by_force_unlock = true` (preserving `unpushed_changes = true`), immediately calls `destroyForcibly()` on `activePlayitProcess`, sends `kick @a` + `stop` to PaperMC (escalating to `destroyForcibly()` after 15s), and blocks all further cloud writes or releases under the old lock ID.
 * **Guarded Force Unlock & Recovery**: Force Unlock refuses execution if `pingMinecraftServer()` reports the server/Playit tunnel live, reads and validates both `cluster.lock` and `manifest.json` before displaying the last confirmed `last_save_timestamp` age and Zombie Playit warning, and revalidates both objects before writing a tombstone. On the next start of an unowned/superseded dirty host (including legacy `.lost_host_recovery.json`), Case C offers **`Resume This Local Save`** only after acquiring a fresh lock and verifying exact `(generation, incremental_gen)` equality with B2; otherwise **`Stash Local Save & Pull Cloud`** quarantines `world/` into `backups/recovery-world-*` before pulling cloud state.
 
@@ -184,7 +184,7 @@ When Backblaze B2's daily transaction/egress quota (`QUOTA_EXCEEDED`) blocks nor
 * **No Heartbeats & Local-Only Saves**: Normal heartbeats, stop-signal polling, cloud pulls, and incremental autosaves are suppressed while emergency mode is active in `.cluster_session`.
 * **Pre-Reset Restart Exception**: If an emergency host stops while B2 quota is still exhausted and `.cluster_session` holds the previously verified reservation ID, host, and a future `quota_reset_at`, it may resume emergency hosting locally before reset without cloud reads/writes. Once `quota_reset_at` arrives, fresh cloud verification is required.
 * **Deterministic GMT + Local-Time Reset Guidance**: `getEmergencyQuotaResetInstructions()` calculates both `00:00 GMT` and the host's local timezone equivalent; reaching reset time restores sync opportunity without releasing the lock automatically.
-* **Unified Recovery Banner & Quarantine Path**: Dashboard polling surfaces **`Push & Unlock`** / **`Start / Resume Hosting`** when dirty or emergency state is active. If an operator must **Force Unlock** an emergency reservation before final push, the local world is quarantined to `backups/` and marked superseded.
+* **Unified Recovery Banner & Quarantine Path**: Dashboard polling surfaces **`PUSH & UNLOCK`** / **`▶  RESUME / PUSH LOCAL SAVE`** when dirty or emergency state is active. If an operator must **Force Unlock** an emergency reservation before final push, the local world is quarantined to `backups/` and marked superseded.
 
 ---
 
@@ -216,7 +216,7 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 | **Class-C Pre-Checks (`lsf`)** | Reading missing `cluster.lock` or `remote_stop.signal` via `cat` generates B2 Class B `404` charges | `readCloudLock()` and `checkRemoteStopSignal()` issue `--files-only --include` `lsf` listings first (exit code `4` synthesized cleanly on absence) |
 | **Headerless S3 Transfer Flags** | Default S3 `HEAD` and bucket checks burn extra Class B calls per file | Sets `RCLONE_CONFIG_CLUSTER_NO_CHECK_BUCKET=true` & `NO_HEAD=true` (preserving single-object `cat`), plus CLI `--fast-list`, `--use-server-modtime`, `--update`, `--s3-no-head`, `--s3-no-head-object` |
 | **Tuple Short-Circuit** | Re-scanning unchanged worlds on startup wastes read transactions & time | If clean (`!recoveryPull && !unpushed && localGen == cloudGen && localInc == cloudInc && !isWorldEmpty()`), `pullFromB2()` skips cloud transfer with `0 MB` egress |
-| **Pre-Flight Egress Estimator** | New co-hosts or outdated worlds can wipe out the 1 GB/day bucket quota | `estimateEgressMb()` runs `--dry-run`; blocks full pulls into empty worlds, warns interactively at `>= 350 MB`, hard-blocks `> 600 MB` (GUI) / `> 800 MB` (CLI) |
+| **Pre-Flight Egress Estimator** | New co-hosts or outdated worlds can wipe out the 1 GB/day bucket quota | `estimateEgressMb()` runs `--dry-run`; blocks full pulls into empty worlds (including `< 50 MB`), warns interactively at `>= 350 MB`, and hard-blocks `> 600 MB` |
 | **Rate-Limited Remote Stop Poller** | High-frequency stop-signal polling drains daily Class C calls | `AtomicLong lastStopSignalCheckMs` enforces a strict 60-second cadence (disabled completely in Emergency Mode) |
 | **Upload Bandwidth Shaping** | Unthrottled mid-game `.mca` uploads spike in-game player ping | Enforces `--bwlimit 10M` (configurable) strictly on mid-game incremental pushes; uncapped on final shutdown pushes (`isNormalTeardown`) to minimize exit duration and lease-expiry risk |
 | **Native B2 Revision GC** | Repeated autosaves accumulate hidden historical B2 file versions | `purgeDeadRevisions()` converts the S3 remote into native `:b2` (`convertToNativeB2Target`) to run `rclone cleanup`, purging superseded versions without touching live files |
@@ -235,12 +235,12 @@ At launch, `applyHosterMotd()` temporarily appends `"Currently hosted by: <hostn
 
 ## Hermetic Verification & Quality Assurance
 
-Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **23 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
+Every commit is validated offline using an in-memory command & fault-injection test harness ([MockRcloneHarness.java](tests/common/MockRcloneHarness.java)) without external network traffic or live B2 credentials. All **25 domain-separated unit test suites** execute cleanly via `tests\run_tests.bat --no-pause`:
 
 | Domain | Suites | Key Verification Invariants |
 | :--- | :---: | :--- |
 | **Local, Packaging & Security** ([tests/local/](tests/local/)) | **13** | Dynamic repo secret leak audit (`TestSecretLeakSanitizer`), starter pack credential scrubbing & MOTD guards, strict RFC 8259 JSON parsing, SemVer comparisons, world/chunk emptiness sniffer, dual persistence guards, Zip-Slip & symlink/junction rejection (`TestZipDestinationSafety`), truthful `CleanupResult` reporting (`TestCleanupReporting`), runtime telemetry & titled test logs (`TestRuntimeLogging`), admin adoption, dynamic PaperMC Fill v3 / SHA-256 forced core sync (`TestPaperCoreLifecycle`), release-backed ClusterGuard provisioning/upgrades (`TestClusterGuardUpdater`), and third-party tool SHA-256 / Zip-Slip provisioning (`TestToolDownloader`). |
-| **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **9** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), and monotonic `CloudLockLease` fail-stop lockout (`TestStaleHostLifecycle`). |
+| **Backblaze B2 & Concurrency** ([tests/backblaze/](tests/backblaze/)) | **11** | `RCLONE_ENV` isolation & auto-region endpoints (`003`/`004`/`005`), hardcoded `--exclude` & zero-Class-B flag integrity (`TestRcloneFlagIntegrity`), tombstone compatibility, 60s stop-signal throttling, persistent emergency reservations, fail-closed lock retention & read-back checks, egress quota guards, distributed lock quiescence races (`TestDirectLockProtocol`), monotonic `CloudLockLease` fail-stop lockout (`TestStaleHostLifecycle`), persistent recovery/Case A-D/Force Unlock preflight (`TestPersistentRecoveryProtocol`), and outage/flush/Playit process safety (`TestOutageAndFlushInvariants`). |
 | **Anycast Tunneling** ([tests/playit/](tests/playit/)) | **1** | Playit binary lookup and tunnel claim domain parsing (`TestPlayitTunnelParsing`). |
 
 ---
@@ -248,7 +248,7 @@ Every commit is validated offline using an in-memory command & fault-injection t
 ## Building & Running Tests from Source
 
 ### Prerequisites
-* **Compiler**: JDK 21+ (`javac` targeting `--release 21` bytecode; zero external Maven JAR dependencies required).
+* **Compiler**: JDK 21+ (`javac` targeting `--release 21` bytecode; core `MinecraftCluster.jar` has zero external runtime JAR dependencies, and `ClusterGuard.jar` builds against `io.papermc.paper:paper-api` via local `cluster-guard/lib/paper-api-1.20.4.jar` or Maven).
 * **Minecraft Server Runtime**: [Java 25 LTS](https://adoptium.net/temurin/releases/?version=25) (auto-located or prompted at runtime by `resolveJava25Binary()`).
 * **Windows Native Exe (Optional)**: .NET Framework 4.x `csc.exe` (included natively in Windows) for compiling `MinecraftCluster.exe` and `MinecraftClusterSetup.exe`.
 
@@ -258,14 +258,14 @@ Every commit is validated offline using an in-memory command & fault-injection t
 :: Compile MinecraftCluster.jar, ClusterGuard.jar, and deploy templates into dist\
 windows\build.bat
 
-:: Execute all 23 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
+:: Execute all 25 hermetic unit test suites (Domain 1 Local, Domain 2 B2/Concurrency, Domain 3 Playit)
 tests\run_tests.bat --no-pause
 
 :: Assemble Windows release assets and shared Java artifacts into out\release\
 powershell -ExecutionPolicy Bypass -File "windows\package_release_assets.ps1"
 ```
 
-The `Build release packages` GitHub Actions workflow runs the offline unit suites and builds platform packages on pull requests, manual dispatches, and `v*` tags. It verifies Unix launcher executable bits and uploads assets as the `release-assets` workflow artifact; it does not publish a GitHub Release automatically.
+The `Build release packages` GitHub Actions workflow runs all 25 offline unit suites and builds platform packages on pull requests, manual dispatches, and `v*` tags, and automatically publishes GitHub Release assets on `refs/tags/v*` (using `contents: write` in the release job).
 
 ---
 
