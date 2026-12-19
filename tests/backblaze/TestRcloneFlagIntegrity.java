@@ -24,6 +24,29 @@ public class TestRcloneFlagIntegrity {
         String code = Files.readString(srcFile, StandardCharsets.UTF_8);
         int failures = 0;
 
+        String hardcodedExclusions = extractMethodBody(code, "private static void appendHardcodedSyncExclusions(List<String> cmd)");
+        if (hardcodedExclusions != null
+                && hardcodedExclusions.contains("\"--exclude\"")
+                && hardcodedExclusions.contains("\"/config.json\"")
+                && hardcodedExclusions.contains("\"*.zip\"")
+                && hardcodedExclusions.contains("\"*.tar*\"")
+                && hardcodedExclusions.contains("\"*.7z\"")
+                && hardcodedExclusions.contains("\"*.rar\"")
+                && hardcodedExclusions.contains("\"cluster.lock\"")
+                && hardcodedExclusions.contains("\"remote_stop.signal\"")
+                && hardcodedExclusions.contains("\"MinecraftCluster.jar\"")
+                && hardcodedExclusions.contains("\"/logs/**\"")
+                && hardcodedExclusions.contains("\"/tools/**\"")
+                && hardcodedExclusions.contains("\"*.bat\"")
+                && hardcodedExclusions.contains("\"*.sh\"")
+                && hardcodedExclusions.contains("\"*.command\"")
+                && hardcodedExclusions.contains("\"*.ps1\"")) {
+            System.out.println("  ✓ PASS: appendHardcodedSyncExclusions defines all hardcoded secret, lock, script, log & archive excludes");
+        } else {
+            System.err.println("  ✗ FAIL: appendHardcodedSyncExclusions is missing required hardcoded CLI exclusions!");
+            failures++;
+        }
+
         // 1. Inspect pullFromB2 block
         String pullMethod = extractMethodBody(code, "public static boolean pullFromB2(Path rootDir, String rclone, String b2Target, int staleMin, boolean force, int knownCloudGen, double knownEstMb)");
         String pullImplementation = extractMethodBody(code, "private static boolean pullFromB2Locked");
@@ -43,10 +66,10 @@ public class TestRcloneFlagIntegrity {
                 System.err.println("  ✗ FAIL: pullFromB2 missing fast-list or use-server-modtime optimizations.");
                 failures++;
             }
-            if (pullMethod.contains("\"--exclude\"") && pullMethod.contains("\"*.zip\"") && pullMethod.contains("\"*.tar*\"")) {
-                System.out.println("  ✓ PASS: pullFromB2 strictly enforces hardcoded '--exclude *.zip' CLI guard");
+            if (pullMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+                System.out.println("  ✓ PASS: pullFromB2 enforces shared appendHardcodedSyncExclusions(cmd) CLI guard");
             } else {
-                System.err.println("  ✗ FAIL: pullFromB2 missing hardcoded '--exclude *.zip' CLI guard!");
+                System.err.println("  ✗ FAIL: pullFromB2 does not invoke appendHardcodedSyncExclusions(cmd)!");
                 failures++;
             }
         } else {
@@ -54,8 +77,12 @@ public class TestRcloneFlagIntegrity {
             failures++;
         }
 
-        // 2. Inspect syncAdminDistribution block
+        // 2. Inspect syncAdminDistribution & publishAdminUpdate blocks
         String syncAdminMethod = extractMethodBody(code, "public static void syncAdminDistribution");
+        String syncAdminImplementation = extractMethodBody(code, "private static void syncAdminDistributionLocked");
+        if (syncAdminMethod != null && syncAdminImplementation != null) {
+            syncAdminMethod += syncAdminImplementation;
+        }
         if (syncAdminMethod != null) {
             if (!syncAdminMethod.contains("\"--update\"")) {
                 System.out.println("  ✓ PASS: syncAdminDistribution strictly excludes '--update' (Authoritative admin sync)");
@@ -63,8 +90,42 @@ public class TestRcloneFlagIntegrity {
                 System.err.println("  ✗ FAIL: syncAdminDistribution contains '--update'!");
                 failures++;
             }
+            if (syncAdminMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+                System.out.println("  ✓ PASS: syncAdminDistribution enforces appendHardcodedSyncExclusions(cmd)");
+            } else {
+                System.err.println("  ✗ FAIL: syncAdminDistribution missing appendHardcodedSyncExclusions(cmd)!");
+                failures++;
+            }
         } else {
             System.err.println("  ✗ FAIL: Could not locate syncAdminDistribution method.");
+            failures++;
+        }
+
+        String publishAdminMethod = extractMethodBody(code, "public static boolean publishAdminUpdate");
+        String publishAdminImpl = extractMethodBody(code, "private static boolean publishAdminUpdateLocked");
+        if (publishAdminMethod != null && publishAdminImpl != null) {
+            publishAdminMethod += publishAdminImpl;
+        }
+        if (publishAdminMethod != null && publishAdminMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+            System.out.println("  ✓ PASS: publishAdminUpdate enforces appendHardcodedSyncExclusions(cmd)");
+        } else {
+            System.err.println("  ✗ FAIL: publishAdminUpdate missing appendHardcodedSyncExclusions(cmd)!");
+            failures++;
+        }
+
+        String incPushMethod = extractMethodBody(code, "public static void triggerIncrementalPush(\n");
+        if (incPushMethod == null) {
+            incPushMethod = extractMethodBody(code, "public static void triggerIncrementalPush(");
+            // Locate 7-arg implementation body if overloaded wrapper matched first
+            int secondIdx = code.indexOf("public static void triggerIncrementalPush(", code.indexOf("public static void triggerIncrementalPush(") + 40);
+            if (secondIdx != -1) {
+                incPushMethod = code.substring(secondIdx, Math.min(code.length(), secondIdx + 12000));
+            }
+        }
+        if (incPushMethod != null && incPushMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+            System.out.println("  ✓ PASS: triggerIncrementalPush enforces appendHardcodedSyncExclusions(cmd)");
+        } else {
+            System.err.println("  ✗ FAIL: triggerIncrementalPush missing appendHardcodedSyncExclusions(cmd)!");
             failures++;
         }
 
@@ -83,10 +144,10 @@ public class TestRcloneFlagIntegrity {
                 System.err.println("  ✗ FAIL: estimateEgressMb missing '--dry-run'!");
                 failures++;
             }
-            if (estimateMethod.contains("\"--exclude\"") && estimateMethod.contains("\"*.zip\"") && estimateMethod.contains("\"*.tar*\"")) {
-                System.out.println("  ✓ PASS: estimateEgressMb strictly enforces hardcoded '--exclude *.zip' CLI guard");
+            if (estimateMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+                System.out.println("  ✓ PASS: estimateEgressMb enforces appendHardcodedSyncExclusions(cmd) CLI guard");
             } else {
-                System.err.println("  ✗ FAIL: estimateEgressMb missing hardcoded '--exclude *.zip' CLI guard!");
+                System.err.println("  ✗ FAIL: estimateEgressMb missing appendHardcodedSyncExclusions(cmd) CLI guard!");
                 failures++;
             }
         } else {
@@ -119,16 +180,10 @@ public class TestRcloneFlagIntegrity {
                 System.err.println("  ✗ FAIL: pushToB2 missing fast-list!");
                 failures++;
             }
-            if (pushMethod.contains("\"--exclude\"") && pushMethod.contains("\"*.zip\"") && pushMethod.contains("\"*.tar*\"")) {
-                System.out.println("  ✓ PASS: pushToB2 strictly enforces hardcoded '--exclude *.zip' CLI guard");
+            if (pushMethod.contains("appendHardcodedSyncExclusions(cmd)")) {
+                System.out.println("  ✓ PASS: pushToB2 enforces shared appendHardcodedSyncExclusions(cmd) CLI guard");
             } else {
-                System.err.println("  ✗ FAIL: pushToB2 missing hardcoded '--exclude *.zip' CLI guard!");
-                failures++;
-            }
-            if (pushMethod.contains("\"--exclude\"") && pushMethod.contains("\"/config.json\"")) {
-                System.out.println("  ✓ PASS: pushToB2 strictly enforces hardcoded '--exclude /config.json' CLI guard");
-            } else {
-                System.err.println("  ✗ FAIL: pushToB2 missing hardcoded '--exclude /config.json' CLI guard!");
+                System.err.println("  ✗ FAIL: pushToB2 missing appendHardcodedSyncExclusions(cmd) CLI guard!");
                 failures++;
             }
             if (pushMethod.contains("if (!isNormalTeardown)") && pushMethod.contains("\"--bwlimit\"")) {
@@ -729,6 +784,26 @@ public class TestRcloneFlagIntegrity {
             } else {
                 System.out.println("  ✓ PASS: templates/admin-dist-filter.txt includes all " + mustInclude.size()
                     + " admin dist assets & blocks secrets/worlds/mods");
+            }
+
+            // Verify SyncFilterValidator.ensureAdminFilterIntegrity initializes missing filter and rejects tampered filters lacking critical excludes
+            Path adminGuardDir = Files.createDirectories(tempRoot.resolve("admin-filter-guard"));
+            boolean createdAdmin = SyncFilterValidator.ensureAdminFilterIntegrity(adminGuardDir);
+            String createdAdminContent = Files.exists(adminGuardDir.resolve("admin-dist-filter.txt"))
+                    ? Files.readString(adminGuardDir.resolve("admin-dist-filter.txt"), StandardCharsets.UTF_8) : "";
+            Files.writeString(adminGuardDir.resolve("admin-dist-filter.txt"), "+ /plugins/**\n- *\n", StandardCharsets.UTF_8);
+            boolean healedAdmin = SyncFilterValidator.ensureAdminFilterIntegrity(adminGuardDir);
+            String healedAdminContent = Files.readString(adminGuardDir.resolve("admin-dist-filter.txt"), StandardCharsets.UTF_8);
+            if (createdAdmin && healedAdmin
+                    && createdAdminContent.contains("- cluster.lock")
+                    && healedAdminContent.contains("- /plugins/ClusterGuard.jar")
+                    && healedAdminContent.contains("- *.bat")
+                    && healedAdminContent.contains("- /logs/**")
+                    && healedAdminContent.contains("- /tools/**")) {
+                System.out.println("  ✓ PASS: SyncFilterValidator.ensureAdminFilterIntegrity auto-initializes & heals missing admin excludes");
+            } else {
+                System.err.println("  ✗ FAIL: ensureAdminFilterIntegrity failed to initialize or heal tampered admin-dist-filter.txt");
+                failures++;
             }
         } catch (Exception e) {
             System.err.println("  ✗ FAIL: Admin dist filter test threw exception: " + e.getMessage());

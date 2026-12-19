@@ -121,6 +121,11 @@ public final class ClusterStatusPoller {
         if (!ctx.isConfigured()) {
             SwingUtilities.invokeLater(() -> {
                 dashboard.setStatusBadge("● Credentials Required", ClusterTheme.COLOR_AMBER, null);
+                ctx.lastStatusBadgeText = "● Credentials Required";
+                ctx.lastStatusBadgeColor = ClusterTheme.COLOR_AMBER;
+                ctx.lastStatusBadgeTooltip = null;
+                adminPanel.resetLabelsForSwitch();
+                dashboard.updateEmergencyPushBanner(false);
                 dashboard.updatePrimaryButtonState();
             });
             return;
@@ -129,7 +134,7 @@ public final class ClusterStatusPoller {
         long elapsed = System.currentTimeMillis() - ctx.lastCloudCheckTimestamp;
         if (!force && elapsed < GuiContext.CLOUD_STATUS_TTL_MS && ctx.lastCloudGenerationResult != null) {
             SwingUtilities.invokeLater(() -> {
-                if (ctx.lastStatusBadgeText != null) {
+                if (!ctx.isServerRunning && !ctx.isServerStopping && ctx.lastStatusBadgeText != null) {
                     dashboard.setStatusBadge(ctx.lastStatusBadgeText, ctx.lastStatusBadgeColor, ctx.lastStatusBadgeTooltip);
                 }
                 Path cfg = ctx.rootDir.resolve("config.json");
@@ -152,8 +157,10 @@ public final class ClusterStatusPoller {
             return;
         }
 
-        dashboard.setStatusBadge("● Polling Cloud...", ClusterTheme.COLOR_AMBER, null);
-        dashboard.updatePrimaryButtonState();
+        SwingUtilities.invokeLater(() -> {
+            dashboard.setStatusBadge("● Polling Cloud...", ClusterTheme.COLOR_AMBER, null);
+            dashboard.updatePrimaryButtonState();
+        });
 
         Path workspace = ctx.rootDir;
         ctx.workerPool.submit(() -> {
@@ -177,7 +184,7 @@ public final class ClusterStatusPoller {
                 String activeHost = lockInsp.host();
                 boolean remoteLocked = lockInsp.isActiveLock();
                 boolean ownNormalDirtyLock = !ctx.isServerRunning
-                        && localInsp.session().unpushedChanges()
+                        && (localInsp.session().unpushedChanges() || !localInsp.session().activeLockId().isBlank())
                         && !localInsp.session().supersededByForceUnlock()
                         && !localInsp.legacyDivergentMarkerPresent()
                         && !localInsp.session().emergencyMode()
@@ -189,6 +196,17 @@ public final class ClusterStatusPoller {
                         && lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY
                         && (localInsp.session().activeLockId().isBlank()
                                 || localInsp.session().activeLockId().equals(lockInsp.lockId()));
+                boolean caseCMatchingPushReady = !ctx.isServerRunning
+                        && !emergencyMarker
+                        && !ownNormalDirtyLock
+                        && !remoteLocked
+                        && localInsp.requiresRecoveryOrDirtyPrompt()
+                        && localInsp.baseTupleReliable()
+                        && (lockInsp.status() == CloudLockInspection.Status.RELEASED
+                                || lockInsp.status() == CloudLockInspection.Status.NOT_FOUND)
+                        && (genCheck.status() == CloudGenerationResult.Status.OK
+                                || genCheck.status() == CloudGenerationResult.Status.FRESH_BUCKET)
+                        && localInsp.session().baseTuple().equals(genCheck.worldTuple());
 
                 boolean shouldPingTunnel = !ctx.isServerRunning
                         && !emergencyMarker
@@ -200,11 +218,14 @@ public final class ClusterStatusPoller {
                         : PingResult.offline();
 
                 final String finalActiveHost = activeHost;
-                final boolean pushReady = emergencyMarker ? ownEmergencyReachable : ownNormalDirtyLock;
+                final boolean pushReady = emergencyMarker
+                        ? ownEmergencyReachable
+                        : (ownNormalDirtyLock || caseCMatchingPushReady);
                 SwingUtilities.invokeLater(() -> {
                     if (!workspace.equals(ctx.rootDir)) return;
                     ctx.lastCloudGenerationResult = genCheck;
                     ctx.lastCloudCheckTimestamp = System.currentTimeMillis();
+                    ctx.caseCMatchingPushAvailable = caseCMatchingPushReady;
                     String minCloudVer = genCheck.minOrchestratorVersion();
                     if (minCloudVer != null && ClusterUtils.compareVersions(ClusterUtils.APP_VERSION, minCloudVer) < 0) {
                         dashboard.showUpdateNoticeBanner("Notice: Cloud World Requires Orchestrator v" + minCloudVer + " (Local is v" + ClusterUtils.APP_VERSION + "). Please update!");
@@ -230,9 +251,12 @@ public final class ClusterStatusPoller {
                         dashboard.setStatusBadge("● Lock Check Failed", ClusterTheme.COLOR_ROSE, lockInsp.detailMessage());
                     } else if (ownNormalDirtyLock) {
                         String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
-                        dashboard.setStatusBadge("● Unpushed Save (Lock Held)", ClusterTheme.COLOR_AMBER,
+                        boolean hasAge = dirtyAge != null && !"unknown age".equals(dirtyAge) && !"unknown".equals(dirtyAge);
+                        dashboard.setStatusBadge(
+                                localInsp.session().unpushedChanges() ? "● Unpushed Save (Lock Held)" : "● Unreleased Lock Held",
+                                ClusterTheme.COLOR_AMBER,
                                 "Session held lock " + ClusterUtils.shortLockId(lockInsp.lockId())
-                                        + ("unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " old)")
+                                        + (hasAge ? " (" + dirtyAge + ")" : "")
                                         + ". Click Push & Unlock or Start to resume.");
                     } else if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY) {
                         dashboard.setStatusBadge("● Emergency Lock on " + finalActiveHost, ClusterTheme.COLOR_AMBER,
@@ -240,13 +264,19 @@ public final class ClusterStatusPoller {
                                         + ". Do not Force Unlock unless hoster abandoned recovery.");
                     } else if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_NORMAL) {
                         String lockAge = LauncherApp.formatRelativeAge(lockInsp.timestamp());
+                        boolean hasLockAge = lockAge != null && !"unknown age".equals(lockAge) && !"unknown".equals(lockAge);
                         dashboard.setStatusBadge("● Active on " + finalActiveHost, ClusterTheme.COLOR_AMBER,
                                 "Persistent lock held by " + finalActiveHost
-                                        + ("unknown".equals(lockAge) ? "" : " (" + lockAge + " old)")
+                                        + (hasLockAge ? " (" + lockAge + ")" : "")
                                         + ". Never expires automatically.");
                     } else if (localInsp.requiresRecoveryOrDirtyPrompt()) {
+                        String detail = localInsp.detailMessage();
+                        String detailClause = (detail != null && !detail.isBlank()) ? " (" + detail + ")" : "";
+                        String actionHint = caseCMatchingPushReady
+                                ? " Click Push & Unlock or Start to resume, push, or stash."
+                                : " Click Start to Resume Local Save or Stash & Pull.";
                         dashboard.setStatusBadge("● Recovery Required", ClusterTheme.COLOR_AMBER,
-                                "Local save needs recovery (" + localInsp.detailMessage() + "). Click Start to Resume Local Save or Stash & Pull.");
+                                "Local save needs recovery" + detailClause + "." + actionHint);
                     } else {
                         updateIdleOrTunnelStatus(tunnelPing);
                     }
@@ -293,7 +323,7 @@ public final class ClusterStatusPoller {
         ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(workspace);
         boolean emergencyActive = EmergencyModeFileState.isMarkerActive(workspace);
         boolean normalDirtyOwnedCheck = !ctx.isServerRunning
-                && localInsp.session().unpushedChanges()
+                && (localInsp.session().unpushedChanges() || !localInsp.session().activeLockId().isBlank())
                 && !localInsp.session().supersededByForceUnlock()
                 && !localInsp.legacyDivergentMarkerPresent()
                 && !localInsp.session().emergencyMode()
@@ -340,7 +370,7 @@ public final class ClusterStatusPoller {
         ClusterSessionState.RecoveryInspection initialInsp = ClusterSessionState.inspect(ctx.rootDir);
         boolean emergencyActive = EmergencyModeFileState.isMarkerActive(ctx.rootDir);
         boolean normalDirtyOwned = !ctx.isServerRunning
-                && initialInsp.session().unpushedChanges()
+                && (initialInsp.session().unpushedChanges() || !initialInsp.session().activeLockId().isBlank())
                 && !initialInsp.session().supersededByForceUnlock()
                 && !initialInsp.legacyDivergentMarkerPresent()
                 && !initialInsp.session().emergencyMode()
@@ -377,6 +407,8 @@ public final class ClusterStatusPoller {
                 String rclone = ctx.ensureAndFindRclone(workspace);
                 String b2Target = CloudSyncService.getB2Remote(bucket, keyId, appKey, endpoint);
                 int staleMin = ClusterUtils.extractJsonInt(json, "stale_timeout_minutes", 12);
+                int configuredHeartbeatSec = ClusterUtils.extractJsonInt(json, "heartbeat_seconds", 300);
+                int heartbeatSec = CloudLockManager.getEffectiveHeartbeatSeconds(staleMin, configuredHeartbeatSec);
                 String bwLimit = ClusterUtils.extractJsonString(json, "b2_bandwidth_limit");
 
                 if (emergencyActive) {
@@ -390,6 +422,11 @@ public final class ClusterStatusPoller {
                             || probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_EMERGENCY) {
                         RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAPushAndUnlock(
                                 workspace, rclone, b2Target, host, staleMin, bwLimit, probe, ctx::appendConsoleLog);
+                        completed = outcome.success();
+                        detailMsg = outcome.message();
+                    } else if (probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_C_MATCHING_TUPLE) {
+                        RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCPushAndUnlock(
+                                workspace, rclone, b2Target, host, staleMin, heartbeatSec, bwLimit, probe, ctx::appendConsoleLog);
                         completed = outcome.success();
                         detailMsg = outcome.message();
                     } else {
@@ -407,6 +444,7 @@ public final class ClusterStatusPoller {
             SwingUtilities.invokeLater(() -> {
                 ctx.emergencyPushInProgress.set(false);
                 if (workspace.equals(ctx.rootDir)) {
+                    ctx.caseCMatchingPushAvailable = false;
                     if (result) {
                         ctx.appendConsoleLog(emergencyActive
                                 ? "[SUCCESS] Emergency hosting is fully synchronized. The cloud lock and local emergency marker are cleared."
@@ -435,6 +473,13 @@ public final class ClusterStatusPoller {
                         SwingUtilities.invokeLater(() -> {
                             dashboard.showUpdateNoticeBanner("New Release Available: v" + info.latestVersion() + "! Click to update.");
                             dashboard.bindUpdateDownloadAction(btn -> {
+                                if (ctx.isServerRunning || ctx.isServerStopping || ctx.emergencyPushInProgress.get() || ctx.launchWorkerActive.get()) {
+                                    JOptionPane.showMessageDialog(ctx.frame,
+                                            "Cannot install an orchestrator update while a server session or push is active.\n"
+                                                    + "Please stop the server cleanly first.",
+                                            "Update Blocked", JOptionPane.WARNING_MESSAGE);
+                                    return;
+                                }
                                 btn.setEnabled(false);
                                 btn.setText("Downloading...");
                                 ctx.workerPool.submit(() -> {
@@ -442,7 +487,8 @@ public final class ClusterStatusPoller {
                                         Path runningJar = ClusterUtils.getRunningJarPath();
                                         Path updateFile = runningJar.resolveSibling(runningJar.getFileName().toString() + ".update");
                                         GitHubUpdateChecker.downloadUpdate(info.downloadUrl(), updateFile, pct ->
-                                                SwingUtilities.invokeLater(() -> btn.setText("Downloading " + pct + "%"))
+                                                SwingUtilities.invokeLater(() -> btn.setText("Downloading " + pct + "%")),
+                                                info.expectedSha256()
                                         );
                                         ClusterGuardUpdater.syncClusterGuardOnAppUpdate(
                                                 info.latestVersion(),
@@ -451,6 +497,14 @@ public final class ClusterStatusPoller {
                                                 msg -> SwingUtilities.invokeLater(() -> ctx.appendConsoleLog(msg))
                                         );
                                         SwingUtilities.invokeLater(() -> {
+                                            if (ctx.isServerRunning || ctx.isServerStopping || ctx.emergencyPushInProgress.get()) {
+                                                btn.setEnabled(true);
+                                                btn.setText("Update Ready (Restart Later)");
+                                                JOptionPane.showMessageDialog(ctx.frame,
+                                                        "Update downloaded and staged for next restart, because a server session became active.",
+                                                        "Update Staged", JOptionPane.INFORMATION_MESSAGE);
+                                                return;
+                                            }
                                             JOptionPane.showMessageDialog(ctx.frame, "Update downloaded successfully!\nRelaunching...",
                                                     "Update Ready", JOptionPane.INFORMATION_MESSAGE);
                                             LauncherApp.applyUpdateAndRelaunch(runningJar, updateFile);
@@ -579,7 +633,8 @@ public final class ClusterStatusPoller {
             Path cfg = workspace.resolve("config.json");
             if (Files.exists(cfg)) {
                 String json = Files.readString(cfg);
-                String domain = ClusterUtils.extractJsonString(json, "domain");
+                String domain = PlayitService.sanitizeConfiguredServerAddress(
+                        ClusterUtils.extractJsonString(json, "domain"));
                 if (domain != null && !domain.isEmpty() && !domain.startsWith("YOUR_")) {
                     return domain.contains(".") ? domain : domain + ".duckdns.org:25565";
                 }
@@ -597,9 +652,9 @@ public final class ClusterStatusPoller {
     public static String extractDetectedServerAddress(String line) {
         if (line == null) return null;
         String cleaned = PlayitService.stripAnsi(line);
-        if (cleaned.isEmpty() || PlayitService.isPlayitClaimPromptLine(cleaned)) return null;
+        if (cleaned.isEmpty() || cleaned.contains("<") || PlayitService.isPlayitClaimPromptLine(cleaned)) return null;
         String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
-        if (PlayitService.isTunnelDiagnosticOrErrorLine(lower)) {
+        if (lower.contains("chat thread") || PlayitService.isTunnelDiagnosticOrErrorLine(lower)) {
             return null;
         }
         if (!lower.contains("ply.gg") && !lower.contains("playit.gg") && !lower.contains("play.gg")
@@ -626,12 +681,9 @@ public final class ClusterStatusPoller {
     public void checkLineForServerAddress(String line) {
         String detected = extractDetectedServerAddress(line);
         if (detected != null) {
+            Path activeWorkspace = ctx.rootDir;
             SwingUtilities.invokeLater(() -> dashboard.setIpAddress(detected));
-            saveServerAddressToConfig(detected);
+            ClusterUtils.saveServerAddressToConfig(activeWorkspace, detected);
         }
-    }
-
-    private void saveServerAddressToConfig(String address) {
-        ClusterUtils.saveServerAddressToConfig(ctx.rootDir, address);
     }
 }

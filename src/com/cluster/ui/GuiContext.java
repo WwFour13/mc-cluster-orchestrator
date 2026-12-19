@@ -1,6 +1,7 @@
 package com.cluster.ui;
 
 import com.cluster.cloud.lock.EmergencyHosting;
+import com.cluster.cloud.lock.RemoteStopService;
 import com.cluster.cloud.sync.CloudGenerationResult;
 import com.cluster.cluster.ClusterRegistry;
 import com.cluster.cluster.ClusterToken;
@@ -18,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -44,6 +46,8 @@ public final class GuiContext {
     public volatile Process activePlayitProcess = null;
     public volatile BufferedWriter activeMcStdin = null;
     public volatile ScheduledExecutorService heartbeatScheduler = null;
+    public volatile Future<?> activeLaunchTask = null;
+    public final AtomicBoolean closeWindowAfterShutdown = new AtomicBoolean(false);
 
     public volatile CloudGenerationResult lastCloudGenerationResult = null;
     public volatile long lastCloudCheckTimestamp = 0L;
@@ -52,6 +56,7 @@ public final class GuiContext {
     public volatile String lastStatusBadgeTooltip = null;
     public volatile String cachedJava25Bin = null;
     public volatile boolean emergencyPushAvailable = false;
+    public volatile boolean caseCMatchingPushAvailable = false;
 
     public final AtomicBoolean isPollingCloud = new AtomicBoolean(false);
     public final AtomicBoolean isPollingEmergencyReservation = new AtomicBoolean(false);
@@ -78,6 +83,9 @@ public final class GuiContext {
     public volatile Consumer<Boolean> cloudStatusRefresher = force -> {};
     public volatile Runnable liveRadarRefresher = () -> {};
     public volatile Runnable adminTabRefresher = () -> {};
+    public volatile Runnable ramSliderSyncer = () -> {};
+    public volatile Runnable adminLabelsResetter = () -> {};
+    public volatile Consumer<Boolean> emergencyBannerUpdater = b -> {};
     public volatile Runnable mainAppViewShower = () -> {};
     public volatile Runnable onboardingViewShower = () -> {};
     public volatile Consumer<String> tabSwitcher = tab -> {};
@@ -198,15 +206,24 @@ public final class GuiContext {
     public void activateClusterWorkspace(Path newRoot, boolean refreshRadar) {
         if (newRoot == null) return;
         this.rootDir = newRoot;
+        this.caseCMatchingPushAvailable = false;
         RuntimeLogger.configureRuntimeLogging(this.rootDir);
+        RemoteStopService.resetSessionState();
         invalidateCloudCache();
-        workerPool.submit(() -> PlayitService.reapOrphanedPlayitProcess(newRoot));
+        workerPool.submit(() -> {
+            if (!isServerRunning && !launchWorkerActive.get() && ClusterUtils.isPortAvailable(25565)) {
+                PlayitService.reapOrphanedPlayitProcess(newRoot);
+            }
+        });
         runOnEdt(() -> {
             ipAddressSetter.accept("");
             updateTestLogControls();
             refreshClusterSelectorItems();
             hostSubtitleUpdater.run();
             loadSettingsIntoFields();
+            ramSliderSyncer.run();
+            adminLabelsResetter.run();
+            emergencyBannerUpdater.accept(false);
             resetMilestones();
             showMainAppView();
             updatePrimaryButtonState();
@@ -254,30 +271,54 @@ public final class GuiContext {
         if (currentRoot == null) return;
         Path cfgPath = currentRoot.resolve("config.json");
         int ramGb = ramGbSupplier.getAsInt();
+        String existingDomain = "";
+        String existingAddr = "";
+        String existingEndpoint = "";
+        String existingHostName = "";
+        if (Files.exists(cfgPath)) {
+            try {
+                String oldJson = Files.readString(cfgPath);
+                existingDomain = ClusterUtils.extractJsonString(oldJson, "domain");
+                existingAddr = ClusterUtils.extractJsonString(oldJson, "server_address");
+                existingEndpoint = ClusterUtils.extractJsonString(oldJson, "b2_endpoint");
+                existingHostName = ClusterUtils.extractJsonString(oldJson, "host_name");
+            } catch (IOException ignored) {}
+        }
+        String domain = cfg.domain();
+        if ((domain == null || domain.trim().isEmpty()) && !existingDomain.isEmpty()) {
+            domain = existingDomain;
+        }
+        if ((domain == null || domain.trim().isEmpty()) && !existingAddr.isEmpty()) {
+            domain = existingAddr;
+        }
         StringBuilder sb = new StringBuilder("{\n");
         sb.append("  \"server_jar\": \"bin/core.dat\",\n");
-        sb.append("  \"b2_bucket\": \"").append(cfg.bucket().trim()).append("\",\n");
-        sb.append("  \"b2_key_id\": \"").append(cfg.keyId().trim().replaceAll("[^a-zA-Z0-9]", "")).append("\",\n");
-        sb.append("  \"b2_application_key\": \"").append(cfg.appKey().trim()).append("\",\n");
+        sb.append("  \"b2_bucket\": \"").append(ClusterUtils.escapeJsonString(cfg.bucket().trim())).append("\",\n");
+        sb.append("  \"b2_key_id\": \"").append(ClusterUtils.escapeJsonString(cfg.keyId().trim().replaceAll("[^a-zA-Z0-9]", ""))).append("\",\n");
+        sb.append("  \"b2_application_key\": \"").append(ClusterUtils.escapeJsonString(cfg.appKey().trim())).append("\",\n");
+        if (existingEndpoint != null && !existingEndpoint.isEmpty()) {
+            sb.append("  \"b2_endpoint\": \"").append(ClusterUtils.escapeJsonString(existingEndpoint.trim())).append("\",\n");
+        }
+        if (existingHostName != null && !existingHostName.isEmpty()) {
+            sb.append("  \"host_name\": \"").append(ClusterUtils.escapeJsonString(existingHostName.trim())).append("\",\n");
+        }
         sb.append("  \"java_memory\": \"").append(ramGb > 0 ? ramGb + "G" : "6G").append("\",\n");
         sb.append("  \"stale_timeout_minutes\": ").append(cfg.staleMinutes() > 0 ? cfg.staleMinutes() : 12).append(",\n");
-        sb.append("  \"b2_bandwidth_limit\": \"").append(cfg.bandwidthLimit() != null && !cfg.bandwidthLimit().isEmpty() ? cfg.bandwidthLimit().trim() : "10M").append("\",\n");
+        String bw = cfg.bandwidthLimit() != null && !cfg.bandwidthLimit().isEmpty() ? cfg.bandwidthLimit().trim() : "10M";
+        sb.append("  \"b2_bandwidth_limit\": \"").append(ClusterUtils.escapeJsonString(bw)).append("\",\n");
         sb.append("  \"heartbeat_seconds\": 300,\n");
         sb.append("  \"save_interval_minutes\": 60");
-        String domain = cfg.domain();
-        if (domain == null || domain.trim().isEmpty()) {
-            domain = PlayitService.resolvePlayitAddressFromToml(currentRoot);
-        }
         if (domain != null && !domain.trim().isEmpty()) {
-            sb.append(",\n  \"domain\": \"").append(domain.trim()).append("\"");
-            sb.append(",\n  \"server_address\": \"").append(domain.trim()).append("\"");
+            String cleanDomain = ClusterUtils.escapeJsonString(domain.trim());
+            sb.append(",\n  \"domain\": \"").append(cleanDomain).append("\"");
+            sb.append(",\n  \"server_address\": \"").append(cleanDomain).append("\"");
         }
         if (cfg.token() != null && !cfg.token().trim().isEmpty()) {
-            sb.append(",\n  \"token\": \"").append(cfg.token().trim()).append("\"");
+            sb.append(",\n  \"token\": \"").append(ClusterUtils.escapeJsonString(cfg.token().trim())).append("\"");
         }
         sb.append("\n}\n");
         try {
-            Files.writeString(cfgPath, sb.toString());
+            ClusterUtils.writeConfigJsonAtomically(currentRoot, sb.toString());
             appendConsoleLog("[Config] Written new cluster configuration for bucket: " + cfg.bucket());
             final String finalDomain = domain;
             SwingUtilities.invokeLater(() -> {
@@ -285,6 +326,17 @@ public final class GuiContext {
                     ipAddressSetter.accept(finalDomain);
                 }
             });
+            if (finalDomain == null || finalDomain.trim().isEmpty()) {
+                workerPool.submit(() -> {
+                    String resolved = PlayitService.resolvePlayitAddressFromToml(currentRoot);
+                    if (resolved != null && !resolved.isBlank()) {
+                        ClusterUtils.saveServerAddressToConfig(currentRoot, resolved);
+                        if (currentRoot.equals(rootDir)) {
+                            SwingUtilities.invokeLater(() -> ipAddressSetter.accept(resolved));
+                        }
+                    }
+                });
+            }
         } catch (IOException ex) {
             appendConsoleLog("[ERROR] Failed to save config.json: " + ex.getMessage());
         }

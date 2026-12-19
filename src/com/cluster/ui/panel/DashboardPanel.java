@@ -88,11 +88,13 @@ public final class DashboardPanel {
     private ModernButton emergencyPushBtn;
     private ModernCard unconfiguredBanner;
     private ModernCard java25Banner;
+    private volatile boolean updatingRamProgrammatically = false;
     private final JPanel rootPanel;
 
     public DashboardPanel(GuiContext ctx) {
         this.ctx = ctx;
         this.rootPanel = buildDashboardTab();
+        syncRamFromConfig();
     }
 
     public JPanel getPanel() {
@@ -179,9 +181,7 @@ public final class DashboardPanel {
         if (statusBadge != null) {
             statusBadge.setText(text);
             statusBadge.setForeground(color);
-            if (tooltip != null) {
-                statusBadge.setToolTipText(tooltip);
-            }
+            statusBadge.setToolTipText(tooltip);
         }
     }
 
@@ -304,26 +304,30 @@ public final class DashboardPanel {
     }
 
     public void setPrimaryActionBootingSession() {
+        if (ctx.isServerStopping) return;
         if (primaryActionBtn != null) {
             primaryActionBtn.setText("■  STOP SERVER (BOOTING)");
             primaryActionBtn.setBackgroundColor(ClusterTheme.COLOR_AMBER);
             primaryActionBtn.setEnabled(true);
         }
         if (statusBadge != null) {
-            statusBadge.setText("● Booting PaperMC...");
+            boolean em = EmergencyModeFileState.isMarkerActive(ctx.rootDir);
+            statusBadge.setText(em ? "● Booting PaperMC (Emergency)" : "● Booting PaperMC...");
             statusBadge.setForeground(ClusterTheme.COLOR_AMBER);
         }
     }
 
     public void setPrimaryActionOnlineSession() {
+        if (ctx.isServerStopping) return;
         if (primaryActionBtn != null) {
             primaryActionBtn.setText("■  SAFE SHUTDOWN & CLOUD PUSH");
             primaryActionBtn.setBackgroundColor(ClusterTheme.COLOR_ROSE);
             primaryActionBtn.setEnabled(true);
         }
         if (statusBadge != null) {
-            statusBadge.setText("● Hosting Session (Local)");
-            statusBadge.setForeground(ClusterTheme.COLOR_BLUE);
+            boolean em = EmergencyModeFileState.isMarkerActive(ctx.rootDir);
+            statusBadge.setText(em ? "● Hosting (Emergency Mode)" : "● Hosting Session (Local)");
+            statusBadge.setForeground(em ? ClusterTheme.COLOR_AMBER : ClusterTheme.COLOR_BLUE);
         }
     }
 
@@ -441,8 +445,10 @@ public final class DashboardPanel {
         ramSlider.setPaintTicks(true);
         ramSlider.addChangeListener(e -> {
             int val = ramSlider.getValue();
-            ramValueLabel.setText("Memory Allocation: " + val + ".0 GB RAM");
-            persistConfigRam(val + "G");
+            ramValueLabel.setText("Memory Allocation: " + val + " GB RAM");
+            if (!updatingRamProgrammatically && !ramSlider.getValueIsAdjusting()) {
+                persistConfigRam(val + "G");
+            }
         });
 
         JPanel ramLabelsStack = new JPanel(new GridLayout(2, 1, 0, 2));
@@ -645,12 +651,19 @@ public final class DashboardPanel {
 
         boolean showEmergencyPush = emergency && cloudReachable;
         boolean showNormalDirtyPush = !emergency && !running && !stopping && cloudReachable
-                && s.unpushedChanges() && !s.supersededByForceUnlock()
-                && !localInsp.legacyDivergentMarkerPresent() && !s.activeLockId().isBlank();
+                && !s.supersededByForceUnlock()
+                && !localInsp.legacyDivergentMarkerPresent()
+                && (s.unpushedChanges() || !s.activeLockId().isBlank())
+                && !s.activeLockId().isBlank();
+        boolean showCaseCMatchingPush = !emergency && !running && !stopping && !showNormalDirtyPush
+                && cloudReachable
+                && localInsp.requiresRecoveryOrDirtyPrompt()
+                && ctx.caseCMatchingPushAvailable;
         boolean showRecoveryNotice = !emergency && !running && !stopping && !showNormalDirtyPush
+                && !showCaseCMatchingPush
                 && localInsp.requiresRecoveryOrDirtyPrompt();
 
-        boolean show = showEmergencyPush || showNormalDirtyPush || showRecoveryNotice;
+        boolean show = showEmergencyPush || showNormalDirtyPush || showCaseCMatchingPush || showRecoveryNotice;
         emergencyPushBanner.setVisible(show);
         if (show) {
             if (showEmergencyPush) {
@@ -662,18 +675,36 @@ public final class DashboardPanel {
                 emergencyPushBtn.setEnabled(!stopping && !ctx.emergencyPushInProgress.get());
             } else if (showNormalDirtyPush) {
                 String dirtyAge = com.cluster.app.LauncherApp.formatRelativeAge(s.dirtySince());
-                String ageClause = "unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " ago)";
-                emergencyPushBannerText.setText("Unpushed local save detected" + ageClause
-                        + ". Push & Unlock to publish your save, or press Start to resume.");
+                boolean hasAge = dirtyAge != null && !"unknown age".equals(dirtyAge) && !"unknown".equals(dirtyAge);
+                String ageClause = hasAge ? " (" + dirtyAge + ")" : "";
+                if (s.unpushedChanges()) {
+                    emergencyPushBannerText.setText("Unpushed local save detected" + ageClause
+                            + ". Push & Unlock to publish your save, or press Start to resume.");
+                } else {
+                    emergencyPushBannerText.setText("Unreleased active cloud lock detected" + ageClause
+                            + ". Click Push & Unlock to release the lock cleanly, or press Start to resume.");
+                }
+                emergencyPushBtn.setText("PUSH & UNLOCK");
+                emergencyPushBtn.setVisible(true);
+                emergencyPushBtn.setEnabled(!ctx.emergencyPushInProgress.get());
+            } else if (showCaseCMatchingPush) {
+                String dirtyAge = com.cluster.app.LauncherApp.formatRelativeAge(s.dirtySince());
+                boolean hasAge = dirtyAge != null && !"unknown age".equals(dirtyAge) && !"unknown".equals(dirtyAge);
+                String ageClause = hasAge ? " (" + dirtyAge + ")" : "";
+                emergencyPushBannerText.setText("Local save matches cloud Gen #" + s.baseTuple().format()
+                        + ageClause + " and cloud lock is free. Push & Unlock without starting, or press Start to resume.");
                 emergencyPushBtn.setText("PUSH & UNLOCK");
                 emergencyPushBtn.setVisible(true);
                 emergencyPushBtn.setEnabled(!ctx.emergencyPushInProgress.get());
             } else {
                 String dirtyAge = com.cluster.app.LauncherApp.formatRelativeAge(s.dirtySince());
-                String ageClause = "unknown".equals(dirtyAge) ? "" : " (" + dirtyAge + " ago)";
+                boolean hasAge = dirtyAge != null && !"unknown age".equals(dirtyAge) && !"unknown".equals(dirtyAge);
+                String ageClause = hasAge ? " (" + dirtyAge + ")" : "";
+                String detail = localInsp.detailMessage();
+                String detailPart = (detail != null && !detail.isBlank()) ? ": " + detail : "";
                 emergencyPushBannerText.setText("Recovery required" + ageClause
-                        + ": " + localInsp.detailMessage()
-                        + " Click Start above to Resume Local Save or Stash & Pull.");
+                        + detailPart
+                        + ". Click Start above to Resume Local Save or Stash & Pull.");
                 emergencyPushBtn.setVisible(false);
             }
         }
@@ -912,8 +943,10 @@ public final class DashboardPanel {
 
         try {
             appendConsoleLog("> " + cmd);
-            ctx.activeMcStdin.write(cmd + "\n");
-            ctx.activeMcStdin.flush();
+            synchronized (ctx.activeMcStdin) {
+                ctx.activeMcStdin.write(cmd + "\n");
+                ctx.activeMcStdin.flush();
+            }
         } catch (Exception e) {
             appendConsoleLog("[ERROR] Failed to dispatch command: " + e.getMessage());
         }
@@ -930,14 +963,37 @@ public final class DashboardPanel {
         else SwingUtilities.invokeLater(append);
     }
 
-    private void persistConfigRam(String memStr) {
-        Path cfg = ctx.rootDir.resolve("config.json");
-        if (!Files.exists(cfg)) return;
+    public void syncRamFromConfig() {
+        if (ramSlider == null || ctx.rootDir == null) return;
+        int targetGb = ramSlider.getValue();
         try {
-            String json = Files.readString(cfg);
-            String updated = json.replaceAll("\"java_memory\":\\s*\"[^\"]+\"", "\"java_memory\": \"" + memStr + "\"");
-            Files.writeString(cfg, updated);
+            Path cfg = ctx.rootDir.resolve("config.json");
+            if (Files.exists(cfg)) {
+                String rawMem = ClusterUtils.extractJsonString(Files.readString(cfg), "java_memory");
+                if (rawMem != null && !rawMem.isBlank()) {
+                    String digits = rawMem.replaceAll("[^0-9]", "");
+                    if (!digits.isEmpty()) {
+                        int parsed = Integer.parseInt(digits);
+                        targetGb = Math.max(ramSlider.getMinimum(), Math.min(ramSlider.getMaximum(), parsed));
+                    }
+                }
+            }
         } catch (Exception ignored) {}
+        final int finalGb = targetGb;
+        SwingUtilities.invokeLater(() -> {
+            updatingRamProgrammatically = true;
+            try {
+                ramSlider.setValue(finalGb);
+                ramValueLabel.setText("Memory Allocation: " + finalGb + " GB RAM");
+            } finally {
+                updatingRamProgrammatically = false;
+            }
+        });
+    }
+
+    private void persistConfigRam(String memStr) {
+        if (ctx.rootDir == null || memStr == null || memStr.isBlank()) return;
+        ClusterUtils.updateConfigJsonStringField(ctx.rootDir, "java_memory", memStr);
     }
 
     private int detectTotalPhysicalRamGb() {
@@ -952,24 +1008,33 @@ public final class DashboardPanel {
     private void onClusterSelected() {
         Object item = clusterSelector.getSelectedItem();
         if (item instanceof ClusterRegistry.ClusterProfile profile) {
-            if (ctx.isServerRunning) {
+            if (ctx.isServerRunning || ctx.isServerStopping || ctx.launchWorkerActive.get() || ctx.emergencyPushInProgress.get()) {
                 JOptionPane.showMessageDialog(ctx.frame,
-                        "Cannot switch cluster while a server is currently running!\nPlease shut down the server first.",
+                        "Cannot switch cluster while a server session or push is active!\nPlease wait for it to finish or shut down first.",
                         "Cluster Switcher Locked", JOptionPane.WARNING_MESSAGE);
                 refreshClusterSelectorItems();
                 return;
             }
-            if (!profile.path.equals(ctx.rootDir.toAbsolutePath().toString())) {
-                Path newPath = Paths.get(profile.path);
-                if (Files.exists(newPath)) {
-                    ctx.clusterRegistry.setActiveClusterId(profile.id);
-                    ctx.activateClusterWorkspace(newPath, true);
-                    appendConsoleLog("[Cluster Switcher] Active cluster switched to: " + profile.name);
-                } else {
-                    JOptionPane.showMessageDialog(ctx.frame,
-                            "Directory for cluster '" + profile.name + "' not found at:\n" + profile.path,
-                            "Cluster Directory Missing", JOptionPane.ERROR_MESSAGE);
+            try {
+                Path newPath = Paths.get(profile.path).toAbsolutePath().normalize();
+                Path currentPath = ctx.rootDir != null ? ctx.rootDir.toAbsolutePath().normalize() : null;
+                if (!newPath.equals(currentPath)) {
+                    if (Files.exists(newPath)) {
+                        ctx.clusterRegistry.setActiveClusterId(profile.id);
+                        ctx.activateClusterWorkspace(newPath, true);
+                        appendConsoleLog("[Cluster Switcher] Active cluster switched to: " + profile.name);
+                    } else {
+                        JOptionPane.showMessageDialog(ctx.frame,
+                                "Directory for cluster '" + profile.name + "' not found at:\n" + profile.path,
+                                "Cluster Directory Missing", JOptionPane.ERROR_MESSAGE);
+                        refreshClusterSelectorItems();
+                    }
                 }
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(ctx.frame,
+                        "Invalid cluster directory path: " + ex.getMessage(),
+                        "Cluster Directory Error", JOptionPane.ERROR_MESSAGE);
+                refreshClusterSelectorItems();
             }
         }
     }

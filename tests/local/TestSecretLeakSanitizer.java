@@ -29,12 +29,15 @@ public class TestSecretLeakSanitizer {
             "playit.toml",
             ".cluster_session",
             ".emergency_host.json",
+            ".lost_host_recovery.json",
             "session.lock",
             ".server_active.lock"
     );
 
     private static final Set<String> MOCK_WHITELIST = Set.of(
             "005abc123xyz",
+            "004a1b2c3d4e5f00000000001",
+            "K004xxxxxxxxxxxxxxxxxxxxxxxxx",
             "K005def456secret",
             "test_secret_12345",
             "mockkey",
@@ -57,9 +60,9 @@ public class TestSecretLeakSanitizer {
             System.out.printf("[Audit] Dynamically resolved %d active secret signatures from local untracked environment.%n",
                     dynamicSecrets.size());
 
-            // 2. Query git ls-files to inspect what is actually committed or tracked
-            List<String> trackedFiles = getTrackedFiles(rootDir);
-            System.out.printf("[Audit] Auditing %d Git-tracked repository files...%n", trackedFiles.size());
+            // 2. Query git ls-files (tracked + untracked unignored) to inspect all shareable repository files
+            List<String> trackedFiles = getAuditedRepoFiles(rootDir);
+            System.out.printf("[Audit] Auditing %d repository files (tracked + untracked non-ignored)...%n", trackedFiles.size());
 
             // 3. Invariant: Forbidden files must not be tracked in Git
             for (String file : trackedFiles) {
@@ -72,9 +75,9 @@ public class TestSecretLeakSanitizer {
                 }
             }
 
-            // 4. Scan content of all tracked text files for dynamic secrets and regex signatures
-            Pattern b2KeyIdPattern = Pattern.compile("005[a-fA-F0-9]{20,}");
-            Pattern b2AppKeyPattern = Pattern.compile("K005[a-zA-Z0-9_\\-]{20,}");
+            // 4. Scan content of all audited text files for dynamic secrets and regex signatures
+            Pattern b2KeyIdPattern = Pattern.compile("\\b00[0-5][a-fA-F0-9]{20,24}\\b");
+            Pattern b2AppKeyPattern = Pattern.compile("\\bK00[0-5][a-zA-Z0-9_\\-]{20,}\\b");
             Pattern playitSecretPattern = Pattern.compile("secret_key\\s*=\\s*\"([^\"]{16,})\"");
             Pattern privateKeyPattern = Pattern.compile("-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----");
 
@@ -269,28 +272,32 @@ public class TestSecretLeakSanitizer {
         return false;
     }
 
-    private static List<String> getTrackedFiles(Path rootDir) {
-        List<String> files = new ArrayList<>();
-        try {
-            Process p = new ProcessBuilder("git", "ls-files")
-                    .directory(rootDir.toFile())
-                    .redirectErrorStream(true)
-                    .start();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    String trimmed = line.trim();
-                    if (!trimmed.isEmpty()) {
-                        files.add(trimmed);
+    private static List<String> getAuditedRepoFiles(Path rootDir) {
+        LinkedHashSet<String> files = new LinkedHashSet<>();
+        for (String[] args : new String[][] {
+                {"git", "ls-files"},
+                {"git", "ls-files", "--others", "--exclude-standard"}
+        }) {
+            try {
+                Process p = new ProcessBuilder(args)
+                        .directory(rootDir.toFile())
+                        .redirectErrorStream(true)
+                        .start();
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (!trimmed.isEmpty()) {
+                            files.add(trimmed);
+                        }
                     }
                 }
+                p.waitFor();
+            } catch (Exception e) {
+                System.err.println("[WARN] Unable to execute '" + String.join(" ", args) + "': " + e.getMessage());
             }
-            p.waitFor();
-        } catch (Exception e) {
-            // Fallback: list non-ignored files manually if git CLI fails
-            System.err.println("[WARN] Unable to execute 'git ls-files': " + e.getMessage());
         }
-        return files;
+        return new ArrayList<>(files);
     }
 
     private static boolean isBinaryFile(Path path) {

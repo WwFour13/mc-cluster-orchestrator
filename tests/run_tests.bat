@@ -80,6 +80,11 @@ echo Total Test Suites Executed : 25
 echo Passed                     : !PASSED_COUNT!
 echo Failed                     : !FAILED_COUNT!
 echo.
+if !FAILED_COUNT! gtr 0 (
+    echo Failed Test Suites:
+    if exist "%TEST_LOGS_DIR%\failed_tests.txt" type "%TEST_LOGS_DIR%\failed_tests.txt"
+    echo.
+)
 
 if exist "%TEST_LOGS_DIR%" rd /s /q "%TEST_LOGS_DIR%"
 if !FAILED_COUNT! equ 0 (
@@ -95,13 +100,15 @@ if !FAILED_COUNT! equ 0 (
 )
 
 :run_test
-set TEST_CLASS=%1
-set TEST_NAME=%~2
+set "TEST_CLASS=%1"
+set "TEST_NAME=%~2"
 java -Dcluster.logs.dir="%TEST_LOGS_DIR%" -cp "tests\bin" %TEST_CLASS%
-if !ERRORLEVEL! equ 0 (
+set "TEST_EXIT=!ERRORLEVEL!"
+if !TEST_EXIT! equ 0 (
     set /a PASSED_COUNT+=1
 ) else (
     set /a FAILED_COUNT+=1
-    echo [FAIL] %TEST_NAME% exited with code !ERRORLEVEL!
+    echo [FAIL] !TEST_NAME! exited with code !TEST_EXIT!
+    >> "%TEST_LOGS_DIR%\failed_tests.txt" echo   - !TEST_CLASS! : !TEST_NAME! [exit !TEST_EXIT!]
 )
 goto :eof

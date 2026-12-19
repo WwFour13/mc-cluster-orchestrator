@@ -1,4 +1,5 @@
 import com.cluster.cloud.sync.ClusterManifest;
+import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.cluster.StarterPackArchive;
 import com.cluster.server.HostMotd;
 import com.cluster.server.PaperDownloader;
@@ -388,6 +389,51 @@ public class TestStarterPackLifecycle {
             } finally {
                 Files.deleteIfExists(nestedZip);
                 safeDeleteDir(nestedDest);
+            }
+
+            // Security regression: importStarterPack must strip local secrets, locks, scripts, binaries, and ClusterGuard.jar
+            Path poisonedZip = Files.createTempFile("test-starterpack-poisoned", ".zip");
+            Path poisonedDest = Files.createTempDirectory("test-starterpack-poisoned-dest");
+            try {
+                try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(poisonedZip,
+                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING))) {
+                    for (String[] entry : new String[][] {
+                            {"world/level.dat", "CLEAN_WORLD"},
+                            {"manifest.json", "{\"generation\":42}"},
+                            {"server.properties", "motd=SafePack"},
+                            {"plugins/Example.jar", "SAFE_PLUGIN"},
+                            {"config.json", "{\"b2_key_id\":\"LEAK\"}"},
+                            {".cluster_session", "{\"active_lock_id\":\"FORGED\"}"},
+                            {"cluster.lock", "{\"released\":false}"},
+                            {"MinecraftCluster.jar", "EVIL_JAR"},
+                            {"bin/rclone.exe", "EVIL_RCLONE"},
+                            {"plugins/ClusterGuard.jar", "EVIL_GUARD"},
+                            {"LAUNCH_ORCHESTRATOR.bat", "@echo evil"}
+                    }) {
+                        zos.putNextEntry(new ZipEntry(entry[0]));
+                        zos.write(entry[1].getBytes(StandardCharsets.UTF_8));
+                        zos.closeEntry();
+                    }
+                }
+                StarterPackArchive.importStarterPack(poisonedZip, poisonedDest, null, msg -> {});
+                assertTrue(Files.exists(poisonedDest.resolve("world/level.dat")), "World file must import from sanitized pack");
+                assertTrue(Files.exists(poisonedDest.resolve("plugins/Example.jar")), "Third-party plugin must import");
+                assertFalse(Files.exists(poisonedDest.resolve("config.json")), "config.json must never be imported from starter pack");
+                String importedSessionText = Files.readString(poisonedDest.resolve(".cluster_session"), StandardCharsets.UTF_8);
+                assertFalse(importedSessionText.contains("FORGED"), "Poisoned .cluster_session entry must never be extracted from starter pack");
+                ClusterSessionState.RecoveryInspection sanitizedSession = ClusterSessionState.inspect(poisonedDest);
+                assertEquals(sanitizedSession.session().baseGeneration(), 42, "Sanitized .cluster_session must initialize from manifest.json");
+                assertEquals(sanitizedSession.session().activeLockId(), "", "Sanitized .cluster_session must have empty active_lock_id");
+                assertFalse(sanitizedSession.session().unpushedChanges(), "Sanitized .cluster_session must not inherit dirty state");
+                assertFalse(sanitizedSession.session().supersededByForceUnlock(), "Sanitized .cluster_session must not inherit superseded state");
+                assertFalse(Files.exists(poisonedDest.resolve("cluster.lock")), "cluster.lock must never be imported from starter pack");
+                assertFalse(Files.exists(poisonedDest.resolve("MinecraftCluster.jar")), "MinecraftCluster.jar must never be imported from starter pack");
+                assertFalse(Files.exists(poisonedDest.resolve("bin/rclone.exe")), "bin/rclone.exe must never be imported from starter pack");
+                assertFalse(Files.exists(poisonedDest.resolve("plugins/ClusterGuard.jar")), "ClusterGuard.jar must never be imported from starter pack");
+                assertFalse(Files.exists(poisonedDest.resolve("LAUNCH_ORCHESTRATOR.bat")), "Launcher scripts must never be imported from starter pack");
+            } finally {
+                Files.deleteIfExists(poisonedZip);
+                safeDeleteDir(poisonedDest);
             }
 
             Path emptyZip = Files.createTempFile("test-starterpack-empty", ".zip");

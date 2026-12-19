@@ -1,4 +1,6 @@
+import com.cluster.app.CleanupResult;
 import com.cluster.app.RecoveryCoordinator;
+import com.cluster.app.ServerKiller;
 import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
@@ -7,6 +9,7 @@ import com.cluster.cloud.sync.CloudSyncService;
 import com.cluster.cloud.sync.ClusterManifest;
 import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.CommandResult;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -37,38 +40,38 @@ public class TestPersistentRecoveryProtocol {
         Path tempRoot = Files.createTempDirectory("test-persistent-recovery");
 
         try {
-            // Test 1: Aventador v2.1.16 migration (.lost_host_recovery.json + legacy .cluster_session + newer level.dat)
+            // Test 1: Legacy v2.1.16 host migration (.lost_host_recovery.json + legacy .cluster_session + newer level.dat)
             // Subtest 1a: Resume This Local Save -> matching (34,0), preserves backup, acquires lock, skips pull, clears marker
-            Path aventadorResumeDir = createSampleWorld(tempRoot.resolve("aventador-resume"), 34, 0, true);
-            Files.writeString(aventadorResumeDir.resolve(".cluster_session"), "{\"base_generation\":34}", StandardCharsets.UTF_8);
-            Files.writeString(aventadorResumeDir.resolve(".lost_host_recovery.json"),
+            Path legacyResumeDir = createSampleWorld(tempRoot.resolve("legacy-resume"), 34, 0, true);
+            Files.writeString(legacyResumeDir.resolve(".cluster_session"), "{\"base_generation\":34}", StandardCharsets.UTF_8);
+            Files.writeString(legacyResumeDir.resolve(".lost_host_recovery.json"),
                     "{\"reason\":\"Lease lost on old version\",\"base_generation\":34,\"old_lock_id\":\"old-v2116-lock\"}",
                     StandardCharsets.UTF_8);
 
             MockRcloneHarness.reset();
             MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"prev-release\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
             MockRcloneHarness.setRule("manifestJson",
-                    "{\"generation\":34,\"incremental_gen\":0,\"last_host\":\"Aventador\",\"min_orchestrator_version\":\"2.2.0\",\"timestamp\":\""
+                    "{\"generation\":34,\"incremental_gen\":0,\"last_host\":\"MockLegacyHost\",\"min_orchestrator_version\":\"2.2.0\",\"timestamp\":\""
                             + DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(600)) + "\"}");
 
-            RecoveryCoordinator.RecoveryProbe aventadorProbe = RecoveryCoordinator.probe(aventadorResumeDir, mockRclone, b2Target);
+            RecoveryCoordinator.RecoveryProbe legacyProbe = RecoveryCoordinator.probe(legacyResumeDir, mockRclone, b2Target);
             RecoveryCoordinator.RecoveryActionOutcome resumeOutcome = RecoveryCoordinator.executeCaseCLocalResume(
-                    aventadorResumeDir, mockRclone, b2Target, "Aventador", 12, 300, aventadorProbe);
-            ClusterSessionState.RecoveryInspection postResumeInsp = ClusterSessionState.inspect(aventadorResumeDir);
-            boolean backupCreated1a = hasDirectoryEntry(aventadorResumeDir.resolve("backups"));
+                    legacyResumeDir, mockRclone, b2Target, "MockLegacyHost", 12, 300, legacyProbe);
+            ClusterSessionState.RecoveryInspection postResumeInsp = ClusterSessionState.inspect(legacyResumeDir);
+            boolean backupCreated1a = hasDirectoryEntry(legacyResumeDir.resolve("backups"));
             boolean pushedAfterResume = CloudSyncService.pushToB2(
-                    aventadorResumeDir, mockRclone, b2Target, "Aventador", 12, "10M", true);
+                    legacyResumeDir, mockRclone, b2Target, "MockLegacyHost", 12, "10M", true);
 
-            if (aventadorProbe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_C_MATCHING_TUPLE
+            if (legacyProbe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_C_MATCHING_TUPLE
                     && resumeOutcome.success() && resumeOutcome.shouldSkipWorldPull()
-                    && backupCreated1a && !Files.exists(aventadorResumeDir.resolve(".lost_host_recovery.json"))
+                    && backupCreated1a && !Files.exists(legacyResumeDir.resolve(".lost_host_recovery.json"))
                     && postResumeInsp.session().unpushedChanges() && !postResumeInsp.session().supersededByForceUnlock()
-                    && pushedAfterResume && ClusterManifest.readLocalGeneration(aventadorResumeDir) == 35) {
-                System.out.println("  ✓ PASS: Legacy v2.1.16 Aventador migration resumed newer local Gen #34 cleanly and pushed to Gen #35");
+                    && pushedAfterResume && ClusterManifest.readLocalGeneration(legacyResumeDir) == 35) {
+                System.out.println("  ✓ PASS: Legacy v2.1.16 host migration resumed newer local Gen #34 cleanly and pushed to Gen #35");
             } else {
-                System.err.println("  ✗ FAIL: Aventador local resume migration failed! case=" + aventadorProbe.recoveryCase()
+                System.err.println("  ✗ FAIL: Legacy local resume migration failed! case=" + legacyProbe.recoveryCase()
                         + ", outcome=" + resumeOutcome.message() + ", backup=" + backupCreated1a
-                        + ", pushed=" + pushedAfterResume + ", gen=" + ClusterManifest.readLocalGeneration(aventadorResumeDir));
+                        + ", pushed=" + pushedAfterResume + ", gen=" + ClusterManifest.readLocalGeneration(legacyResumeDir));
                 failures++;
             }
             CloudLockManager.clearCurrentSession();
@@ -110,7 +113,7 @@ public class TestPersistentRecoveryProtocol {
                     "{\"generation\":35,\"incremental_gen\":0,\"min_orchestrator_version\":\"2.2.0\"}");
             RecoveryCoordinator.RecoveryActionOutcome changedTupleOutcome =
                     RecoveryCoordinator.executeCaseCStashAndPull(
-                            changedTupleDir, mockRclone, b2Target, "Aventador", 12, 300, changedTupleProbe);
+                            changedTupleDir, mockRclone, b2Target, "MockLegacyHost", 12, 300, changedTupleProbe);
             boolean noCopyOnChangedTuple = MockRcloneHarness.getRecordedInvocations().stream()
                     .noneMatch(inv -> inv.startsWith("copy"));
             boolean localRecoveryStillMarked = ClusterSessionState.inspect(changedTupleDir)
@@ -158,9 +161,9 @@ public class TestPersistentRecoveryProtocol {
             }
 
             // Subtest 1e: Stash & Pull with world/level.dat newer than cloud manifest (Newer-Local-File Guard bypassed intentionally)
-            Path aventadorStashDir = createSampleWorld(tempRoot.resolve("aventador-stash"), 34, 0, true);
-            Files.writeString(aventadorStashDir.resolve(".cluster_session"), "{\"base_generation\":34}", StandardCharsets.UTF_8);
-            Files.writeString(aventadorStashDir.resolve(".lost_host_recovery.json"),
+            Path legacyStashDir = createSampleWorld(tempRoot.resolve("legacy-stash"), 34, 0, true);
+            Files.writeString(legacyStashDir.resolve(".cluster_session"), "{\"base_generation\":34}", StandardCharsets.UTF_8);
+            Files.writeString(legacyStashDir.resolve(".lost_host_recovery.json"),
                     "{\"reason\":\"Lease lost on old version\",\"base_generation\":34,\"old_lock_id\":\"old-v2116-lock\"}",
                     StandardCharsets.UTF_8);
 
@@ -170,13 +173,13 @@ public class TestPersistentRecoveryProtocol {
                     "{\"generation\":34,\"incremental_gen\":0,\"last_host\":\"CoHost\",\"min_orchestrator_version\":\"2.2.0\",\"timestamp\":\""
                             + DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(3600)) + "\"}");
 
-            RecoveryCoordinator.RecoveryProbe stashProbe = RecoveryCoordinator.probe(aventadorStashDir, mockRclone, b2Target);
+            RecoveryCoordinator.RecoveryProbe stashProbe = RecoveryCoordinator.probe(legacyStashDir, mockRclone, b2Target);
             RecoveryCoordinator.RecoveryActionOutcome stashOutcome = RecoveryCoordinator.executeCaseCStashAndPull(
-                    aventadorStashDir, mockRclone, b2Target, "Aventador", 12, 300, stashProbe);
-            ClusterSessionState.RecoveryInspection postStashInsp = ClusterSessionState.inspect(aventadorStashDir);
+                    legacyStashDir, mockRclone, b2Target, "MockLegacyHost", 12, 300, stashProbe);
+            ClusterSessionState.RecoveryInspection postStashInsp = ClusterSessionState.inspect(legacyStashDir);
             if (stashOutcome.success()
-                    && hasDirectoryEntry(aventadorStashDir.resolve("backups"))
-                    && !Files.exists(aventadorStashDir.resolve(".lost_host_recovery.json"))
+                    && hasDirectoryEntry(legacyStashDir.resolve("backups"))
+                    && !Files.exists(legacyStashDir.resolve(".lost_host_recovery.json"))
                     && !postStashInsp.session().unpushedChanges()
                     && !postStashInsp.session().supersededByForceUnlock()) {
                 System.out.println("  ✓ PASS: Case C Stash & Pull quarantined newer local world, bypassed Newer-Local-File Guard, and cleared markers");
@@ -212,6 +215,80 @@ public class TestPersistentRecoveryProtocol {
                         + ", blockedResume=" + blockedResume.success() + ", foreignCase=" + foreignProbe.recoveryCase());
                 failures++;
             }
+
+            // Test 2b: Rollback of freshly acquired Case C recovery lock releases newLockId while rejecting release under superseded lock ID and preserving superseded state
+            Path rollbackDir = createSampleWorld(tempRoot.resolve("case-c-rollback"), 40, 0, true);
+            ClusterSessionState.markHostingDirtyBeforeMcStart(rollbackDir, "superseded-old-lock", 40, 0, false, "", "");
+            ClusterSessionState.markSupersededByForceUnlock(rollbackDir);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"prev\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":40,\"incremental_gen\":0,\"last_host\":\"PrevHost\"}");
+            boolean acquiredForRollback = CloudLockManager.acquireCloudLock(rollbackDir, mockRclone, b2Target, "Tester", 12, 300);
+            String freshRollbackLock = CloudLockManager.getActiveLockId();
+            boolean rejectedOldRelease = !CloudLockManager.releaseFreshlyAcquiredRecoveryLock(
+                    rollbackDir, mockRclone, b2Target, "superseded-old-lock", "superseded-old-lock");
+            CloudLockInspection stillLockedAfterOldAttempt = CloudLockManager.inspectCloudLock(rollbackDir, mockRclone, b2Target);
+            boolean rolledBackFreshLock = CloudLockManager.releaseFreshlyAcquiredRecoveryLock(
+                    rollbackDir, mockRclone, b2Target, freshRollbackLock, "superseded-old-lock");
+            CloudLockInspection releasedAfterFreshRollback = CloudLockManager.inspectCloudLock(rollbackDir, mockRclone, b2Target);
+            ClusterSessionState.RecoveryInspection postRollbackInsp = ClusterSessionState.inspect(rollbackDir);
+            if (acquiredForRollback && rejectedOldRelease
+                    && stillLockedAfterOldAttempt.status() == CloudLockInspection.Status.ACTIVE_NORMAL
+                    && rolledBackFreshLock
+                    && releasedAfterFreshRollback.status() == CloudLockInspection.Status.RELEASED
+                    && postRollbackInsp.session().supersededByForceUnlock()
+                    && postRollbackInsp.session().unpushedChanges()) {
+                System.out.println("  ✓ PASS: releaseFreshlyAcquiredRecoveryLock released fresh lock and rejected old superseded lock ID while preserving local dirty flags");
+            } else {
+                System.err.println("  ✗ FAIL: Case C recovery lock rollback failed! acquired=" + acquiredForRollback
+                        + ", rejectedOld=" + rejectedOldRelease + ", rolledBack=" + rolledBackFreshLock
+                        + ", releasedStatus=" + releasedAfterFreshRollback.status()
+                        + ", superseded=" + postRollbackInsp.session().supersededByForceUnlock()
+                        + ", unpushed=" + postRollbackInsp.session().unpushedChanges());
+                failures++;
+            }
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
+
+            // Test 2c: Case C Matching Tuple -> Push Local & Unlock without booting server (refuses when cloud advanced)
+            Path caseCPushDir = createSampleWorld(tempRoot.resolve("case-c-push-unlock"), 41, 0, true);
+            ClusterSessionState.markHostingDirtyBeforeMcStart(caseCPushDir, "old-superseded-41", 41, 0, false, "", "");
+            ClusterSessionState.markSupersededByForceUnlock(caseCPushDir);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson("{\"host\":\"\",\"lock_id\":\"\",\"released\":true,\"timestamp\":\"1970-01-01T00:00:00Z\"}");
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":41,\"incremental_gen\":0,\"last_host\":\"PrevHost\",\"min_orchestrator_version\":\"2.2.0\"}");
+            RecoveryCoordinator.RecoveryProbe caseCPushProbe = RecoveryCoordinator.probe(caseCPushDir, mockRclone, b2Target);
+            RecoveryCoordinator.RecoveryActionOutcome caseCPushOutcome = RecoveryCoordinator.executeCaseCPushAndUnlock(
+                    caseCPushDir, mockRclone, b2Target, "TesterC", 12, 270, "10M", caseCPushProbe, s -> {});
+            ClusterSessionState.RecoveryInspection postCaseCPush = ClusterSessionState.inspect(caseCPushDir);
+            CloudLockInspection postCaseCPushLock = CloudLockManager.inspectCloudLock(caseCPushDir, mockRclone, b2Target);
+            RecoveryCoordinator.RecoveryActionOutcome refusedAdvPush = RecoveryCoordinator.executeCaseCPushAndUnlock(
+                    advancedCloudDir, mockRclone, b2Target, "TesterC", 12, 270, "10M", advProbe, s -> {});
+            boolean trailingSlashLsf = MockRcloneHarness.getRecordedInvocations().stream()
+                    .anyMatch(inv -> inv.startsWith("lsf " + b2Target + "/ "));
+            if (caseCPushProbe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_C_MATCHING_TUPLE
+                    && caseCPushOutcome.success()
+                    && !caseCPushOutcome.shouldSkipWorldPull()
+                    && hasDirectoryEntry(caseCPushDir.resolve("backups"))
+                    && ClusterManifest.readLocalGeneration(caseCPushDir) == 42
+                    && !postCaseCPush.session().unpushedChanges()
+                    && !postCaseCPush.session().supersededByForceUnlock()
+                    && postCaseCPush.session().activeLockId().isEmpty()
+                    && postCaseCPushLock.status() == CloudLockInspection.Status.RELEASED
+                    && !refusedAdvPush.success()
+                    && trailingSlashLsf) {
+                System.out.println("  ✓ PASS: Case C Push & Unlock backed up local world, pushed #41.0 -> #42.0, released lock, used trailing-slash lsf, and refused advanced cloud");
+            } else {
+                System.err.println("  ✗ FAIL: Case C Push & Unlock failed! case=" + caseCPushProbe.recoveryCase()
+                        + ", ok=" + caseCPushOutcome.success() + ", msg=" + caseCPushOutcome.message()
+                        + ", gen=" + ClusterManifest.readLocalGeneration(caseCPushDir)
+                        + ", lockStatus=" + postCaseCPushLock.status()
+                        + ", refusedAdv=" + !refusedAdvPush.success()
+                        + ", trailingSlashLsf=" + trailingSlashLsf);
+                failures++;
+            }
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
 
             // Test 3: Case A Owned Normal -> Push & Unlock
             Path caseADir = createSampleWorld(tempRoot.resolve("case-a-owned"), 10, 1, false);
@@ -361,6 +438,114 @@ public class TestPersistentRecoveryProtocol {
                         + ", gen=" + checkVgate.generation() + "." + checkVgate.incrementalGen()
                         + ", vgProbe=" + vgProbe.recoveryCase()
                         + ", ranDryRun=" + ranDryRunOnIncMismatch + ", zeroMatch=" + skippedDryRunOnExactMatch);
+                failures++;
+            }
+
+            // Test 7: Stranded active_lock_id (unpushed=false, tuple==cloud) still pushes external edits before unlock
+            Path strandedDir = createSampleWorld(tempRoot.resolve("stranded-lock"), 12, 0, false);
+            String strandedLock = "stranded-lock-id";
+            ClusterSessionState.markHostingDirtyBeforeMcStart(strandedDir, strandedLock, 11, 0, false, "", "");
+            ClusterSessionState.updateAfterFinalPush(strandedDir, 12);
+            Files.writeString(strandedDir.resolve("world").resolve("level.dat"), "external-post-push-edit", StandardCharsets.UTF_8);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"HostS\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    strandedLock, DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":12,\"incremental_gen\":0,\"last_host\":\"HostS\"}");
+            ClusterSessionState.RecoveryInspection strandedInsp = ClusterSessionState.inspect(strandedDir);
+            RecoveryCoordinator.RecoveryProbe strandedProbe = RecoveryCoordinator.probe(strandedDir, mockRclone, b2Target);
+            RecoveryCoordinator.RecoveryActionOutcome strandedUnlock = RecoveryCoordinator.executeCaseAPushAndUnlock(
+                    strandedDir, mockRclone, b2Target, "HostS", 12, "10M", strandedProbe, s -> {});
+            boolean ranPushCopy = MockRcloneHarness.getRecordedInvocations().stream().anyMatch(inv -> inv.startsWith("copy"));
+            CloudGenerationResult postStrandedManifest = ClusterManifest.checkCloudGeneration(strandedDir, mockRclone, b2Target);
+            ClusterSessionState.RecoveryInspection postStrandedInsp = ClusterSessionState.inspect(strandedDir);
+            if (strandedInsp.requiresRecoveryOrDirtyPrompt()
+                    && strandedProbe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_NORMAL
+                    && strandedUnlock.success() && ranPushCopy
+                    && postStrandedManifest.generation() == 13
+                    && ClusterManifest.readLocalGeneration(strandedDir) == 13
+                    && postStrandedInsp.session().activeLockId().isEmpty()) {
+                System.out.println("  ✓ PASS: Stranded active_lock_id pushed local edits cleanly to Gen #13 before releasing cloud lock");
+            } else {
+                System.err.println("  ✗ FAIL: Stranded lock recovery failed! req=" + strandedInsp.requiresRecoveryOrDirtyPrompt()
+                        + ", case=" + strandedProbe.recoveryCase() + ", unlocked=" + strandedUnlock.success()
+                        + ", ranPushCopy=" + ranPushCopy + ", cloudGen=" + postStrandedManifest.generation());
+                failures++;
+            }
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
+
+            // Test 8: cleanup(..., shouldPushWorld=false) preserves dirty lock AND markHostingDirty refuses superseded state
+            Path prebootDirtyDir = createSampleWorld(tempRoot.resolve("preboot-dirty-abort"), 15, 0, false);
+            String prebootLock = "preboot-dirty-lock";
+            ClusterSessionState.markHostingDirtyBeforeMcStart(prebootDirtyDir, prebootLock, 15, 0, false, "", "");
+            CloudLockManager.setActiveLockId(prebootLock);
+            ServerKiller.prepareNewLaunchSession();
+            CloudLockManager.setActiveLockId(prebootLock);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"HostP\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    prebootLock, DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+            CleanupResult prebootAbortRes = ServerKiller.cleanup(prebootDirtyDir, prebootDirtyDir.resolve(".server_active.lock"),
+                    mockRclone, b2Target, "HostP", 12, "10M", null, null, false);
+            boolean noReleaseOnDirtyAbort = MockRcloneHarness.getRecordedInvocations().stream()
+                    .noneMatch(inv -> inv.startsWith("rcat"));
+            ClusterSessionState.markSupersededByForceUnlock(prebootDirtyDir);
+            boolean dirtyOnSuperseded = ClusterSessionState.markHostingDirtyBeforeMcStart(
+                    prebootDirtyDir, "new-lock", 15, 0, false, "", "");
+            if (prebootAbortRes == CleanupResult.FAILED && noReleaseOnDirtyAbort
+                    && !dirtyOnSuperseded && ClusterSessionState.inspect(prebootDirtyDir).session().supersededByForceUnlock()) {
+                System.out.println("  ✓ PASS: Pre-boot abort retained unpushed lock and superseded session refused markHostingDirtyBeforeMcStart");
+            } else {
+                System.err.println("  ✗ FAIL: Dirty pre-boot lock retention or supersession guard failed! res=" + prebootAbortRes
+                        + ", noRcat=" + noReleaseOnDirtyAbort + ", dirtyOnSuperseded=" + dirtyOnSuperseded);
+                failures++;
+            }
+            ServerKiller.prepareNewLaunchSession();
+            CloudLockManager.clearCurrentSession();
+            CloudLockManager.setActiveLockId(null);
+
+            // Test 9: Empty 0-byte manifest.json fails closed as CORRUPT_JSON & Force Unlock timestamp drift aborts tombstone write
+            CloudGenerationResult zeroByteManifest = ClusterManifest.parseManifestCommandResult(new CommandResult(0, "", ""));
+            Path tsFuDir = createSampleWorld(tempRoot.resolve("fu-ts-drift"), 40, 2, false);
+            MockRcloneHarness.reset();
+            Instant t1 = Instant.now().minusSeconds(60);
+            MockRcloneHarness.setLockJson("{\"host\":\"HolderA\",\"lock_id\":\"fu-ts-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\""
+                    + DateTimeFormatter.ISO_INSTANT.format(t1) + "\"}");
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":40,\"incremental_gen\":2,\"last_host\":\"HolderA\"}");
+            CloudLockManager.ForceUnlockPreflight tsPreflight = CloudLockManager.prepareForceUnlock(tsFuDir, mockRclone, b2Target);
+            MockRcloneHarness.setLockJson("{\"host\":\"HolderA\",\"lock_id\":\"fu-ts-lock\",\"released\":false,\"emergency\":false,\"timestamp\":\""
+                    + DateTimeFormatter.ISO_INSTANT.format(t1.plusSeconds(30)) + "\"}");
+            CloudLockManager.ForceUnlockExecutionResult tsDriftExec =
+                    CloudLockManager.executeGuardedForceUnlock(tsFuDir, mockRclone, b2Target, tsPreflight);
+            boolean noTsDriftTombstone = MockRcloneHarness.getRecordedInvocations().stream()
+                    .noneMatch(inv -> inv.startsWith("rcat"));
+            if (zeroByteManifest.status() == CloudGenerationResult.Status.CORRUPT_JSON
+                    && !tsDriftExec.unlocked() && tsDriftExec.revalidationChanged() && noTsDriftTombstone) {
+                System.out.println("  ✓ PASS: 0-byte manifest failed closed (CORRUPT_JSON) and lock timestamp drift aborted Force Unlock");
+            } else {
+                System.err.println("  ✗ FAIL: Zero-byte manifest or lock timestamp drift check failed! manifest="
+                        + zeroByteManifest.status() + ", unlocked=" + tsDriftExec.unlocked());
+                failures++;
+            }
+
+            // Test 10: preserveLocalWorldAsRecovery backs up ALL dimensions (world, world_nether, world_the_end, world_custom)
+            Path multiDimDir = createSampleWorld(tempRoot.resolve("multi-dim-recovery"), 10, 0, false);
+            Files.createDirectories(multiDimDir.resolve("world_nether").resolve("DIM-1"));
+            Files.writeString(multiDimDir.resolve("world_nether").resolve("DIM-1").resolve("level.dat"), "nether", StandardCharsets.UTF_8);
+            Files.createDirectories(multiDimDir.resolve("world_the_end").resolve("DIM1"));
+            Files.writeString(multiDimDir.resolve("world_the_end").resolve("DIM1").resolve("level.dat"), "end", StandardCharsets.UTF_8);
+            Files.createDirectories(multiDimDir.resolve("world_custom"));
+            Files.writeString(multiDimDir.resolve("world_custom").resolve("level.dat"), "custom", StandardCharsets.UTF_8);
+            Path recoveryCopy = ServerKiller.preserveLocalWorldAsRecovery(multiDimDir);
+            if (recoveryCopy != null
+                    && Files.isRegularFile(recoveryCopy.resolve("world").resolve("level.dat"))
+                    && Files.isRegularFile(recoveryCopy.resolve("world_nether").resolve("DIM-1").resolve("level.dat"))
+                    && Files.isRegularFile(recoveryCopy.resolve("world_the_end").resolve("DIM1").resolve("level.dat"))
+                    && Files.isRegularFile(recoveryCopy.resolve("world_custom").resolve("level.dat"))) {
+                System.out.println("  ✓ PASS: preserveLocalWorldAsRecovery preserved all world* dimensions into backups/");
+            } else {
+                System.err.println("  ✗ FAIL: Multi-dimension recovery backup omitted dimension folders! path=" + recoveryCopy);
                 failures++;
             }
 

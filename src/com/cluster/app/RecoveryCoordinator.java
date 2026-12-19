@@ -154,9 +154,11 @@ public final class RecoveryCoordinator {
                                     + ") is ahead of local base (#" + s.baseTuple().format()
                                     + ") despite matching lock ID. Local world preserved for inspection.");
                 }
+                String ownedMsg = s.unpushedChanges()
+                        ? "You have unpushed local changes and still hold the active cloud lock."
+                        : "Your previous session pushed its world state, but the active cloud lock is still held.";
                 return new RecoveryProbe(
-                        RecoveryCase.CASE_A_OWNED_NORMAL, local, lockInsp, manifest,
-                        "You have unpushed local changes and still hold the active cloud lock.");
+                        RecoveryCase.CASE_A_OWNED_NORMAL, local, lockInsp, manifest, ownedMsg);
             }
         }
 
@@ -230,7 +232,7 @@ public final class RecoveryCoordinator {
         CloudLockManager.setActiveLockId(lockId);
         CloudLockManager.clearCurrentSession();
 
-        log.accept("[Recovery] Pushing unpushed local world state to Backblaze B2...");
+        log.accept("[Recovery] Pushing local world state to Backblaze B2...");
         boolean pushed = CloudSyncService.pushToB2(rootDir, rclone, b2Target, effectiveHost, staleMin, bwLimit, true);
         if (!pushed) {
             return new RecoveryActionOutcome(false, false, false,
@@ -251,7 +253,7 @@ public final class RecoveryCoordinator {
         ClusterSessionState.clearCloudLockAndEmergencyFields(rootDir);
         int newGen = ClusterManifest.readLocalGeneration(rootDir);
         return new RecoveryActionOutcome(true, false, false,
-                "Unpushed world synced cleanly (Generation #" + newGen + ") and cloud lock released.");
+                "Local world synced cleanly (Generation #" + newGen + ") and cloud lock released.");
     }
 
     public static RecoveryActionOutcome executeCaseAResumeHosting(
@@ -321,6 +323,7 @@ public final class RecoveryCoordinator {
         }
 
         // 2. Acquire fresh fenced cloud lock
+        String supersededSessionLockId = probe.localInspection().session().activeLockId();
         if (!CloudLockManager.acquireCloudLock(rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
             return new RecoveryActionOutcome(false, false, false,
                     "Could not acquire a fresh cloud lock for local resume.");
@@ -338,7 +341,7 @@ public final class RecoveryCoordinator {
                 && ClusterManifest.isVersionCompatible(manifestCheck.minOrchestratorVersion())
                 && expectedTuple.equals(manifestCheck.worldTuple());
         if (!lockValid || !manifestValid) {
-            CloudLockManager.releaseCloudLock(rootDir, rclone, b2Target, newLockId);
+            CloudLockManager.releaseFreshlyAcquiredRecoveryLock(rootDir, rclone, b2Target, newLockId, supersededSessionLockId);
             return new RecoveryActionOutcome(false, false, false,
                     "Post-acquisition verification failed or cloud manifest changed (expected #"
                             + expectedTuple.format() + ", observed #"
@@ -348,7 +351,7 @@ public final class RecoveryCoordinator {
         // 4. Atomically transition .cluster_session & clear legacy .lost_host_recovery.json
         if (!ClusterSessionState.completeLocalResumeRecovery(
                 rootDir, newLockId, expectedTuple.generation(), expectedTuple.incrementalGen())) {
-            CloudLockManager.releaseCloudLock(rootDir, rclone, b2Target, newLockId);
+            CloudLockManager.releaseFreshlyAcquiredRecoveryLock(rootDir, rclone, b2Target, newLockId, supersededSessionLockId);
             return new RecoveryActionOutcome(false, false, false,
                     "Could not atomically update .cluster_session for local resume.");
         }
@@ -357,6 +360,51 @@ public final class RecoveryCoordinator {
         return new RecoveryActionOutcome(true, true, true,
                 "Acquired fresh lock (" + ClusterUtils.shortLockId(newLockId)
                         + ") and verified tuple #" + expectedTuple.format() + "; resuming local world.");
+    }
+
+    public static RecoveryActionOutcome executeCaseCPushAndUnlock(
+            Path rootDir,
+            String rclone,
+            String b2Target,
+            String localHost,
+            int staleMin,
+            int heartbeatSec,
+            String bwLimit,
+            RecoveryProbe probe,
+            Consumer<String> logger
+    ) {
+        Consumer<String> log = logger != null ? logger : System.out::println;
+        if (probe.recoveryCase() != RecoveryCase.CASE_C_MATCHING_TUPLE || !probe.localInspection().baseTupleReliable()) {
+            return new RecoveryActionOutcome(false, false, false,
+                    "Direct push is not permitted because local base tuple does not match verified cloud state.");
+        }
+        RecoveryActionOutcome acquired = executeCaseCLocalResume(
+                rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
+        if (!acquired.success()) {
+            return acquired;
+        }
+        String newLockId = CloudLockManager.getActiveLockId();
+        log.accept("[Recovery] Fresh lock acquired (" + ClusterUtils.shortLockId(newLockId)
+                + ") and exact tuple verified; pushing local world state to Backblaze B2...");
+        boolean pushed = CloudSyncService.pushToB2(rootDir, rclone, b2Target, localHost, staleMin, bwLimit, true);
+        if (!pushed) {
+            return new RecoveryActionOutcome(false, false, false,
+                    "Push failed or cloud ownership changed. Local world and fresh lock ("
+                            + ClusterUtils.shortLockId(newLockId)
+                            + ") were preserved; retry Push & Unlock once reachable.");
+        }
+        boolean released = CloudLockManager.releaseCloudLock(rootDir, rclone, b2Target, newLockId, false);
+        if (!released) {
+            return new RecoveryActionOutcome(false, false, false,
+                    "World pushed, but cloud lock release could not be verified. Retry Push & Unlock or inspect logs.");
+        }
+        RemoteStopService.cancelRemoteStop(rootDir, rclone, b2Target);
+        ClusterSessionState.clearCloudLockAndEmergencyFields(rootDir);
+        int newGen = ClusterManifest.readLocalGeneration(rootDir);
+        RuntimeLogger.logRuntimeEvent(rootDir, "INFO", "recovery.push_and_unlock.complete",
+                "newGeneration=" + newGen + ", lockId=" + ClusterUtils.shortLockId(newLockId));
+        return new RecoveryActionOutcome(true, false, false,
+                "Local world synced cleanly (Generation #" + newGen + ") and cloud lock released.");
     }
 
     public static RecoveryActionOutcome executeCaseCStashAndPull(
@@ -373,6 +421,7 @@ public final class RecoveryCoordinator {
             return new RecoveryActionOutcome(false, false, false,
                     "Stash & Pull is not available in current state (" + probe.recoveryCase() + ").");
         }
+        String supersededSessionLockId = probe.localInspection().session().activeLockId();
         if (!CloudLockManager.acquireCloudLock(rootDir, rclone, b2Target, localHost, staleMin, heartbeatSec)) {
             return new RecoveryActionOutcome(false, false, false,
                     "Could not acquire cloud lock before stashing and pulling cloud state.");
@@ -384,7 +433,7 @@ public final class RecoveryCoordinator {
                 cm.generation(), cm.incrementalGen(), -1.0,
                 true, true);
         if (!pulled) {
-            CloudLockManager.releaseCloudLock(rootDir, rclone, b2Target, lockId);
+            CloudLockManager.releaseFreshlyAcquiredRecoveryLock(rootDir, rclone, b2Target, lockId, supersededSessionLockId);
             return new RecoveryActionOutcome(false, false, false,
                     "Cloud pull failed or was blocked. Local world was preserved and lock released.");
         }

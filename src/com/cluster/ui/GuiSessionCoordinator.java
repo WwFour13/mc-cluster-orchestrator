@@ -4,6 +4,7 @@ import com.cluster.app.CleanupResult;
 import com.cluster.app.LauncherApp;
 import com.cluster.app.RecoveryCoordinator;
 import com.cluster.app.ServerKiller;
+import com.cluster.cloud.lock.CloudLockInspection;
 import com.cluster.cloud.lock.CloudLockManager;
 import com.cluster.cloud.lock.EmergencyHosting;
 import com.cluster.cloud.lock.EmergencyModeFileState;
@@ -23,6 +24,7 @@ import com.cluster.server.PlayitService;
 import com.cluster.ui.component.ClusterTheme;
 import com.cluster.ui.panel.DashboardPanel;
 import com.cluster.util.ClusterUtils;
+import com.cluster.util.ProcessRunner;
 import com.cluster.util.RuntimeLogger;
 import com.cluster.util.ToolDownloader;
 
@@ -64,7 +66,8 @@ public final class GuiSessionCoordinator {
         Path activeRoot = ctx.rootDir;
         RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "application.start.requested",
                 "source=gui, localServerRunning=" + ctx.isServerRunning
-                        + ", coreUpdateInProgress=" + ctx.coreUpdateInProgress.get());
+                        + ", coreUpdateInProgress=" + ctx.coreUpdateInProgress.get()
+                        + ", emergencyPushInProgress=" + ctx.emergencyPushInProgress.get());
         if (ctx.coreUpdateInProgress.get()) {
             RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "application.start.blocked",
                     "source=gui, reason=core_update_in_progress");
@@ -73,13 +76,30 @@ public final class GuiSessionCoordinator {
                     "Core Update In Progress", JOptionPane.WARNING_MESSAGE);
             return;
         }
-        if (ctx.isServerRunning) {
+        if (ctx.emergencyPushInProgress.get()) {
+            RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "application.start.blocked",
+                    "source=gui, reason=emergency_push_in_progress");
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "Wait for Push & Unlock to finish before starting the server.",
+                    "Push In Progress", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (ctx.isServerRunning || !ctx.launchWorkerActive.compareAndSet(false, true)) {
             RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "application.start.blocked",
                     "source=gui, reason=server_already_running");
             return;
         }
+        if (!ClusterUtils.isPortAvailable(25565)) {
+            ctx.launchWorkerActive.set(false);
+            dashboard.appendConsoleLog("[ERROR] Port 25565 is currently occupied.");
+            JOptionPane.showMessageDialog(ctx.frame,
+                    "Port 25565 is already bound by an active application or server.",
+                    "Port 25565 Occupied", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         ServerKiller.prepareNewLaunchSession(activeRoot);
         if (PlayitService.reapOrphanedPlayitProcess(activeRoot) == PlayitService.ReapResult.BLOCKED_UNVERIFIED) {
+            ctx.launchWorkerActive.set(false);
             JOptionPane.showMessageDialog(ctx.frame,
                     "The saved Playit process could not be safely identified. Close the old process or resolve its saved process record before starting another tunnel.",
                     "Playit Cleanup Required", JOptionPane.WARNING_MESSAGE);
@@ -87,9 +107,9 @@ public final class GuiSessionCoordinator {
         }
         ctx.isServerRunning = true;
         ctx.isServerStopping = false;
+        ctx.closeWindowAfterShutdown.set(false);
         ctx.launchLeaseLost.set(false);
         ctx.launchAborted.set(false);
-        ctx.launchWorkerActive.set(true);
         ServerKiller.registerFailStopListener(reason -> {
             ctx.launchLeaseLost.set(true);
             SwingUtilities.invokeLater(() -> {
@@ -110,7 +130,7 @@ public final class GuiSessionCoordinator {
         dashboard.setPrimaryActionStarting();
         dashboard.resetMilestones();
 
-        ctx.workerPool.submit(() -> {
+        ctx.activeLaunchTask = ctx.workerPool.submit(() -> {
             try {
                 Path cfg = activeRoot.resolve("config.json");
                 String json = Files.readString(cfg);
@@ -199,38 +219,53 @@ public final class GuiSessionCoordinator {
                     return;
                 }
 
-                // Active Host Priority Gate: If a host is already live and newcomer has no local world, prevent redundant downloads
+                // Active Host Priority Gate: only when clean locally (no recovery state) and cloud positively confirms a foreign lock
                 boolean worldEmpty = ClusterUtils.isWorldEmpty(activeRoot);
                 boolean divergentMarker = ServerKiller.hasDivergentMarker(activeRoot);
                 boolean emergencyMarkerActive = EmergencyModeFileState.isMarkerActive(activeRoot);
+                ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(activeRoot);
                 RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "preflight.world.state",
                         "worldEmpty=" + worldEmpty
                                 + ", localGeneration=" + ClusterManifest.readLocalGeneration(activeRoot)
                                 + ", divergentMarker=" + divergentMarker
                                 + ", emergencyMarker=" + emergencyMarkerActive);
-                if (worldEmpty && CloudLockManager.isCloudLocked(activeRoot, rclone, b2Target, staleMin)) {
-                    String lockHost = CloudLockManager.readLockHost(activeRoot, rclone, b2Target);
-                    String emergencyHost = CloudLockManager.getLastEmergencyReservationHost();
-                    RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "preflight.active_host_gate",
-                            "triggered=true, lockHost=" + (lockHost != null ? lockHost : "unknown")
-                                    + ", emergencyHost=" + (emergencyHost != null ? emergencyHost : "none"));
-                    if (emergencyHost != null && !emergencyHost.isBlank()) {
-                        String reason = ctx.buildEmergencyReservationBlockedReason(emergencyHost);
-                        dashboard.appendConsoleLog("[EMERGENCY LOCK] " + emergencyHost + " must push their local world before another host can start.");
-                        abortLaunch(reason);
+                if (worldEmpty && !localInsp.requiresRecoveryOrDirtyPrompt() && b2Target != null && !b2Target.isEmpty()) {
+                    CloudLockInspection lockInsp = CloudLockManager.inspectCloudLock(activeRoot, rclone, b2Target);
+                    if (lockInsp.isActiveLock()) {
+                        String lockHost = !lockInsp.host().isBlank() ? lockInsp.host() : "Active Peer";
+                        RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "preflight.active_host_gate",
+                                "triggered=true, lockHost=" + lockHost
+                                        + ", status=" + lockInsp.status());
+                        if (lockInsp.status() == CloudLockInspection.Status.ACTIVE_EMERGENCY) {
+                            String reason = ctx.buildEmergencyReservationBlockedReason(lockHost);
+                            dashboard.appendConsoleLog("[EMERGENCY LOCK] " + lockHost + " must push their local world before another host can start.");
+                            abortLaunch(reason);
+                            return;
+                        }
+                        dashboard.appendConsoleLog("[Active Host Priority Gate] Cluster is actively hosted by '" + lockHost + "'!");
+                        String activeAddr = poller.resolveDynamicServerAddress();
+                        if (activeAddr == null || activeAddr.isEmpty()) {
+                            activeAddr = (duckDomain != null && !duckDomain.isEmpty())
+                                    ? (duckDomain.contains(".") ? duckDomain : duckDomain + ".duckdns.org")
+                                    : "the active cluster address";
+                        }
+                        abortLaunch("ACTIVE HOST PRIORITY GATE\n\n" +
+                                "This cluster is actively hosted live by: " + lockHost + "\n\n" +
+                                "Initial cloud downloads are paused to guarantee live gameplay backup bandwidth.\n" +
+                                "Please connect directly to the active session at:\n" +
+                                activeAddr);
                         return;
                     }
-                    dashboard.appendConsoleLog("[Active Host Priority Gate] Cluster is actively hosted by '" + lockHost + "'!");
-                    String activeAddr = poller.resolveDynamicServerAddress();
-                    if (activeAddr == null || activeAddr.isEmpty()) {
-                        activeAddr = (duckDomain != null && !duckDomain.isEmpty()) ? duckDomain + ".duckdns.org" : "the active cluster address";
+                    if (lockInsp.status() == CloudLockInspection.Status.TRANSIENT_ERROR
+                            || lockInsp.status() == CloudLockInspection.Status.CORRUPT_OR_INVALID) {
+                        RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "preflight.active_host_gate",
+                                "triggered=false, blockedReason=" + lockInsp.status());
+                        dashboard.appendConsoleLog("[SPLIT-BRAIN GUARD] Cloud lock verification failed: " + lockInsp.detailMessage());
+                        abortLaunch("CLOUD LOCK VERIFICATION FAILED (LAUNCH BLOCKED)\n\n"
+                                + lockInsp.detailMessage()
+                                + "\n\nLaunch halted (fail-closed) to protect world integrity.");
+                        return;
                     }
-                    abortLaunch("ACTIVE HOST PRIORITY GATE\n\n" +
-                            "This cluster is actively hosted live by: " + lockHost + "\n\n" +
-                            "Initial cloud downloads are paused to guarantee live gameplay backup bandwidth.\n" +
-                            "Please connect directly to the active session at:\n" +
-                            activeAddr);
-                    return;
                 }
 
                 // Dual-Layer Tunnel Ping Guard: Prevent collisions if a peer is already live on the tunnel
@@ -253,7 +288,7 @@ public final class GuiSessionCoordinator {
                 // Milestone 2: Persistent Lock & Unpushed/Recovery State Resolution
                 dashboard.updateMilestoneStep(1, "2. Cloud Lock...", ClusterTheme.COLOR_AMBER, 35);
                 dashboard.appendConsoleLog("[Step 2/5] Inspecting local session state & acquiring cloud lock...");
-                ClusterSessionState.RecoveryInspection localInsp = ClusterSessionState.inspect(activeRoot);
+                localInsp = ClusterSessionState.inspect(activeRoot);
                 boolean isEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
                 boolean skipWorldPull = false;
                 boolean resumedLocalSave = false;
@@ -292,7 +327,8 @@ public final class GuiSessionCoordinator {
                         }
                         case CASE_A_OWNED_NORMAL, CASE_A_OWNED_EMERGENCY -> {
                             String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
-                            String ageText = "unknown age".equals(dirtyAge) ? "" : "\nUnpushed state age: " + dirtyAge;
+                            String ageText = (dirtyAge == null || "unknown age".equals(dirtyAge) || "unknown".equals(dirtyAge))
+                                    ? "" : "\nUnpushed state age: " + dirtyAge;
                             RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
                                     "dialog=recovery_case_a, emergency=" + (probe.recoveryCase() == RecoveryCoordinator.RecoveryCase.CASE_A_OWNED_EMERGENCY));
                             Object[] options = {
@@ -321,20 +357,20 @@ public final class GuiSessionCoordinator {
                                 RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAPushAndUnlock(
                                         activeRoot, rclone, b2Target, localHost, staleMin, bwLimit, probe, dashboard::appendConsoleLog);
                                 dashboard.appendConsoleLog((outcome.success() ? "[SUCCESS] " : "[ERROR] ") + outcome.message());
-                                abortLaunch(outcome.message(), !outcome.success(), false);
+                                finishPreBootWithoutLaunch(
+                                        true,
+                                        outcome.success() ? "Push & Unlock Complete" : "Push & Unlock Incomplete",
+                                        outcome.message(),
+                                        outcome.success() ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
                                 if (outcome.success()) {
-                                    SwingUtilities.invokeLater(() -> {
-                                        JOptionPane.showMessageDialog(ctx.frame, outcome.message(),
-                                                "Push & Unlock Complete", JOptionPane.INFORMATION_MESSAGE);
-                                        ctx.showPostPushExportPrompt(ClusterManifest.readLocalGeneration(activeRoot));
-                                    });
+                                    SwingUtilities.invokeLater(() -> ctx.showPostPushExportPrompt(ClusterManifest.readLocalGeneration(activeRoot)));
                                 }
                                 return;
                             } else if (choice == 1) {
                                 RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseAResumeHosting(
                                         activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
                                 if (!outcome.success()) {
-                                    abortLaunch(outcome.message());
+                                    finishPreBootWithoutLaunch(true, "Resume Blocked", outcome.message(), JOptionPane.WARNING_MESSAGE);
                                     return;
                                 }
                                 isEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
@@ -342,27 +378,31 @@ public final class GuiSessionCoordinator {
                                 resumedLocalSave = true;
                             } else {
                                 dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; unpushed local save and cloud lock preserved.");
-                                abortLaunch("Cancelled by operator.", false, false);
+                                finishPreBootWithoutLaunch(false, null, null, JOptionPane.PLAIN_MESSAGE);
                                 return;
                             }
                         }
                         case CASE_C_MATCHING_TUPLE -> {
                             String dirtyAge = LauncherApp.formatRelativeAge(localInsp.session().dirtySince());
-                            String ageText = "unknown age".equals(dirtyAge) ? "" : "\nLocal save age: " + dirtyAge;
+                            String ageText = (dirtyAge == null || "unknown age".equals(dirtyAge) || "unknown".equals(dirtyAge))
+                                    ? "" : "\nLocal save age: " + dirtyAge;
                             RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
                                     "dialog=recovery_case_c_matching");
                             Object[] options = {
                                     "Resume This Local Save",
+                                    "Push Local & Unlock",
                                     "Stash Local & Pull Cloud",
                                     "Cancel"
                             };
-                            int[] choiceHolder = new int[] { 2 };
+                            int[] choiceHolder = new int[] { 3 };
                             try {
                                 SwingUtilities.invokeAndWait(() -> choiceHolder[0] = JOptionPane.showOptionDialog(
                                         ctx.frame,
                                         probe.summaryMessage() + ageText + "\n\n"
                                                 + "• Resume This Local Save: Safely archives a backup in backups/, acquires a fresh cloud lock,\n"
                                                 + "  keeps your local progress intact, and boots without pulling.\n"
+                                                + "• Push Local & Unlock: Archives a backup in backups/, acquires a fresh lock, pushes your local\n"
+                                                + "  save, and releases the lock without starting the server.\n"
                                                 + "• Stash Local & Pull Cloud: Archives your local world in backups/ and syncs the cloud copy instead.",
                                         "Local Recovery Available",
                                         JOptionPane.DEFAULT_OPTION,
@@ -378,24 +418,37 @@ public final class GuiSessionCoordinator {
                                 RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCLocalResume(
                                         activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
                                 if (!outcome.success()) {
-                                    abortLaunch(outcome.message());
+                                    finishPreBootWithoutLaunch(true, "Local Resume Blocked", outcome.message(), JOptionPane.WARNING_MESSAGE);
                                     return;
                                 }
                                 isEmergency = false;
                                 skipWorldPull = outcome.shouldSkipWorldPull();
                                 resumedLocalSave = true;
                             } else if (choice == 1) {
+                                RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCPushAndUnlock(
+                                        activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, bwLimit, probe, dashboard::appendConsoleLog);
+                                dashboard.appendConsoleLog((outcome.success() ? "[SUCCESS] " : "[ERROR] ") + outcome.message());
+                                finishPreBootWithoutLaunch(
+                                        true,
+                                        outcome.success() ? "Push & Unlock Complete" : "Push & Unlock Incomplete",
+                                        outcome.message(),
+                                        outcome.success() ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
+                                if (outcome.success()) {
+                                    SwingUtilities.invokeLater(() -> ctx.showPostPushExportPrompt(ClusterManifest.readLocalGeneration(activeRoot)));
+                                }
+                                return;
+                            } else if (choice == 2) {
                                 RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCStashAndPull(
                                         activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
                                 if (!outcome.success()) {
-                                    abortLaunch(outcome.message());
+                                    finishPreBootWithoutLaunch(true, "Stash & Pull Incomplete", outcome.message(), JOptionPane.WARNING_MESSAGE);
                                     return;
                                 }
                                 isEmergency = false;
                                 skipWorldPull = outcome.shouldSkipWorldPull();
                             } else {
                                 dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; local save preserved.");
-                                abortLaunch("Cancelled by operator.", false, false);
+                                finishPreBootWithoutLaunch(false, null, null, JOptionPane.PLAIN_MESSAGE);
                                 return;
                             }
                         }
@@ -428,14 +481,14 @@ public final class GuiSessionCoordinator {
                                 RecoveryCoordinator.RecoveryActionOutcome outcome = RecoveryCoordinator.executeCaseCStashAndPull(
                                         activeRoot, rclone, b2Target, localHost, staleMin, heartbeatSec, probe);
                                 if (!outcome.success()) {
-                                    abortLaunch(outcome.message());
+                                    finishPreBootWithoutLaunch(true, "Stash & Pull Incomplete", outcome.message(), JOptionPane.WARNING_MESSAGE);
                                     return;
                                 }
                                 isEmergency = false;
                                 skipWorldPull = outcome.shouldSkipWorldPull();
                             } else {
                                 dashboard.appendConsoleLog("[CANCELLED] Launch cancelled; local save preserved.");
-                                abortLaunch("Cancelled by operator.", false, false);
+                                finishPreBootWithoutLaunch(false, null, null, JOptionPane.PLAIN_MESSAGE);
                                 return;
                             }
                         }
@@ -465,7 +518,7 @@ public final class GuiSessionCoordinator {
                         RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "ui.prompt.shown",
                                 "dialog=emergency_mode_offer, cachedCloudStatus=" + initialCloudCheck.status()
                                         + ", localGeneration=" + localGenForOffer);
-                        final int[] emChoice = new int[1];
+                        final int[] emChoice = new int[]{ JOptionPane.NO_OPTION };
                         try {
                             SwingUtilities.invokeAndWait(() -> emChoice[0] = JOptionPane.showConfirmDialog(ctx.frame,
                                     "Backblaze B2 Daily Quota Exceeded.\n\n" +
@@ -478,6 +531,8 @@ public final class GuiSessionCoordinator {
                                     "• At/after that reset, stop safely and push your save; the lock does not clear automatically.\n" +
                                     "• If the host is lost before pushing, an administrator must force-unlock the cluster.",
                                     "Activate Emergency Local Mode?", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
                         } catch (Exception ignored) {}
                         boolean acceptedEmergency = emChoice[0] == JOptionPane.YES_OPTION;
                         RuntimeLogger.logRuntimeEvent(activeRoot, acceptedEmergency ? "INFO" : "WARN",
@@ -540,6 +595,7 @@ public final class GuiSessionCoordinator {
                         ctx.heartbeatScheduler.shutdownNow();
                     }
                     ctx.heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                    ServerKiller.registerHeartbeatScheduler(ctx.heartbeatScheduler);
                     final String finalB2 = b2Target;
                     final String finalRclone = rclone;
                     ctx.heartbeatScheduler.scheduleAtFixedRate(() -> {
@@ -549,6 +605,15 @@ public final class GuiSessionCoordinator {
                         } catch (Exception ignored) {}
                     }, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
                 }
+                final String hookRclone = rclone;
+                final String hookB2Target = b2Target;
+                final String hookHost = localHost;
+                final int hookStaleMin = staleMin;
+                final String hookBwLimit = bwLimit;
+                ServerKiller.registerShutdownHook(new Thread(() ->
+                        ServerKiller.cleanup(activeRoot, lockPath, hookRclone, hookB2Target, hookHost, hookStaleMin, hookBwLimit,
+                                ServerKiller.getActiveMcProcess(), ServerKiller.getActiveMcStdin(), true),
+                        "gui-cluster-shutdown-hook"));
 
                 // Milestone 3: World Sync, Admin Distribution & Mandatory Core Binary Verification
                 dashboard.updateMilestoneStep(2, "3. Verifying Cloud...", ClusterTheme.COLOR_AMBER, 55);
@@ -591,6 +656,7 @@ public final class GuiSessionCoordinator {
                     } else if (!ServerKiller.hasDivergentMarker(activeRoot)
                             && cloudTuple.generation() > 0 && localTuple.equals(cloudTuple)
                             && !ClusterUtils.isWorldEmpty(activeRoot)) {
+                        CloudSyncService.syncAdminDistribution(activeRoot, rclone, b2Target);
                         RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "sync.pull.zero_egress",
                                 "cloudTuple=" + cloudTuple.format() + ", localTuple=" + localTuple.format());
                         dashboard.appendConsoleLog(String.format("[B2 Sync] Local base matches Cloud Generation #%s. Zero-egress bypass active (0 MB downloaded).", cloudTuple.format()));
@@ -604,7 +670,7 @@ public final class GuiSessionCoordinator {
                             return;
                         } else if (estMb >= 350.0) {
                             final double finalEst = estMb;
-                            final int[] userChoice = new int[1];
+                            final int[] userChoice = new int[]{ JOptionPane.NO_OPTION };
                             try {
                                 SwingUtilities.invokeAndWait(() -> userChoice[0] = JOptionPane.showConfirmDialog(ctx.frame,
                                         String.format("Large Cloud Sync Advisory:\n\n" +
@@ -612,6 +678,8 @@ public final class GuiSessionCoordinator {
                                                 "Do you want to proceed with cloud download, or cancel to import a co-host sync pack?",
                                                 finalEst, (finalEst / 1000.0) * 100),
                                         "Cloud Bandwidth Advisory", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE));
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
                             } catch (Exception ignored) {}
                             if (userChoice[0] != JOptionPane.YES_OPTION) {
                                 abortLaunch("Launch cancelled by user to preserve cloud download bandwidth.");
@@ -683,13 +751,14 @@ public final class GuiSessionCoordinator {
                         final AtomicBoolean conflictDialogShown = new AtomicBoolean(false);
                         ctx.workerPool.submit(() -> {
                             PlayitOutputFilter outputFilter = new PlayitOutputFilter();
+                            PlayitOutputFilter logFilter = new PlayitOutputFilter();
                             boolean claimNoticeLogged = false;
                             try (BufferedReader pr = new BufferedReader(new InputStreamReader(startedPlayitProcess.getInputStream(), StandardCharsets.UTF_8))) {
                                 String pline;
                                 while ((pline = pr.readLine()) != null) {
                                     String cleanLine = PlayitService.stripAnsi(pline);
                                     poller.checkLineForServerAddress(cleanLine);
-                                    PlayitService.logPlayitOutputLine(activeRoot, outputFilter, pline);
+                                    PlayitService.logPlayitOutputLine(activeRoot, logFilter, pline);
                                     if (outputFilter.checkForTunnelConflict(cleanLine)) {
                                         RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "playit.conflict.detected",
                                                 "line=" + RuntimeLogger.quoteRuntimeLogField(cleanLine));
@@ -751,6 +820,7 @@ public final class GuiSessionCoordinator {
 
                 if (ctx.heartbeatScheduler == null || ctx.heartbeatScheduler.isShutdown()) {
                     ctx.heartbeatScheduler = Executors.newScheduledThreadPool(2);
+                    ServerKiller.registerHeartbeatScheduler(ctx.heartbeatScheduler);
                     ctx.heartbeatScheduler.scheduleAtFixedRate(() -> {
                         try {
                             CloudLockManager.writeLockFile(lockPath, localHost);
@@ -833,21 +903,35 @@ public final class GuiSessionCoordinator {
                         : (preBootSession.baseIncrementalGen() >= 0
                                 ? preBootSession.baseIncrementalGen()
                                 : (cloudCheck != null ? Math.max(0, cloudCheck.incrementalGen()) : 0));
-                ClusterSessionState.markHostingDirtyBeforeMcStart(
+                boolean wasDirtyBeforeStart = preBootSession.unpushedChanges();
+                String lockedIdForLaunch = CloudLockManager.getActiveLockId();
+                if (!ClusterSessionState.markHostingDirtyBeforeMcStart(
                         activeRoot,
-                        CloudLockManager.getActiveLockId(),
+                        lockedIdForLaunch,
                         dirtyBaseGen,
                         dirtyBaseInc,
                         isEmergency,
                         preBootSession.emergencyHost(),
                         preBootSession.quotaResetAt()
-                );
+                )) {
+                    PaperFlushMonitor.clearForWorkspace(activeRoot);
+                    abortLaunch("Session could not be initialized cleanly for launch (superseded or session write error).");
+                    return;
+                }
 
                 HostMotd.applyHosterMotd(activeRoot, localHost);
                 try {
                     ctx.activeMcProcess = mcPb.start();
                 } catch (IOException startErr) {
                     PaperFlushMonitor.clearForWorkspace(activeRoot);
+                    try {
+                        HostMotd.restoreHosterMotdAfterServerExit(activeRoot);
+                    } catch (IOException restoreErr) {
+                        startErr.addSuppressed(restoreErr);
+                    }
+                    if (!wasDirtyBeforeStart) {
+                        ClusterSessionState.rollbackUnstartedPreBootDirtyFlag(activeRoot, lockedIdForLaunch);
+                    }
                     throw startErr;
                 }
                 ctx.activeMcStdin = new BufferedWriter(new OutputStreamWriter(ctx.activeMcProcess.getOutputStream(), StandardCharsets.UTF_8));
@@ -869,11 +953,21 @@ public final class GuiSessionCoordinator {
                         poller.checkLineForServerAddress(line);
                         if (PaperFlushMonitor.isServerReadyLine(PlayitService.stripAnsi(line).trim())) {
                             SwingUtilities.invokeLater(dashboard::setPrimaryActionOnlineSession);
-                            try {
-                                HostMotd.restoreHosterMotdAfterServerReady(activeRoot);
+                            IOException motdErr = null;
+                            for (int attempt = 0; attempt < 3; attempt++) {
+                                try {
+                                    HostMotd.restoreHosterMotdAfterServerReady(activeRoot);
+                                    motdErr = null;
+                                    break;
+                                } catch (IOException e) {
+                                    motdErr = e;
+                                    try { Thread.sleep(100L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                                }
+                            }
+                            if (motdErr == null) {
                                 dashboard.appendConsoleLog("[HOSTER MOTD] Server loaded the host-specific MOTD; original server.properties restored locally.");
-                            } catch (IOException e) {
-                                dashboard.appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties yet: " + e.getMessage());
+                            } else {
+                                dashboard.appendConsoleLog("[HOSTER MOTD GUARD] Could not restore server.properties yet: " + motdErr.getMessage());
                             }
                             dashboard.updateMilestoneStep(3, "4. Boot Complete", ClusterTheme.COLOR_EMERALD, 90);
                             dashboard.updateMilestoneStep(4, "5. SERVER ONLINE", ClusterTheme.COLOR_EMERALD, 100);
@@ -893,20 +987,32 @@ public final class GuiSessionCoordinator {
                 cleanupPostShutdown(activeRoot, lockPath, rclone, b2Target, localHost, staleMin, bwLimit);
 
             } catch (Throwable t) {
-                if (!ctx.launchAborted.get()) {
+                if (!ctx.launchAborted.get() && (ctx.isServerRunning || ctx.isServerStopping)) {
                     String detail = t.getClass().getSimpleName()
                             + (t.getMessage() != null && !t.getMessage().isBlank() ? ": " + t.getMessage() : "");
+                    boolean showErrDialog = !ctx.isServerStopping;
                     dashboard.appendConsoleLog("[ERROR] Engine failure: " + detail);
-                    abortLaunch(detail);
+                    abortLaunch(detail, showErrDialog, true);
+                } else {
+                    ctx.isServerRunning = false;
+                    ctx.isServerStopping = false;
+                    ctx.emergencyPushInProgress.set(false);
+                    ctx.closeWindowAfterShutdown.set(false);
+                    SwingUtilities.invokeLater(() -> {
+                        dashboard.setClusterSelectorEnabled(true);
+                        dashboard.updatePrimaryButtonState();
+                        dashboard.updateEmergencyPushBanner(ctx.emergencyPushAvailable);
+                    });
                 }
             } finally {
+                ctx.activeLaunchTask = null;
                 ctx.launchWorkerActive.set(false);
             }
         });
     }
 
     private boolean abortLaunchIfLeaseLost(String stage) {
-        if (ctx.launchAborted.get()) return true;
+        if (ctx.launchAborted.get() || Thread.currentThread().isInterrupted()) return true;
         Path activeRoot = ctx.rootDir;
         boolean sessionValid = CloudLockManager.isHostingSessionValidForLaunch(activeRoot);
         if (sessionValid && !ctx.launchLeaseLost.get()) return false;
@@ -927,12 +1033,26 @@ public final class GuiSessionCoordinator {
     }
 
     public void terminateServerSession() {
-        if (!ctx.isServerRunning) return;
+        if (!ctx.isServerRunning || ctx.isServerStopping) return;
         Process mcProc = ctx.activeMcProcess;
         BufferedWriter mcStdin = ctx.activeMcStdin;
         if (mcProc == null || !mcProc.isAlive() || mcStdin == null) {
-            dashboard.appendConsoleLog("[GUI] PaperMC is not active yet; aborting startup and releasing cloud lock...");
-            abortLaunch("Launch cancelled before PaperMC started.", !ctx.launchWorkerActive.get(), false);
+            ctx.isServerStopping = true;
+            dashboard.setPrimaryActionShuttingDown();
+            dashboard.appendConsoleLog("[GUI] PaperMC is not active yet; aborting startup...");
+            Future<?> pendingLaunch = ctx.activeLaunchTask;
+            if (pendingLaunch != null) {
+                pendingLaunch.cancel(true);
+            }
+            ProcessRunner.killTrackedProcesses();
+            ctx.workerPool.submit(() -> {
+                if (pendingLaunch != null) {
+                    try {
+                        pendingLaunch.get(5, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {}
+                }
+                abortLaunch("Launch cancelled before PaperMC started.", false, true);
+            });
             return;
         }
         ctx.isServerStopping = true;
@@ -947,9 +1067,12 @@ public final class GuiSessionCoordinator {
     }
 
     private void cleanupPostShutdown(Path activeRoot, Path lockPath, String rclone, String b2Target, String localHost, int staleMin, String bwLimit) {
+        boolean alreadyStopping = ctx.isServerStopping;
         ctx.isServerStopping = true;
-        RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "shutdown.requested",
-                "source=gui, emergency=" + EmergencyModeFileState.isMarkerActive(activeRoot));
+        if (!alreadyStopping) {
+            RuntimeLogger.logRuntimeEvent(activeRoot, "INFO", "shutdown.requested",
+                    "source=gui, emergency=" + EmergencyModeFileState.isMarkerActive(activeRoot));
+        }
         poller.showServerStoppingRadarStatus();
         dashboard.appendConsoleLog("[Step 5/5] Backing up final world state and releasing cloud lock...");
         boolean emergencySession = EmergencyModeFileState.isMarkerActive(activeRoot);
@@ -969,12 +1092,14 @@ public final class GuiSessionCoordinator {
             } catch (Exception ignored) {}
         }
 
-        boolean lostSessionStop = ServerKiller.hasDivergentMarker(activeRoot);
-        boolean lostWorldNeedsBackup = lostSessionStop && !ClusterUtils.isWorldEmpty(activeRoot);
+        boolean preLostSessionStop = ServerKiller.hasDivergentMarker(activeRoot);
+        boolean preLostWorldNeedsBackup = preLostSessionStop && !ClusterUtils.isWorldEmpty(activeRoot);
         Process finishedMcProcess = ctx.activeMcProcess;
         BufferedWriter finishedMcStdin = ctx.activeMcStdin;
         CleanupResult cleanupResult = ServerKiller.cleanup(activeRoot, lockPath, rclone, b2Target, localHost, staleMin, bwLimit,
                 finishedMcProcess, finishedMcStdin, true);
+        boolean lostSessionStop = preLostSessionStop || ServerKiller.hasDivergentMarker(activeRoot);
+        boolean lostWorldNeedsBackup = preLostWorldNeedsBackup || (lostSessionStop && !ClusterUtils.isWorldEmpty(activeRoot));
         PaperFlushMonitor.clearForWorkspace(activeRoot);
         ctx.activeMcProcess = null;
         ctx.activePlayitProcess = null;
@@ -983,6 +1108,9 @@ public final class GuiSessionCoordinator {
 
         ctx.isServerRunning = false;
         ctx.isServerStopping = false;
+        ctx.emergencyPushInProgress.set(false);
+        ctx.closeWindowAfterShutdown.set(false);
+        ServerKiller.registerShutdownHook(null);
         SwingUtilities.invokeLater(() -> {
             ctx.emergencyPushInProgress.set(false);
             dashboard.setClusterSelectorEnabled(true);
@@ -1027,12 +1155,49 @@ public final class GuiSessionCoordinator {
             } else {
                 dashboard.appendConsoleLog("[WARN] Server stopped, but cloud synchronization or lock release failed or was skipped.");
                 ClusterSessionState.RecoveryInspection postInsp = ClusterSessionState.inspect(activeRoot);
-                if (postInsp.session().unpushedChanges()) {
-                    dashboard.appendConsoleLog("[LOCAL SAFE] Your unpushed world progress remains preserved locally; use Push & Unlock or Start to recover.");
+                if (postInsp.session().unpushedChanges() || !postInsp.session().activeLockId().isBlank()) {
+                    dashboard.appendConsoleLog(postInsp.session().unpushedChanges()
+                            ? "[LOCAL SAFE] Your unpushed world progress remains preserved locally; use Push & Unlock or Start to recover."
+                            : "[LOCAL SAFE] Your cloud lock remains held; use Push & Unlock or Force Unlock to clear it.");
                 }
-                if (emergencySession || postInsp.session().unpushedChanges()) {
+                if (emergencySession || postInsp.session().unpushedChanges() || !postInsp.session().activeLockId().isBlank()) {
                     poller.pollEmergencyReservationReachability();
                 }
+            }
+            if (ctx.closeWindowAfterShutdown.compareAndSet(true, false)) {
+                boolean cleanExit = cleanupResult == CleanupResult.CLOUD_SYNCED
+                        || cleanupResult == CleanupResult.LOCAL_ONLY
+                        || cleanupResult == CleanupResult.CLOUD_RELEASED_WITHOUT_PUSH;
+                if (cleanExit && !lostSessionStop) {
+                    RuntimeLogger.endTestLog(activeRoot);
+                    LauncherApp.releaseSingleInstanceLock();
+                    ctx.frame.dispose();
+                    System.exit(0);
+                } else {
+                    dashboard.appendConsoleLog("[WINDOW CLOSE] Shutdown did not finish cleanly; keeping window open so you can review recovery options.");
+                }
+            }
+        });
+    }
+
+    private void finishPreBootWithoutLaunch(boolean showDialog, String title, String message, int msgType) {
+        ctx.launchWorkerActive.set(false);
+        ctx.isServerRunning = false;
+        ctx.isServerStopping = false;
+        ctx.emergencyPushInProgress.set(false);
+        ctx.closeWindowAfterShutdown.set(false);
+        ServerKiller.registerShutdownHook(null);
+        ServerKiller.clearActiveRuntimeProcesses();
+        SwingUtilities.invokeLater(() -> {
+            dashboard.setClusterSelectorEnabled(true);
+            dashboard.updatePrimaryButtonState();
+            dashboard.updateEmergencyPushBanner(ctx.emergencyPushAvailable);
+            dashboard.resetMilestones();
+            poller.invalidateCloudCache();
+            poller.refreshCloudLockStatus(true);
+            dashboard.updateEmergencyPushBanner(ctx.emergencyPushAvailable);
+            if (showDialog && message != null && !message.isBlank()) {
+                JOptionPane.showMessageDialog(ctx.frame, message, title, msgType);
             }
         });
     }
@@ -1042,15 +1207,19 @@ public final class GuiSessionCoordinator {
     }
 
     private void abortLaunch(String reason, boolean showDialog, boolean waitForLockRelease) {
+        if (!ctx.launchAborted.compareAndSet(false, true)) return;
         Path activeRoot = ctx.rootDir;
         RuntimeLogger.logRuntimeEvent(activeRoot, "WARN", "application.start.aborted",
                 "source=gui, reason=" + reason
                         + ", showDialog=" + showDialog
                         + ", waitForLockRelease=" + waitForLockRelease
                         + ", cloudLockOwned=" + (CloudLockManager.getActiveLockId() != null));
-        ctx.launchAborted.set(true);
         ctx.isServerRunning = false;
         ctx.isServerStopping = false;
+        ctx.emergencyPushInProgress.set(false);
+        ctx.closeWindowAfterShutdown.set(false);
+        ServerKiller.registerShutdownHook(null);
+        ProcessRunner.killTrackedProcesses();
         if (ctx.heartbeatScheduler != null && !ctx.heartbeatScheduler.isShutdown()) {
             ctx.heartbeatScheduler.shutdownNow();
             try { ctx.heartbeatScheduler.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
@@ -1088,7 +1257,15 @@ public final class GuiSessionCoordinator {
         PlayitService.reapOrphanedPlayitProcess(activeRoot);
         String lockIdToRelease = CloudLockManager.getActiveLockId();
         boolean holdEmergency = EmergencyModeFileState.isMarkerActive(activeRoot);
-        if (lockIdToRelease != null && !lockIdToRelease.isEmpty() && !holdEmergency && !ctx.launchLeaseLost.get()) {
+        ClusterSessionState.RecoveryInspection curInsp = ClusterSessionState.inspect(activeRoot);
+        boolean retainProtectedLock = holdEmergency
+                || ctx.launchLeaseLost.get()
+                || curInsp.session().unpushedChanges()
+                || !curInsp.session().activeLockId().isBlank()
+                || curInsp.session().supersededByForceUnlock()
+                || curInsp.legacyDivergentMarkerPresent()
+                || curInsp.sessionCorrupt();
+        if (lockIdToRelease != null && !lockIdToRelease.isEmpty() && !retainProtectedLock) {
             if (!SwingUtilities.isEventDispatchThread()) {
                 releaseActiveCloudLockSync(activeRoot, lockIdToRelease);
             } else {
@@ -1107,6 +1284,7 @@ public final class GuiSessionCoordinator {
         SwingUtilities.invokeLater(() -> {
             dashboard.setClusterSelectorEnabled(true);
             dashboard.updatePrimaryButtonState();
+            dashboard.updateEmergencyPushBanner(ctx.emergencyPushAvailable);
             dashboard.resetMilestones();
             poller.invalidateCloudCache();
             poller.refreshCloudLockStatus(true);
@@ -1180,13 +1358,24 @@ public final class GuiSessionCoordinator {
         if (mcProc == null || !mcProc.isAlive() || ctx.activeMcStdin == null) {
             int confirm = JOptionPane.showConfirmDialog(ctx.frame,
                     "PaperMC is not actively running yet (startup is still in progress or stalled).\n"
-                    + "Closing now will abort the launch, release any acquired cloud lock, and exit.\n\nExit now?",
+                    + "Closing now will abort startup (retaining any unpushed local save lock, or releasing an unused pre-boot lock) and exit.\n\nExit now?",
                     "Cancel Launch & Exit", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
             if (confirm == JOptionPane.YES_OPTION) {
                 poller.stopLiveRadarTimer();
+                Future<?> pendingLaunch = ctx.activeLaunchTask;
+                if (pendingLaunch != null) {
+                    pendingLaunch.cancel(true);
+                }
+                ProcessRunner.killTrackedProcesses();
                 ctx.workerPool.submit(() -> {
+                    if (pendingLaunch != null) {
+                        try {
+                            pendingLaunch.get(5, TimeUnit.SECONDS);
+                        } catch (Exception ignored) {}
+                    }
                     abortLaunch("Launch cancelled via window close before PaperMC started.", false, true);
                     RuntimeLogger.endTestLog(activeRoot);
+                    LauncherApp.releaseSingleInstanceLock();
                     SwingUtilities.invokeLater(() -> {
                         ctx.frame.dispose();
                         System.exit(0);
@@ -1200,6 +1389,7 @@ public final class GuiSessionCoordinator {
                 "Server Active", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
         if (confirm == JOptionPane.YES_OPTION) {
             poller.stopLiveRadarTimer();
+            ctx.closeWindowAfterShutdown.set(true);
             terminateServerSession();
         }
     }

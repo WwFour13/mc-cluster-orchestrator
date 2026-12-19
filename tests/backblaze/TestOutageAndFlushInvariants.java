@@ -10,9 +10,13 @@ import com.cluster.cloud.sync.ClusterSessionState;
 import com.cluster.server.PaperFlushMonitor;
 import com.cluster.server.PlayitOutputFilter;
 import com.cluster.server.PlayitService;
+import com.cluster.util.CommandResult;
+import com.cluster.util.ProcessRunner;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -250,17 +254,42 @@ public class TestOutageAndFlushInvariants {
                 boolean setupWarn3 = startupHandshakeFilter.checkForTunnelConflict(
                         "2026-12-16T12:05:30.000000Z  WARN playit_agent_core::agent_control::maintained_control: session expired reason=SessionNotSetup", t0.plusSeconds(7));
 
+                // Verify ProcessRunner.runToolCommand does NOT inject RCLONE_ENV into auxiliary tool subprocesses
+                boolean winEnv = System.getProperty("os.name", "").toLowerCase().contains("win");
+                String toolEchoCmd = winEnv
+                        ? "if defined RCLONE_CONFIG_CLUSTER_PASS (echo LEAKED) else (echo CLEAN)"
+                        : "printf '%s' \"${RCLONE_CONFIG_CLUSTER_PASS:-CLEAN}\"";
+                String prevPass = ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_PASS", "DO_NOT_LEAK_TO_TOOLS");
+                CommandResult toolEnvRes;
+                try {
+                    toolEnvRes = winEnv
+                            ? ProcessRunner.runToolCommand(5, pidDir, "cmd.exe", "/c", toolEchoCmd)
+                            : ProcessRunner.runToolCommand(5, pidDir, "sh", "-c", toolEchoCmd);
+                } finally {
+                    if (prevPass != null) {
+                        ProcessRunner.RCLONE_ENV.put("RCLONE_CONFIG_CLUSTER_PASS", prevPass);
+                    } else {
+                        ProcessRunner.RCLONE_ENV.remove("RCLONE_CONFIG_CLUSTER_PASS");
+                    }
+                }
+                boolean toolOmittedRcloneEnv = toolEnvRes.exitCode() == 0
+                        && toolEnvRes.stdout().contains("CLEAN")
+                        && !toolEnvRes.stdout().contains("LEAKED")
+                        && !toolEnvRes.stdout().contains("DO_NOT_LEAK_TO_TOOLS");
+
                 if (unrelatedStillAlive && pidRetained
                         && reapResult == PlayitService.ReapResult.BLOCKED_UNVERIFIED
                         && missingStartRejected && explicitConflict && !recon1 && !recon2 && recon3
-                        && !setupWarn1 && !setupWarn2 && setupWarn3) {
-                    System.out.println("  ✓ PASS: Playit reaper preserved ambiguous PID metadata, suppressed routine SessionNotSetup handshake warnings, and caught real tunnel conflicts");
+                        && !setupWarn1 && !setupWarn2 && setupWarn3
+                        && toolOmittedRcloneEnv) {
+                    System.out.println("  ✓ PASS: Playit reaper preserved ambiguous PID metadata, suppressed routine SessionNotSetup handshake warnings, isolated RCLONE_ENV from tool commands, and caught real tunnel conflicts");
                 } else {
                     System.err.println("  ✗ FAIL: Playit reaper/conflict check failed! alive=" + unrelatedStillAlive
                             + ", pidRetained=" + pidRetained + ", reap=" + reapResult
                             + ", missingStartRejected=" + missingStartRejected + ", explicit=" + explicitConflict
                             + ", recon=" + recon1 + "/" + recon2 + "/" + recon3
-                            + ", setupWarn=" + setupWarn1 + "/" + setupWarn2 + "/" + setupWarn3);
+                            + ", setupWarn=" + setupWarn1 + "/" + setupWarn2 + "/" + setupWarn3
+                            + ", toolOmittedRcloneEnv=" + toolOmittedRcloneEnv);
                     failures++;
                 }
             } finally {
@@ -330,11 +359,28 @@ public class TestOutageAndFlushInvariants {
 
             String bootWritten = bootStopCapture.toString();
             String readyWritten = readyStopCapture.toString();
+
+            // Multi-waiter PaperFlushMonitor check: clearing one caller or calling clearPending without beginFlushAttempt must not drop another caller's active flush future
+            PaperFlushMonitor overlapMon = new PaperFlushMonitor();
+            overlapMon.beginFlushAttempt();
+            Thread secondCaller = new Thread(() -> {
+                overlapMon.beginFlushAttempt();
+                overlapMon.clearPending();
+            });
+            secondCaller.start();
+            secondCaller.join(2_000L);
+            Thread bystanderCaller = new Thread(overlapMon::clearPending);
+            bystanderCaller.start();
+            bystanderCaller.join(2_000L);
+            overlapMon.observeConsoleLine("[21:05:00] [Server thread/INFO]: Saved the game");
+            PaperFlushMonitor.FlushResult survivingFlushRes = overlapMon.awaitCompletion(2_000L);
+
             if (!initiallyReady && !spoofedReady && realReady && ignoredSpoofedCmdEx
                     && !cmdExRes.confirmed() && cmdExRes.detail().contains("failure")
                     && !sysChatErrRes.confirmed() && sysChatErrRes.detail().contains("failure")
                     && !spoofSysChatSaveRes.confirmed()
                     && sysChatSaveRes.confirmed() && sysChatWorldSaveRes.confirmed()
+                    && survivingFlushRes.confirmed()
                     && gracefulSysChatStopOk
                     && !bootWritten.contains("save-all flush") && bootWritten.contains("stop\n")
                     && readyWritten.contains("save-all flush\n") && readyWritten.contains("stop\n")) {
@@ -347,6 +393,109 @@ public class TestOutageAndFlushInvariants {
                         + ", spoofSysChatSave=" + spoofSysChatSaveRes.confirmed()
                         + ", gracefulSysChatStopOk=" + gracefulSysChatStopOk
                         + ", bootWritten=" + bootWritten + ", readyWritten=" + readyWritten);
+                failures++;
+            }
+
+            // Test 7: Shutdown cancellation interrupts in-flight incremental push and waits for full worker exit before final push
+            Path raceDir = Files.createDirectories(tempRoot.resolve("shutdown-sync-race"));
+            Files.createDirectories(raceDir.resolve("world"));
+            Files.writeString(raceDir.resolve("world").resolve("level.dat"), "race-world", StandardCharsets.UTF_8);
+            ClusterManifest.writeLocalTupleAndManifest(raceDir, 50, 0, "RaceHost", "");
+
+            // 7a: Stall inside flush monitor, verify cancelAndAwaitIncrementalPush interrupts & drains worker cleanly
+            ServerKiller.prepareNewLaunchSession(raceDir);
+            String raceLock1 = "race-lock-1";
+            ClusterSessionState.markHostingDirtyBeforeMcStart(raceDir, raceLock1, 50, 0, false, "", "");
+            CloudLockManager.setCurrentSession(new CloudLockLease(raceLock1, "RaceHost", 12, 300));
+            CloudLockManager.setActiveLockId(raceLock1);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"RaceHost\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    raceLock1, DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":50,\"incremental_gen\":0,\"last_host\":\"RaceHost\"}");
+
+            PaperFlushMonitor stalledMon = new PaperFlushMonitor();
+            StringWriter stalledCapture = new StringWriter();
+            BufferedWriter stalledStdin = new BufferedWriter(stalledCapture);
+            CloudSyncService.triggerIncrementalPush(raceDir, mockRclone, b2Target, "10M", stalledStdin, stalledMon, 60_000L);
+            boolean flushIssued = waitUntil(() -> stalledCapture.toString().contains("save-all flush"), 5_000L);
+            long cancelStart = System.currentTimeMillis();
+            CloudSyncService.setShuttingDown(true);
+            boolean flushDrained = CloudSyncService.cancelAndAwaitIncrementalPush(0);
+            long cancelElapsed = System.currentTimeMillis() - cancelStart;
+            boolean saveOnAfterInterrupt = stalledCapture.toString().contains("save-on\n");
+            boolean noCopyOnInterruptedFlush = MockRcloneHarness.getRecordedInvocations().stream().noneMatch(i -> i.startsWith("copy"));
+
+            // 7b: Stall inside child rclone copy (--bwlimit 10M), cancel interrupts child process tree before final push advances to #51.0
+            ServerKiller.prepareNewLaunchSession(raceDir);
+            Files.writeString(raceDir.resolve("world").resolve("level.dat"), "race-world-2", StandardCharsets.UTF_8);
+            ClusterManifest.writeLocalTupleAndManifest(raceDir, 50, 0, "RaceHost", "");
+            String raceLock2 = "race-lock-2";
+            ClusterSessionState.markHostingDirtyBeforeMcStart(raceDir, raceLock2, 50, 0, false, "", "");
+            CloudLockManager.setCurrentSession(new CloudLockLease(raceLock2, "RaceHost", 12, 300));
+            CloudLockManager.setActiveLockId(raceLock2);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"RaceHost\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    raceLock2, DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+            MockRcloneHarness.setRule("manifestJson", "{\"generation\":50,\"incremental_gen\":0,\"last_host\":\"RaceHost\"}");
+
+            Path copyStartedFlag = tempRoot.resolve("inc-copy-started.flag");
+            Path stallingRclone = createStallingIncrementalRcloneWrapper(tempRoot, mockRclone, copyStartedFlag);
+            PaperFlushMonitor copyStallMon = new PaperFlushMonitor();
+            StringWriter copyStallCapture = new StringWriter();
+            BufferedWriter copyStallStdin = createFlushTriggeringStdin(copyStallCapture, copyStallMon, "[12:03:00 INFO]: Saved the game");
+            CloudSyncService.triggerIncrementalPush(raceDir, stallingRclone.toString(), b2Target, "10M", copyStallStdin, copyStallMon, 5_000L);
+            boolean incCopyStarted = waitUntil(() -> Files.exists(copyStartedFlag), 8_000L);
+            CloudSyncService.setShuttingDown(true);
+            boolean copyDrained = CloudSyncService.cancelAndAwaitIncrementalPush(1);
+            int localIncAfterCancel = ClusterManifest.readLocalIncrementalGen(raceDir);
+            CloudGenerationResult manifestAfterCancel = ClusterManifest.checkCloudGeneration(raceDir, mockRclone, b2Target);
+            Process raceCleanExit = spawnExitProcess(0);
+            CleanupResult raceCleanup = ServerKiller.cleanup(
+                    raceDir, raceDir.resolve(".server_active.lock"), mockRclone, b2Target,
+                    "RaceHost", 12, "10M", raceCleanExit, null, true);
+
+            // 7c: Early skip inside triggerIncrementalPush must NOT issue save-on or print completion message
+            ServerKiller.prepareNewLaunchSession(raceDir);
+            ClusterSessionState.markHostingDirtyBeforeMcStart(raceDir, raceLock2, 51, 0, false, "", "");
+            CloudLockManager.setCurrentSession(new CloudLockLease(raceLock2, "RaceHost", 12, 300));
+            CloudLockManager.setActiveLockId(raceLock2);
+            MockRcloneHarness.reset();
+            MockRcloneHarness.setLockJson(String.format(
+                    "{\"host\":\"RaceHost\",\"lock_id\":\"%s\",\"released\":false,\"emergency\":false,\"timestamp\":\"%s\"}",
+                    raceLock2, DateTimeFormatter.ISO_INSTANT.format(Instant.now())));
+            MockRcloneHarness.setRule("exitCode", "1");
+            MockRcloneHarness.setRule("stderr", "network unreachable");
+            StringWriter earlySkipStdinCapture = new StringWriter();
+            PrintStream origOut = System.out;
+            ByteArrayOutputStream capturedOut = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(capturedOut, true, StandardCharsets.UTF_8));
+            try (BufferedWriter earlySkipStdin = new BufferedWriter(earlySkipStdinCapture)) {
+                CloudSyncService.triggerIncrementalPush(raceDir, mockRclone, b2Target, "10M", earlySkipStdin, new PaperFlushMonitor(), 2_000L);
+                CloudSyncService.awaitIncrementalPush(5);
+            } finally {
+                System.setOut(origOut);
+            }
+            String earlySkipStdout = capturedOut.toString(StandardCharsets.UTF_8);
+            boolean noFalseAutosaveResumeOnSkip = !earlySkipStdinCapture.toString().contains("save-on")
+                    && !earlySkipStdout.contains("Cloud checkpoint complete");
+
+            if (flushIssued && flushDrained && cancelElapsed < 5_000L && saveOnAfterInterrupt && noCopyOnInterruptedFlush
+                    && incCopyStarted && copyDrained && localIncAfterCancel == 0
+                    && manifestAfterCancel.generation() == 50 && manifestAfterCancel.incrementalGen() == 0
+                    && raceCleanup == CleanupResult.CLOUD_SYNCED && ClusterManifest.readLocalGeneration(raceDir) == 51
+                    && noFalseAutosaveResumeOnSkip) {
+                System.out.println("  ✓ PASS: cancelAndAwaitIncrementalPush interrupted stalled worker & child upload before final push -> Gen #51 (early skips omit save-on/completion banner)");
+            } else {
+                System.err.println("  ✗ FAIL: Shutdown incremental cancellation checks failed! flushIssued=" + flushIssued
+                        + ", flushDrained=" + flushDrained + ", cancelMs=" + cancelElapsed
+                        + ", saveOn=" + saveOnAfterInterrupt + ", noCopy=" + noCopyOnInterruptedFlush
+                        + ", incCopyStarted=" + incCopyStarted + ", copyDrained=" + copyDrained
+                        + ", localIncAfterCancel=" + localIncAfterCancel
+                        + ", midManifest=" + manifestAfterCancel.worldTuple().format()
+                        + ", raceCleanup=" + raceCleanup
+                        + ", noFalseAutosaveResumeOnSkip=" + noFalseAutosaveResumeOnSkip);
                 failures++;
             }
 
@@ -407,6 +556,37 @@ public class TestOutageAndFlushInvariants {
                 ? new ProcessBuilder("cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul")
                 : new ProcessBuilder("sh", "-c", "sleep 30"))
                 .start();
+    }
+
+    private static Path createStallingIncrementalRcloneWrapper(Path dir, String realMockRclone, Path startedFlag) throws IOException {
+        boolean win = System.getProperty("os.name", "").toLowerCase().contains("win");
+        if (win) {
+            Path wrapper = dir.resolve("mock_stalling_rclone.bat");
+            String script = "@echo off\r\n"
+                    + "echo %* | findstr /c:\"--bwlimit\" >nul\r\n"
+                    + "if %errorlevel%==0 (\r\n"
+                    + "  echo started > \"" + startedFlag.toAbsolutePath() + "\"\r\n"
+                    + "  ping -n 20 127.0.0.1 >nul\r\n"
+                    + "  exit /b 1\r\n"
+                    + ")\r\n"
+                    + "call \"" + realMockRclone + "\" %*\r\n"
+                    + "exit /b %ERRORLEVEL%\r\n";
+            Files.writeString(wrapper, script, StandardCharsets.UTF_8);
+            return wrapper;
+        }
+        Path wrapper = dir.resolve("mock_stalling_rclone.sh");
+        String script = "#!/usr/bin/env sh\n"
+                + "case \"$*\" in\n"
+                + "  *--bwlimit*)\n"
+                + "    echo started > \"" + startedFlag.toAbsolutePath() + "\"\n"
+                + "    sleep 20\n"
+                + "    exit 1\n"
+                + "    ;;\n"
+                + "esac\n"
+                + "exec \"" + realMockRclone + "\" \"$@\"\n";
+        Files.writeString(wrapper, script, StandardCharsets.UTF_8);
+        wrapper.toFile().setExecutable(true);
+        return wrapper;
     }
 
     private static boolean waitUntil(Check cond, long timeoutMs) throws InterruptedException {
