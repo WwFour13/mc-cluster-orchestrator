@@ -13,13 +13,16 @@ echo ========================================================
 set "JAVAC_BIN=javac"
 where javac >nul 2>&1
 if %ERRORLEVEL% neq 0 (
-    if exist "%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-21.0.13.9-hotspot\bin\javac.exe" (
-        set "JAVAC_BIN=%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-21.0.13.9-hotspot\bin\javac.exe"
-    ) else if exist "C:\Program Files\JetBrains\PyCharm Community Edition 2024.3.2\jbr\bin\javac.exe" (
-        set "JAVAC_BIN=C:\Program Files\JetBrains\PyCharm Community Edition 2024.3.2\jbr\bin\javac.exe"
-    ) else (
-        echo [ERROR] 'javac' compiler not found on PATH or standard JDK directories.
-        echo Please ensure JDK 11+ is installed.
+    set "JAVAC_BIN="
+    if defined JAVA_HOME if exist "%JAVA_HOME%\bin\javac.exe" set "JAVAC_BIN=%JAVA_HOME%\bin\javac.exe"
+    if not defined JAVAC_BIN (
+        for /d %%D in ("%LOCALAPPDATA%\Programs\Eclipse Adoptium\jdk-*" "%ProgramFiles%\Eclipse Adoptium\jdk-*" "%ProgramFiles%\Java\jdk-*" "%ProgramFiles%\Microsoft\jdk-*") do (
+            if exist "%%~fD\bin\javac.exe" set "JAVAC_BIN=%%~fD\bin\javac.exe"
+        )
+    )
+    if not defined JAVAC_BIN (
+        echo [ERROR] 'javac' compiler not found on PATH, JAVA_HOME, or standard JDK directories.
+        echo Please ensure JDK 21+ is installed.
         exit /b 1
     )
 )
@@ -49,11 +52,21 @@ if !COMPILE_STATUS! neq 0 (
 
 :: 4. Write Manifest & Package MinecraftCluster.jar
 echo [2/3] Packaging MinecraftCluster.jar...
+set "BUILD_TAG="
+if /i not "%CLUSTER_RELEASE_BUILD%"=="1" if /i not "%GITHUB_ACTIONS%"=="true" (
+    if defined CLUSTER_BUILD_TAG (
+        set "BUILD_TAG=%CLUSTER_BUILD_TAG%"
+    ) else (
+        for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[guid]::NewGuid().ToString('N').Substring(0,8)"`) do set "BUILD_TAG=%%T"
+    )
+)
 (
     echo Manifest-Version: 1.0
     echo Main-Class: com.cluster.app.LauncherApp
+    if defined BUILD_TAG echo Build-Tag: !BUILD_TAG!
     echo.
 ) > "%ORCH_DIR%\build_out\META-INF\MANIFEST.MF"
+if defined BUILD_TAG echo [Build Tag] Stamped local test build tag: !BUILD_TAG!
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ORCH_DIR%\windows\package_jar.ps1" -SourceDir "%ORCH_DIR%\build_out" -DestJar "!TARGET_DIR!\MinecraftCluster.jar"
 rd /s /q "%ORCH_DIR%\build_out"

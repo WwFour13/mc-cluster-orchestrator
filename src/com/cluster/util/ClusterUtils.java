@@ -11,10 +11,14 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.StandardCopyOption;
+import java.util.concurrent.TimeUnit;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -26,12 +30,44 @@ import java.util.regex.Pattern;
 public final class ClusterUtils {
 
     public static final String APP_VERSION = "2.2.0";
+    private static final String BUILD_TAG = loadBuildTag();
 
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
+    private static final Object CONFIG_FILE_LOCK = new Object();
+
     private ClusterUtils() {}
+
+    public static String getBuildTag() {
+        return BUILD_TAG;
+    }
+
+    public static String getDisplayVersion() {
+        return BUILD_TAG.isEmpty() ? APP_VERSION : APP_VERSION + " | test " + BUILD_TAG;
+    }
+
+    private static String loadBuildTag() {
+        try {
+            File f = new File(ClusterUtils.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (f.isFile() && f.getName().endsWith(".jar")) {
+                try (JarFile jar = new JarFile(f, false)) {
+                    Manifest mf = jar.getManifest();
+                    if (mf != null) {
+                        String tag = mf.getMainAttributes().getValue("Build-Tag");
+                        if (tag != null) {
+                            String trimmed = tag.trim();
+                            if (!trimmed.isEmpty()) {
+                                return trimmed;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
 
     public static Path getRunningJarPath() {
         try {
@@ -44,13 +80,20 @@ public final class ClusterUtils {
     }
 
     public static String resolveJava25Binary() {
-        // 1. Check if current JVM is already Java 25+
-        if (Runtime.version().feature() >= 25) {
-            return "java";
-        }
-
         boolean isWin = System.getProperty("os.name").toLowerCase().contains("win");
         boolean isMac = System.getProperty("os.name").toLowerCase().contains("mac");
+
+        // 1. Check if current JVM is already Java 25+ (prefer its exact binary over ambiguous PATH lookup)
+        if (Runtime.version().feature() >= 25) {
+            String javaHome = System.getProperty("java.home");
+            if (javaHome != null && !javaHome.isBlank()) {
+                Path currentBin = Paths.get(javaHome, "bin", isWin ? "java.exe" : "java");
+                if (Files.isRegularFile(currentBin) && (isWin || Files.isExecutable(currentBin))) {
+                    return currentBin.toAbsolutePath().toString();
+                }
+            }
+            return "java";
+        }
 
         List<Path> candidatePaths = new ArrayList<>();
 
@@ -120,8 +163,9 @@ public final class ClusterUtils {
     }
 
     public static boolean isJavaVersionAtLeast(String javaCmd, int minFeature) {
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(javaCmd, "-version").start();
+            p = new ProcessBuilder(javaCmd, "-version").start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = r.readLine()) != null) {
@@ -133,7 +177,13 @@ public final class ClusterUtils {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+            p.waitFor(2, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+        }
         return false;
     }
 
@@ -148,8 +198,9 @@ public final class ClusterUtils {
             return jarBin.toAbsolutePath().toString();
         }
         String cmd = isWindows ? "where" : "which";
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(cmd, "rclone").start();
+            p = new ProcessBuilder(cmd, "rclone").start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line = r.readLine();
                 if (line != null && !line.trim().isEmpty()
@@ -157,7 +208,13 @@ public final class ClusterUtils {
                     return line.trim();
                 }
             }
-        } catch (Exception ignored) {}
+            p.waitFor(2, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+        }
         return isWindows ? "rclone.exe" : "rclone";
     }
 
@@ -211,14 +268,20 @@ public final class ClusterUtils {
     }
 
     public static String getTailscaleIp() {
+        Process process = null;
         try {
-            Process process = new ProcessBuilder("tailscale", "ip", "-4").start();
+            process = new ProcessBuilder("tailscale", "ip", "-4").start();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line = reader.readLine();
+                process.waitFor(2, TimeUnit.SECONDS);
                 return line != null ? line.trim() : null;
             }
         } catch (Exception e) {
             return null;
+        } finally {
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+            }
         }
     }
 
@@ -238,38 +301,75 @@ public final class ClusterUtils {
         }
     }
 
-    public static void saveServerAddressToConfig(Path rootDir, String address) {
-        if (address == null || address.isEmpty()) return;
-        try {
+    public static void writeConfigJsonAtomically(Path rootDir, String content) throws IOException {
+        if (rootDir == null) return;
+        synchronized (CONFIG_FILE_LOCK) {
             Path cfg = rootDir.resolve("config.json");
-            if (Files.exists(cfg)) {
-                String json = Files.readString(cfg);
-                if (json.contains("\"server_address\"")) {
-                    json = json.replaceAll("\"server_address\"\\s*:\\s*\"[^\"]*\"", "\"server_address\": \"" + address + "\"");
+            if (cfg.getParent() != null) {
+                Files.createDirectories(cfg.getParent());
+            }
+            Path tmp = Files.createTempFile(cfg.getParent(), ".config-", ".tmp");
+            try {
+                Files.writeString(tmp, content, StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmp, cfg, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, cfg, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    public static void updateConfigJsonStringField(Path rootDir, String key, String value) {
+        if (rootDir == null || key == null || key.isBlank() || value == null) return;
+        synchronized (CONFIG_FILE_LOCK) {
+            try {
+                Path cfg = rootDir.resolve("config.json");
+                if (!Files.exists(cfg)) return;
+                String json = Files.readString(cfg, StandardCharsets.UTF_8);
+                String escaped = escapeJsonString(value);
+                String quotedKey = Pattern.quote(key);
+                Pattern keyPat = Pattern.compile("\"" + quotedKey + "\"\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\"");
+                Matcher existing = keyPat.matcher(json);
+                String updated;
+                if (existing.find()) {
+                    updated = existing.replaceFirst(Matcher.quoteReplacement("\"" + key + "\": \"" + escaped + "\""));
                 } else {
                     int lastBrace = json.lastIndexOf('}');
-                    if (lastBrace != -1) {
-                        String prefix = json.substring(0, lastBrace).trim();
-                        if (prefix.endsWith(",")) {
-                            json = prefix + "\n  \"server_address\": \"" + address + "\"\n}";
-                        } else {
-                            json = prefix + ",\n  \"server_address\": \"" + address + "\"\n}";
-                        }
-                    }
+                    if (lastBrace == -1) return;
+                    String before = json.substring(0, lastBrace).trim();
+                    int openBrace = before.indexOf('{');
+                    boolean hasBody = openBrace >= 0 && !before.substring(openBrace + 1).trim().isEmpty();
+                    String separator = !hasBody || before.endsWith(",") ? "" : ",";
+                    updated = before + separator + "\n  \"" + key + "\": \"" + escaped + "\"\n}\n";
                 }
-                Files.writeString(cfg, json, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
-            }
-        } catch (Exception ignored) {}
+                writeConfigJsonAtomically(rootDir, updated);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static void saveServerAddressToConfig(Path rootDir, String address) {
+        if (address == null || address.isEmpty()) return;
+        updateConfigJsonStringField(rootDir, "server_address", address);
     }
 
     public static int compareVersions(String v1, String v2) {
         if (v1 == null && v2 == null) return 0;
         if (v1 == null) return -1;
         if (v2 == null) return 1;
-        String clean1 = v1.replaceAll("^[vV]", "").trim();
-        String clean2 = v2.replaceAll("^[vV]", "").trim();
-        String[] parts1 = clean1.split("\\.");
-        String[] parts2 = clean2.split("\\.");
+        String clean1 = stripBuildMetadata(v1.trim().replaceAll("^[vV]+", "").trim());
+        String clean2 = stripBuildMetadata(v2.trim().replaceAll("^[vV]+", "").trim());
+        int dash1 = clean1.indexOf('-');
+        int dash2 = clean2.indexOf('-');
+        String core1 = dash1 >= 0 ? clean1.substring(0, dash1) : clean1;
+        String core2 = dash2 >= 0 ? clean2.substring(0, dash2) : clean2;
+        String pre1 = dash1 >= 0 ? clean1.substring(dash1 + 1).trim() : "";
+        String pre2 = dash2 >= 0 ? clean2.substring(dash2 + 1).trim() : "";
+
+        String[] parts1 = core1.split("\\.");
+        String[] parts2 = core2.split("\\.");
         int len = Math.max(parts1.length, parts2.length);
         for (int i = 0; i < len; i++) {
             int n1 = 0;
@@ -284,7 +384,48 @@ public final class ClusterUtils {
                 return Integer.compare(n1, n2);
             }
         }
+        if (pre1.isEmpty() && pre2.isEmpty()) return 0;
+        if (pre1.isEmpty()) return 1;
+        if (pre2.isEmpty()) return -1;
+        return comparePrereleases(pre1, pre2);
+    }
+
+    private static int comparePrereleases(String pre1, String pre2) {
+        String[] p1 = pre1.split("\\.");
+        String[] p2 = pre2.split("\\.");
+        int max = Math.max(p1.length, p2.length);
+        for (int i = 0; i < max; i++) {
+            if (i >= p1.length) return -1;
+            if (i >= p2.length) return 1;
+            String a = p1[i];
+            String b = p2[i];
+            boolean aNum = a.matches("[0-9]+");
+            boolean bNum = b.matches("[0-9]+");
+            if (aNum && bNum) {
+                int cmp = compareDecimalStrings(a, b);
+                if (cmp != 0) return cmp;
+            } else if (aNum != bNum) {
+                return aNum ? -1 : 1;
+            } else {
+                int cmp = a.compareToIgnoreCase(b);
+                if (cmp != 0) return cmp;
+            }
+        }
         return 0;
+    }
+
+    private static int compareDecimalStrings(String a, String b) {
+        String na = a.replaceFirst("^0+(?!$)", "");
+        String nb = b.replaceFirst("^0+(?!$)", "");
+        if (na.length() != nb.length()) {
+            return Integer.compare(na.length(), nb.length());
+        }
+        return na.compareTo(nb);
+    }
+
+    private static String stripBuildMetadata(String version) {
+        int plus = version.indexOf('+');
+        return plus >= 0 ? version.substring(0, plus) : version;
     }
 
     public static boolean isSameContent(Path p1, Path p2) {
@@ -322,41 +463,47 @@ public final class ClusterUtils {
     }
 
     public static String extractJsonString(String json, String key) {
-        if (json == null || json.isEmpty()) return "";
+        if (json == null || json.isEmpty() || key == null) return "";
         MiniJson.JsonObject obj = MiniJson.parseObject(json);
         if (obj == null) {
-            Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
             return m.find() ? m.group(1).trim() : "";
         }
         return obj.findString(key, "");
     }
 
     public static boolean extractJsonBoolean(String json, String key, boolean def) {
-        if (json == null || json.isEmpty()) return def;
+        if (json == null || json.isEmpty() || key == null) return def;
         MiniJson.JsonObject obj = MiniJson.parseObject(json);
         if (obj == null) {
-            Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*(true|false)", Pattern.CASE_INSENSITIVE).matcher(json);
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(true|false)", Pattern.CASE_INSENSITIVE).matcher(json);
             return m.find() ? Boolean.parseBoolean(m.group(1)) : def;
         }
         return obj.findBoolean(key, def);
     }
 
     public static int extractJsonInt(String json, String key, int def) {
-        if (json == null || json.isEmpty()) return def;
+        if (json == null || json.isEmpty() || key == null) return def;
         MiniJson.JsonObject obj = MiniJson.parseObject(json);
         if (obj == null) {
-            Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*([0-9]+)").matcher(json);
-            return m.find() ? Integer.parseInt(m.group(1)) : def;
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]+)").matcher(json);
+            if (m.find()) {
+                try { return Integer.parseInt(m.group(1)); } catch (NumberFormatException ignored) {}
+            }
+            return def;
         }
         return obj.findInt(key, def);
     }
 
     public static long extractJsonLong(String json, String key, long def) {
-        if (json == null || json.isEmpty()) return def;
+        if (json == null || json.isEmpty() || key == null) return def;
         MiniJson.JsonObject obj = MiniJson.parseObject(json);
         if (obj == null) {
-            Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*([0-9]+)").matcher(json);
-            return m.find() ? Long.parseLong(m.group(1)) : def;
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]+)").matcher(json);
+            if (m.find()) {
+                try { return Long.parseLong(m.group(1)); } catch (NumberFormatException ignored) {}
+            }
+            return def;
         }
         return obj.findLong(key, def);
     }

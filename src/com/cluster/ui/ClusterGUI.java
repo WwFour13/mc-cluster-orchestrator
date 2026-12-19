@@ -69,7 +69,7 @@ public class ClusterGUI extends JFrame {
 
         this.ctx = new GuiContext(this, activeRoot, registry);
 
-        setTitle("Minecraft Cluster Orchestrator [v" + ClusterUtils.APP_VERSION + "]");
+        setTitle("Minecraft Cluster Orchestrator [v" + ClusterUtils.getDisplayVersion() + "]");
         setSize(1020, 750);
         setMinimumSize(new Dimension(880, 640));
         setLocationRelativeTo(null);
@@ -128,6 +128,9 @@ public class ClusterGUI extends JFrame {
         ctx.testLogControlsUpdater = adminPanel::updateTestLogControls;
         ctx.settingsLoader = settingsPanel::loadSettingsIntoFields;
         ctx.milestonesResetter = dashboardPanel::resetMilestones;
+        ctx.ramSliderSyncer = dashboardPanel::syncRamFromConfig;
+        ctx.adminLabelsResetter = adminPanel::resetLabelsForSwitch;
+        ctx.emergencyBannerUpdater = dashboardPanel::updateEmergencyPushBanner;
         ctx.cloudCacheInvalidator = statusPoller::invalidateCloudCache;
         ctx.cloudStatusRefresher = statusPoller::refreshCloudLockStatus;
         ctx.liveRadarRefresher = statusPoller::refreshLiveRadarAsync;
@@ -147,9 +150,9 @@ public class ClusterGUI extends JFrame {
     }
 
     private void openOnboardingView() {
-        if (ctx.isServerRunning) {
+        if (ctx.isServerRunning || ctx.isServerStopping || ctx.launchWorkerActive.get() || ctx.emergencyPushInProgress.get()) {
             JOptionPane.showMessageDialog(this,
-                    "Cannot add or switch clusters while a server is currently running!\nPlease shut down the server first.",
+                    "Cannot add or switch clusters while a server session or push is active!\nPlease wait for it to finish or shut down first.",
                     "Cluster Switcher Locked", JOptionPane.WARNING_MESSAGE);
             return;
         }
@@ -199,9 +202,12 @@ public class ClusterGUI extends JFrame {
         JLabel brandTitle = new JLabel("MINECRAFT CLUSTER");
         brandTitle.setFont(new Font("Segoe UI", Font.BOLD, 17));
         brandTitle.setForeground(ClusterTheme.COLOR_TEXT_PRIMARY);
-        JLabel brandVer = new JLabel("v" + ClusterUtils.APP_VERSION);
+        String buildTag = ClusterUtils.getBuildTag();
+        JLabel brandVer = new JLabel(buildTag.isEmpty()
+                ? "v" + ClusterUtils.APP_VERSION
+                : "v" + ClusterUtils.APP_VERSION + " [test " + buildTag + "]");
         brandVer.setFont(new Font("Segoe UI", Font.BOLD, 11));
-        brandVer.setForeground(ClusterTheme.COLOR_EMERALD);
+        brandVer.setForeground(buildTag.isEmpty() ? ClusterTheme.COLOR_EMERALD : ClusterTheme.COLOR_AMBER);
         brandBlock.add(brandTitle);
         brandBlock.add(brandVer);
 
