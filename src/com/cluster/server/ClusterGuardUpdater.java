@@ -441,6 +441,10 @@ public final class ClusterGuardUpdater {
                 .build();
         HttpResponse<InputStream> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofInputStream());
         if (resp.statusCode() != 200) {
+            InputStream errBody = resp.body();
+            if (errBody != null) {
+                errBody.close();
+            }
             throw new IOException("HTTP " + resp.statusCode() + " downloading " + PLUGIN_JAR_NAME);
         }
         byte[] bytes;
